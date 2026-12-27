@@ -6,17 +6,18 @@ import {
   TextInput,
   TouchableOpacity,
   ActivityIndicator,
-  SafeAreaView,
   ScrollView,
   Modal,
   Image,
   Platform,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import PressableScale from '../components/PressableScale';
 import { put, setAuthToken, get } from '../services/api.service';
 import { Lock, Shield, Eye, EyeOff, CheckCircle2, AlertCircle } from 'lucide-react';
 import { passwordPolicyError } from '../utils/passwordPolicy';
+import { defaultRouteForRole } from '../utils/navigationRef';
 
 const ROLE_LABELS = {
   department_head: 'Trưởng khoa Ung thư Não',
@@ -101,31 +102,11 @@ const ActivateAccountScreen = ({ route, navigation }) => {
       }
 
       let destination = 'Home';
-      let destParams = { user: res.user };
 
-      if (res.user?.role === 'hospital_admin') {
-        try {
-          const hRes = await get('/api/v1/hospital/me');
-          const hStatus = hRes.hospital?.status || hRes.data?.hospital?.status;
-          if (hStatus === 'provisioned') {
-            destination = 'HospitalOnboarding';
-          } else {
-            destination = 'ClinicDashboard';
-          }
-        } catch (err) {
-          console.error('Lỗi kiểm tra trạng thái bệnh viện sau kích hoạt:', err);
-          destination = 'HospitalOnboarding';
-        }
-      } else if (res.user?.role === 'doctor' || res.user?.role === 'technician') {
-        destination = 'Home';
-      } else if (res.user?.role === 'nurse') {
-        destination = 'DoctorWorkQueue';
-      } else if (res.user?.role === 'admin') {
-        destination = 'AdminBackoffice';
-      }
+      destination = defaultRouteForRole(res.user?.role);
 
       showAlert('success', 'Kích hoạt thành công!', 'Tài khoản của bạn đã được kích hoạt. Đang chuyển tiếp bạn vào hệ thống...', () => {
-        navigation.replace(destination, destParams);
+        navigation.replace(destination);
       });
     } catch (err) {
       showAlert('error', 'Kích hoạt thất bại', err.message || 'Mật khẩu tạm thời không chính xác. Vui lòng thử lại.');
@@ -235,7 +216,7 @@ const ActivateAccountScreen = ({ route, navigation }) => {
           {/* New password */}
           <View style={styles.inputGroup}>
             <Text style={styles.label}>Mật khẩu mới *</Text>
-            <Text style={styles.hint}>Tối thiểu 6 ký tự bảo mật</Text>
+            <Text style={styles.hint}>Tối thiểu 8 ký tự (gồm chữ và số)</Text>
             <View style={[
               styles.passwordRow,
               focusedInput === 'newPassword' ? styles.passwordRowFocused : null

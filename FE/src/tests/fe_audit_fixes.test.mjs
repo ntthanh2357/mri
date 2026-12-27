@@ -60,7 +60,7 @@ test('F-05/F-07/F-11/F-12: menu, tab thu ngân, cách gọi AI', () => {
   assert.ok(!layout.includes('HỆ THỐNG CHẨN ĐOÁN'), 'logo còn "hệ thống chẩn đoán"');
   assert.ok(/t\.key !== 'billing' \|\| !user\?\.role \|\| can\(user\.role, 'invoicePay'\)/.test(read('screens/NurseReceptionScreen.js')), 'tab thu ngân chưa theo quyền');
   for (const rel of ['screens/RegisterScreen.js', 'screens/NursePatientDetailScreen.js', 'screens/WelcomeScreen.js', 'screens/ActivateAccountScreen.js',
-    'components/InterHospitalTransferView.jsx', 'components/landing/LandingSections.js', 'screens/SystemAdminScreen.js']) {
+    'components/InterHospitalTransferView.jsx', 'components/landing/LandingSections.js']) {
     const t = read(rel);
     for (const s of ['chẩn đoán AI', 'AI chẩn đoán', 'HỆ THỐNG CHẨN ĐOÁN', 'AI hỗ trợ chẩn đoán', 'trợ lý chẩn đoán AI']) assert.ok(!t.includes(s), `${rel}: ${s}`);
   }
@@ -73,7 +73,8 @@ test('LOW: đăng xuất xóa bản nháp bệnh án; kho giấy tờ theo tài 
   assert.ok(lo.includes('await clearLocalClinicalData()') && lcd.includes("'@neuroscan_medical_record_form'") && lcd.includes("'emr_detail_'") && lcd.includes("['user']"));
   assert.ok(/`\$\{VAULT_KEY\}_\$\{id\}`/.test(read('controllers/useDocumentVault.js')), 'kho giấy tờ chưa tách theo tài khoản');
   assert.ok(/return request\(path, options \|\| \{\}\);/.test(read('utils/apiClient.js')));
-  assert.ok(/isFeatureEnabled\('bhyt'\) && \(v\.patientId\?\.profile\?\.hasBhyt/.test(read('screens/DoctorWorkQueueScreen.js')));
+  assert.ok(read('screens/DoctorWorkQueueScreen.js').includes('getPaymentGateState'));
+  assert.ok(/isFeatureEnabled\('bhyt'\)/.test(read('utils/paymentGate.js')));
   assert.ok(!fs.existsSync(path.join(SRC, 'components/PatientsView.jsx')), 'code chết PatientsView');
 });
 
@@ -86,9 +87,8 @@ test('Bình duyệt: nút "Kết luận cuối" chỉ cho bác sĩ, không phả
 
 test('Phạm vi thu hẹp: không cấp tài khoản Dược sĩ khi tắt phân hệ Dược; nhãn tab theo đúng vai trò; trang vệ sinh báo ngoài phạm vi', () => {
   const cd = read('screens/ClinicDashboardScreen.js');
-  assert.ok(cd.includes("...(isFeatureEnabled('pharmacy') ? { pharmacist: 'Dược sĩ' } : {}),"), 'tab Dược sĩ chưa theo phạm vi');
+  assert.ok(!cd.includes('showAddUserModal') && !cd.includes('handleCreateUser'), 'ClinicDashboardScreen vẫn còn modal tạo nhân viên chết');
   assert.ok(!/^\s*pharmacist: 'Dược sĩ',\s*$/m.test(cd), 'còn tab Dược sĩ cố định');
-  assert.ok(cd.includes('{ROLE_LABELS[role]}') && !cd.includes(": 'Lễ tân'}"), 'nhãn tab còn mặc định "Lễ tân" cho mọi vai trò khác');
   const sh = read('components/staff/StaffHome.js');
   assert.ok(sh.includes("role === 'cleaner' && !isFeatureEnabled('beds')") && sh.includes('{OUT_OF_SCOPE_NOTICE}'), 'trang vệ sinh chưa báo ngoài phạm vi');
   // form TẠO tài khoản (ô lọc danh sách vẫn giữ Dược sĩ để tìm tài khoản cũ)

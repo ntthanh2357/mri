@@ -5,8 +5,8 @@ import { notifyQueueChanged, subscribeQueueSync } from '../utils/queueSync';
 const POLL_MS = 5000; // đồng bộ dự phòng nhanh (kết hợp SSE + focus + tab sync)
 
 /** UC-PAT-03 — quầy tiếp đón: danh sách số hôm nay, gọi số, đánh dấu có mặt/vắng/tiếp nhận. */
-export function useQueueDesk({ onSync } = {}) {
-  const [state, setState] = useState({ loading: true, tickets: [], current: 0, nextNumber: null, settings: null, error: null });
+export function useQueueDesk({ onSync, enabled = true } = {}) {
+  const [state, setState] = useState({ loading: true, tickets: [], current: 0, cursor: 0, nextNumber: null, settings: null, error: null });
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
   const queuedRef = useRef(false);
@@ -21,6 +21,7 @@ export function useQueueDesk({ onSync } = {}) {
   }, []);
 
   const load = useCallback(async () => {
+    if (!enabled) return;
     if (inFlightRef.current) {
       queuedRef.current = true;
       return;
@@ -29,7 +30,7 @@ export function useQueueDesk({ onSync } = {}) {
     try {
       const res = await get('/api/v1/queue-tickets/today');
       if (!mountedRef.current) return;
-      setState({ loading: false, tickets: res?.data?.tickets || [], current: res?.data?.current || 0, nextNumber: res?.data?.nextNumber || null, settings: res?.data?.settings || null, error: null });
+      setState({ loading: false, tickets: res?.data?.tickets || [], current: res?.data?.current || 0, cursor: res?.data?.cursor ?? 0, nextNumber: res?.data?.nextNumber || null, settings: res?.data?.settings || null, error: null });
     } catch (err) {
       console.error('Lỗi tải danh sách số thứ tự:', err);
       if (!mountedRef.current) return;
@@ -41,9 +42,13 @@ export function useQueueDesk({ onSync } = {}) {
         load();
       }
     }
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) {
+      setState((s) => ({ ...s, loading: false }));
+      return undefined;
+    }
     load();
     return subscribeQueueSync({
       pollMs: POLL_MS,
@@ -52,7 +57,7 @@ export function useQueueDesk({ onSync } = {}) {
         if (typeof onSyncRef.current === 'function') onSyncRef.current();
       },
     });
-  }, [load]);
+  }, [enabled, load]);
 
   const act = useCallback(async (fn) => {
     try {

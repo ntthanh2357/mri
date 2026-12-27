@@ -4,10 +4,32 @@ import { isStaffPortalPath } from "./portalPath";
 
 export const navigationRef = createNavigationContainerRef();
 
+// Hàng đợi tạm cho các lệnh điều hướng đến sớm trước khi NavigationContainer mounted (vd. click push notification / 401 sớm)
+let pendingNavigationAction = null;
+
+export function flushPendingNavigation() {
+  if (!pendingNavigationAction || !navigationRef.isReady()) return;
+  const action = pendingNavigationAction;
+  pendingNavigationAction = null;
+  if (action.type === "reset") {
+    navigationRef.reset({ index: 0, routes: [{ name: action.name, params: action.params }] });
+  } else if (action.type === "navigate") {
+    navigationRef.navigate(action.name, action.params);
+  }
+}
+
 export function navigateTo(name, params) {
   if (navigationRef.isReady()) {
     navigationRef.navigate(name, params);
+  } else {
+    pendingNavigationAction = { type: "navigate", name, params };
   }
+}
+
+export function defaultRouteForRole(role) {
+  if (role === "admin" || role === "system_admin") return "AdminBackoffice";
+  if (role === "hospital_admin") return "ClinicDashboard";
+  return "Home";
 }
 
 export function resetTo(name, params) {
@@ -16,6 +38,8 @@ export function resetTo(name, params) {
       index: 0,
       routes: [{ name, params }],
     });
+  } else {
+    pendingNavigationAction = { type: "reset", name, params };
   }
 }
 

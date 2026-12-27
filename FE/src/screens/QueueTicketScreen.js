@@ -32,7 +32,7 @@ const ACTIVE = ['waiting', 'arrived', 'called', 'missed'];
 
 const STEPS = [
   { title: 'Lấy số online', text: 'Bấm "Lấy số" khi bạn chuẩn bị tới bệnh viện. Mỗi người một số, chỉ dùng trong ngày.' },
-  { title: 'Theo dõi số đang gọi', text: 'Trang tự cập nhật mỗi 30 giây, kèm số người phía trước và giờ dự kiến tới lượt.' },
+  { title: 'Theo dõi số đang gọi', text: 'Trang tự cập nhật trực tiếp, kèm số người phía trước và giờ dự kiến tới lượt.' },
   { title: 'Có mặt trước giờ dự kiến', text: 'Nên tới sớm khoảng 10–15 phút để kịp làm thủ tục.' },
   { title: 'Báo số tại quầy tiếp đón', text: 'Lễ tân gọi số của bạn để tạo lượt khám và hướng dẫn tiếp.' },
 ];
@@ -104,6 +104,17 @@ const QueueTicketScreen = ({ navigation }) => {
     if (!active) {
       return (
         <View style={styles.stack}>
+          {data?.hospitalName ? (
+            <View style={styles.hospitalBar}>
+              <Feather name="home" size={15} color={P.teal} />
+              <Text style={styles.hospitalBarText} numberOfLines={1}>{data.hospitalName}</Text>
+              {!data?.assignedHospitalId ? (
+                <Pressable onPress={() => setHospitalId(null)} accessibilityRole="button" hitSlop={8}>
+                  <Text style={styles.changeHospitalLink}>Đổi bệnh viện</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
           {ticket?.status === 'served' ? (
             <View style={[styles.banner, { backgroundColor: Colors.successBg }]}>
               <Feather name="check-circle" size={16} color={Colors.successText} />
@@ -144,7 +155,7 @@ const QueueTicketScreen = ({ navigation }) => {
             <Text style={[styles.pillText, { color: tone.fg }]}>{status.label}</Text>
           </View>
           <View style={styles.ticketDivider} />
-          <Text style={styles.ticketFoot}>Tự cập nhật mỗi 30 giây · số chỉ dùng trong hôm nay</Text>
+          <Text style={styles.ticketFoot}>Tự cập nhật trực tiếp · số chỉ dùng trong hôm nay</Text>
         </View>
 
         {ticket.status === 'called' ? (
@@ -288,6 +299,9 @@ const styles = StyleSheet.create({
   option: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 14, borderRadius: 14, borderWidth: 1, borderColor: P.line },
   optionHover: { backgroundColor: P.mintSoft },
   optionTitle: { fontSize: 15, fontWeight: '700', color: Colors.slateDark },
+  hospitalBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 14, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: P.line },
+  hospitalBarText: { flex: 1, fontSize: 14, fontWeight: '700', color: P.navy },
+  changeHospitalLink: { fontSize: 13, fontWeight: '700', color: P.teal },
   secondaryBtn: { height: 40, paddingHorizontal: 16, borderRadius: 999, borderWidth: 1, borderColor: Colors.borderStrong, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
   secondaryBtnText: { color: P.teal, fontSize: 14, fontWeight: '700' },
   dangerBtn: { height: 40, paddingHorizontal: 16, borderRadius: 999, backgroundColor: Colors.errorText, alignItems: 'center', justifyContent: 'center' },

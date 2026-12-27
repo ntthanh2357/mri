@@ -111,7 +111,7 @@ const SupportScreen = ({ navigation }) => {
       }
     } catch (err) {
       console.error('Lỗi gửi ticket:', err);
-      Alert.alert('Lỗi kết nối', 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra mạng.');
+      Alert.alert('Lỗi kết nối', err?.message || 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra mạng.');
     } finally {
       setSendingTicket(false);
     }
@@ -330,6 +330,13 @@ const SupportScreen = ({ navigation }) => {
                       </View>
                     </View>
                     <Text style={s.ticketMsg} numberOfLines={2}>{tk.message}</Text>
+                    {tk.note ? (
+                      <View style={{ backgroundColor: '#ECFDF5', borderLeftWidth: 3, borderLeftColor: '#059669', borderRadius: 6, padding: 8, marginTop: 6, marginBottom: 4 }}>
+                        <Text style={{ fontSize: 12, color: '#065F46', lineHeight: 17 }}>
+                          Phản hồi từ Quản trị viên: {tk.note}
+                        </Text>
+                      </View>
+                    ) : null}
                     <View style={s.ticketSteps}>
                       {['Đã gửi', 'Đang xử lý', 'Hoàn tất'].map((label, idx) => (
                         <View key={label} style={s.ticketStep}>

@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { Platform } from 'react-native';
 import { get, getToken } from '../services/api.service';
 import { syncScheduled } from '../services/localNotifications';
 import { buildPlan } from '../utils/notificationPlan';
@@ -11,7 +12,7 @@ export function useLocalReminderSync(reminders, ready) {
   const lastKey = useRef('');
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || Platform.OS === 'web') return;
     const key = JSON.stringify((reminders || []).map((r) => [r._id, r.time, r.status]));
     if (key === lastKey.current) return;
     lastKey.current = key;

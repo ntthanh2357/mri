@@ -29,7 +29,9 @@ import {
   Image,
 } from 'react-native';
 import { ShieldCheck, Lock, Eye, EyeOff, ArrowLeft, RefreshCw, AlertCircle } from 'lucide-react';
-import { get, post, setAuthToken } from '../services/api.service';
+import { get, post, setAuthToken, getToken } from '../services/api.service';
+import { performLogout } from '../utils/logout';
+import { defaultRouteForRole } from '../utils/navigationRef';
 import ForgotPasswordModal from '../components/ForgotPasswordModal';
 import PressableScale from '../components/PressableScale';
 import Colors from '../constants/colors';
@@ -52,6 +54,7 @@ const StaffLoginScreen = ({ navigation }) => {
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const [twoFactorError, setTwoFactorError] = useState('');
   const [twoFactorEmail, setTwoFactorEmail] = useState('');
+  const [pending2FAToken, setPending2FAToken] = useState('');
   const [resendingOtp, setResendingOtp] = useState(false);
   // [FIX] OTP debug (ENABLE_DEBUG_OTP=true) hiển thị INLINE trong form 2FA,
   // không dùng modal chặn khiến nút "Xác nhận" không bấm được trên web.
@@ -65,6 +68,11 @@ const StaffLoginScreen = ({ navigation }) => {
     let cancelled = false;
     (async () => {
       try {
+        const token = await getToken();
+        if (!token) {
+          if (!cancelled) setCheckingAuth(false);
+          return;
+        }
         const data = await get('/auth/me');
         if (cancelled) return;
         const role = data && data.user ? data.user.role : data ? data.role : null;
@@ -80,11 +88,7 @@ const StaffLoginScreen = ({ navigation }) => {
     return () => { cancelled = true; };
   }, []);
 
-  const getDestinationByRole = (role) => {
-    if (role === 'admin' || role === 'system_admin') return 'AdminBackoffice';
-    if (role === 'hospital_admin') return 'ClinicDashboard';
-    return 'Home';
-  };
+  const getDestinationByRole = (role) => defaultRouteForRole(role);
 
   const showAlert = (type, title, message, onOk) =>
     Alert.alert(title, message, [{ text: 'Tiếp tục', onPress: onOk }]);
@@ -108,8 +112,9 @@ const StaffLoginScreen = ({ navigation }) => {
 
       const role = data.user ? data.user.role : null;
 
-      // Phòng thủ doubly-safe: nếu tài khoản bệnh nhân lọt tới đây thì chặn tại FE
+      // Phòng thủ doubly-safe: nếu tài khoản bệnh nhân lọt tới đây thì chặn và dọn sạch phiên
       if (role === 'patient') {
+        await performLogout();
         showAlert('error', 'Cổng nội bộ',
           'Tài khoản của bạn thuộc phân hệ Bệnh nhân. Vui lòng sử dụng cổng bệnh nhân để đăng nhập.');
         return;
@@ -127,6 +132,7 @@ const StaffLoginScreen = ({ navigation }) => {
       // sau khi nhập đúng OTP qua /auth/verify-2fa
       if (data.requires2FA) {
         setTwoFactorEmail((data.twoFactorEmail || email).trim());
+        setPending2FAToken(data.pending2FAToken || '');
         setShowTwoFactor(true);
         // [FIX] form 2FA đã tự mô tả "mã đã được gửi tới email cơ quan" — bỏ modal chặn,
         // OTP debug (nếu có) hiển thị inline ngay trong form.
@@ -168,10 +174,13 @@ const StaffLoginScreen = ({ navigation }) => {
       const data = await post('/auth/verify-2fa', {
         email: twoFactorEmail,
         otp: twoFactorCode.trim(),
+        roleType: 'staff',
+        pending2FAToken,
       });
       // [Tách luồng] Chặn tài khoản Bệnh nhân — đề phòng mã OTP được sinh từ
       // phiên đăng nhập ở cổng khác nhưng lại được xác thực tại Cổng nội bộ.
       if (data.user && data.user.role === 'patient') {
+        await performLogout();
         showAlert('error', 'Truy cập bị từ chối',
           'Tài khoản Bệnh nhân không thể đăng nhập Cổng nội bộ. Vui lòng sử dụng Cổng bệnh nhân.');
         return;
@@ -183,6 +192,7 @@ const StaffLoginScreen = ({ navigation }) => {
         setShowTwoFactor(false);
         setTwoFactorCode('');
         setTwoFactorEmail('');
+        setPending2FAToken('');
         // Điều hướng KHÔNG kèm params: HomeScreen sẽ tự fetch /auth/me —
         // tránh lỗi serialize "user=[object Object]" trên URL web.
         navigation.reset({ index: 0, routes: [{ name: getDestinationByRole(role) }] });
@@ -199,7 +209,8 @@ const StaffLoginScreen = ({ navigation }) => {
     setTwoFactorError('');
     setResendingOtp(true);
     try {
-      const data = await post('/auth/resend-2fa', { email: twoFactorEmail });
+      const data = await post('/auth/resend-2fa', { email: twoFactorEmail, pending2FAToken });
+      if (data.pending2FAToken) setPending2FAToken(data.pending2FAToken);
       setTwoFactorError('');
       // [FIX] OTP debug hiển thị inline (mã mới) thay vì modal chặn form
       if (data.otp2FA) {

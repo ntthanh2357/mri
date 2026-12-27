@@ -6,6 +6,7 @@ import {
   TextInput,
   TouchableOpacity,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
 import Colors from '../constants/colors';
 import { apiRequest } from '../utils/apiClient';
@@ -59,6 +60,10 @@ export default function AdminAIConfigView() {
 
   const [retraining, setRetraining] = useState(false);
   const [retrainMsg, setRetrainMsg] = useState('');
+  const [retrainStatus, setRetrainStatus] = useState({ status: 'idle', current_active_model: null, result: null });
+  const [deploying, setDeploying] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [deployMsg, setDeployMsg] = useState('');
 
   const [config, setConfig] = useState({ blacklist: [], system_prompt: '' });
   const [loadingConfig, setLoadingConfig] = useState(false);
@@ -108,27 +113,107 @@ export default function AdminAIConfigView() {
     }
   }, []);
 
+  const fetchRetrainStatus = useCallback(async () => {
+    try {
+      const data = await apiRequest('/admin/ai-retrain-status');
+      if (data && (data.success || data.status)) {
+        setRetrainStatus(data);
+        if (data.status === 'running') {
+          setRetraining(true);
+        } else if (['completed', 'failed', 'idle'].includes(data.status)) {
+          setRetraining(false);
+        }
+      }
+    } catch { /* ignore polling error */ }
+  }, []);
+
   useEffect(() => {
     fetchStats();
     fetchFeedback();
     fetchConfig();
-  }, [fetchStats, fetchFeedback, fetchConfig]);
+    fetchRetrainStatus();
+  }, [fetchStats, fetchFeedback, fetchConfig, fetchRetrainStatus]);
 
-  const handleRetrain = async () => {
+  useEffect(() => {
+    if (retrainStatus.status !== 'running' && !retraining) return undefined;
+    const interval = setInterval(() => {
+      fetchRetrainStatus();
+      fetchStats();
+      fetchFeedback();
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [retrainStatus.status, retraining, fetchRetrainStatus, fetchStats, fetchFeedback]);
+
+  const handleRetrain = async (force = false) => {
     setRetraining(true);
     setRetrainMsg('');
+    setDeployMsg('');
     try {
-      const data = await apiRequest('/admin/ai-retrain', { method: 'POST' });
+      const data = await apiRequest(`/admin/ai-retrain${force ? '?force=true' : ''}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force }),
+      });
       if (data.success) {
         setRetrainMsg(data.message || 'Kích hoạt tiến trình huấn luyện lại thành công!');
-        await fetchStats();
-        await fetchFeedback();
+        await fetchRetrainStatus();
+      } else {
+        setRetrainMsg(`Lỗi: ${data.message || 'Không thể bắt đầu huấn luyện'}`);
+        setRetraining(false);
       }
     } catch (err) {
       setRetrainMsg(`Lỗi: ${err.message}`);
-    } finally {
       setRetraining(false);
     }
+  };
+
+  const handleDeployModel = async () => {
+    setDeploying(true);
+    setDeployMsg('');
+    try {
+      const data = await apiRequest('/admin/ai-retrain-deploy', { method: 'POST' });
+      if (data.success) {
+        setDeployMsg(data.message || 'Mô hình mới đã được nạp thành công vào RAM (Zero Downtime)!');
+        await fetchRetrainStatus();
+      } else {
+        setDeployMsg(`Lỗi: ${data.message || 'Triển khai thất bại'}`);
+      }
+    } catch (err) {
+      setDeployMsg(`Lỗi: ${err.message}`);
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  const handleRollbackModel = () => {
+    Alert.alert(
+      'Xác nhận hoàn tác mô hình AI',
+      'Bạn có chắc chắn muốn hoàn tác về mô hình chuẩn ban đầu?',
+      [
+        { text: 'Hủy', style: 'cancel' },
+        {
+          text: 'Hoàn tác',
+          style: 'destructive',
+          onPress: async () => {
+            setRollingBack(true);
+            setDeployMsg('');
+            try {
+              const data = await apiRequest('/admin/ai-retrain-rollback', { method: 'POST' });
+              if (data.success) {
+                setDeployMsg(data.message || 'Đã hoàn tác về mô hình chuẩn gốc thành công.');
+                await fetchRetrainStatus();
+              } else {
+                setDeployMsg(`Lỗi: ${data.message || 'Hoàn tác thất bại'}`);
+              }
+            } catch (err) {
+              setDeployMsg(`Lỗi: ${err.message}`);
+            } finally {
+              setRollingBack(false);
+            }
+          },
+        },
+      ]
+    );
   };
 
   const handleSaveConfig = async () => {
@@ -217,22 +302,73 @@ export default function AdminAIConfigView() {
             <Text style={styles.metaBoxValue}>{feedback.length}</Text>
           </View>
           <View style={styles.metaBox}>
-            <Text style={styles.metaBoxLabel}>Phiên bản mô hình</Text>
-            <Text style={[styles.metaBoxValue, { fontSize: 13 }]}>v4.2-ensemble</Text>
+            <Text style={styles.metaBoxLabel}>Mô hình đang chạy</Text>
+            <Text style={[styles.metaBoxValue, { fontSize: 12 }]} numberOfLines={1}>
+              {retrainStatus.current_active_model ? String(retrainStatus.current_active_model).split('/').pop() : 'resnet_risk_calibrated.keras'}
+            </Text>
           </View>
         </View>
         <View style={styles.readyPill}>
-          <View style={styles.readyDot} />
-          <Text style={styles.readyText}>Sẵn sàng</Text>
-        </View>
-        <TouchableOpacity style={styles.retrainBtn} onPress={handleRetrain} disabled={retraining || feedback.length === 0}>
-          <Text style={styles.retrainBtnText}>
-            {retraining ? '⏳ Đang chạy huấn luyện...' : `🤖 Chạy huấn luyện lại (${feedback.length} ca)`}
+          <View style={[styles.readyDot, { backgroundColor: retrainStatus.status === 'running' ? '#2563eb' : retrainStatus.status === 'failed' ? '#ef4444' : '#10b981' }]} />
+          <Text style={[styles.readyText, { color: retrainStatus.status === 'running' ? '#1d4ed8' : retrainStatus.status === 'failed' ? '#be123c' : '#047857' }]}>
+            {retrainStatus.status === 'running'
+              ? 'Đang Fine-Tuning'
+              : retrainStatus.status === 'completed'
+                ? 'Đã kiểm chuẩn'
+                : retrainStatus.status === 'failed'
+                  ? 'Gặp sự cố'
+                  : 'Sẵn sàng'}
           </Text>
-        </TouchableOpacity>
+        </View>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <TouchableOpacity
+            style={[styles.retrainBtn, { flex: 2, opacity: retraining || feedback.length === 0 ? 0.5 : 1 }]}
+            onPress={() => handleRetrain(feedback.length < 50)}
+            disabled={retraining || feedback.length === 0}
+          >
+            <Text style={styles.retrainBtnText}>
+              {retraining
+                ? '⏳ Đang huấn luyện...'
+                : feedback.length >= 50
+                  ? `🤖 Huấn luyện lại (${feedback.length} ca)`
+                  : `🧪 Chạy thử (${feedback.length} ca)`}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.rollbackBtn, { opacity: rollingBack || retraining ? 0.5 : 1 }]}
+            onPress={handleRollbackModel}
+            disabled={rollingBack || retraining}
+          >
+            <Text style={styles.rollbackBtnText}>{rollingBack ? '⏳...' : '↩️ Rollback'}</Text>
+          </TouchableOpacity>
+        </View>
         {!!retrainMsg && (
           <View style={[styles.msgBox, { backgroundColor: retrainMsg.startsWith('Lỗi') ? '#fef2f2' : '#EEF3FA' }]}>
             <Text style={{ fontSize: 12, fontWeight: '600', color: retrainMsg.startsWith('Lỗi') ? '#e11d48' : Colors.brandNavy }}>{retrainMsg}</Text>
+          </View>
+        )}
+        {!!deployMsg && (
+          <View style={[styles.msgBox, { backgroundColor: deployMsg.startsWith('Lỗi') ? '#fef2f2' : '#ecfdf5' }]}>
+            <Text style={{ fontSize: 12, fontWeight: '600', color: deployMsg.startsWith('Lỗi') ? '#e11d48' : '#047857' }}>{deployMsg}</Text>
+          </View>
+        )}
+        {retrainStatus.result && (
+          <View style={styles.gateCard}>
+            <Text style={styles.gateTitle}>
+              {retrainStatus.result.gate_passed ? '✅ Đạt chuẩn lâm sàng (Dual Gate Passed)' : '⚠️ Cảnh báo suy giảm (Gate Blocked)'}
+            </Text>
+            <Text style={styles.gateMeta}>
+              Accuracy: {retrainStatus.result.baseline_accuracy}% → {retrainStatus.result.retrained_accuracy}% ({retrainStatus.result.accuracy_diff || '0%'}) · Mẫu: {retrainStatus.result.samples_trained} ca
+            </Text>
+            <TouchableOpacity
+              style={[styles.deployBtn, { opacity: deploying || !retrainStatus.result.gate_passed ? 0.5 : 1 }]}
+              onPress={handleDeployModel}
+              disabled={deploying || !retrainStatus.result.gate_passed}
+            >
+              <Text style={styles.deployBtnText}>
+                {deploying ? '⏳ Đang triển khai...' : '🚀 Phê duyệt & Áp dụng (Hot-Reload)'}
+              </Text>
+            </TouchableOpacity>
           </View>
         )}
       </View>
@@ -336,8 +472,15 @@ const styles = StyleSheet.create({
   readyPill: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start', backgroundColor: '#ecfdf5', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 20 },
   readyDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#10b981' },
   readyText: { fontSize: 12, fontWeight: '700', color: '#047857' },
-  retrainBtn: { backgroundColor: '#0f172a', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
+  retrainBtn: { backgroundColor: '#0f172a', borderRadius: 12, paddingVertical: 12, paddingHorizontal: 10, alignItems: 'center', justifyContent: 'center' },
   retrainBtnText: { fontSize: 12, fontWeight: '700', color: Colors.white },
+  rollbackBtn: { backgroundColor: '#f1f5f9', borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 12, paddingVertical: 12, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center' },
+  rollbackBtnText: { fontSize: 12, fontWeight: '700', color: '#334155' },
+  gateCard: { backgroundColor: '#0f172a', borderRadius: 12, padding: 12, gap: 6, marginTop: 4 },
+  gateTitle: { fontSize: 12, fontWeight: '800', color: '#34d399' },
+  gateMeta: { fontSize: 12, color: '#cbd5e1' },
+  deployBtn: { backgroundColor: '#10b981', borderRadius: 10, paddingVertical: 10, alignItems: 'center', marginTop: 4 },
+  deployBtnText: { fontSize: 12, fontWeight: '800', color: '#022c22' },
   msgBox: { padding: 10, borderRadius: 10 },
   feedbackRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 8, borderTopWidth: 1, borderTopColor: '#f1f5f9' },
   feedbackIndex: { fontSize: 12, color: Colors.secondary, fontFamily: 'monospace', width: 20 },

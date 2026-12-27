@@ -28,12 +28,15 @@ test('mật khẩu yếu bị từ chối, mật khẩu đủ mạnh qua', () =>
 });
 
 test('các form đặt mật khẩu dùng chung quy tắc (không còn "ít nhất 6 ký tự")', () => {
-  const files = ['screens/RegisterScreen.js', 'components/ForgotPasswordModal.js', 'screens/ActivateAccountScreen.js', 'screens/LoginScreen.js', 'components/AdminUsersView.jsx'];
+  const files = ['screens/RegisterScreen.js', 'screens/WelcomeScreen.js', 'components/ForgotPasswordModal.js', 'screens/ActivateAccountScreen.js', 'components/AdminUsersView.jsx'];
   for (const f of files) {
     const src = fs.readFileSync(path.join(SRC, f), 'utf8');
     assert.match(src, /passwordPolicyError\(/, f);
     assert.doesNotMatch(src, /length < 6/, f);
   }
+  const loginSrc = fs.readFileSync(path.join(SRC, 'screens/LoginScreen.js'), 'utf8');
+  assert.match(loginSrc, /<ForgotPasswordModal/, 'LoginScreen dùng ForgotPasswordModal dùng chung');
+  assert.doesNotMatch(loginSrc, /length < 6/, 'screens/LoginScreen.js');
 });
 
 console.log(`\nSUMMARY: ${passed}/${passed + failed} PASSWORD POLICY TESTS ${failed ? 'FAILED' : 'PASSED'}`);

@@ -45,6 +45,7 @@ const isoDate = (d) => {
 const MriRoomsScreen = ({ navigation }) => {
   const { dialog, confirm, notify } = useAppDialog();
   const [me, setMe] = useState(null);
+  const [meLoaded, setMeLoaded] = useState(false);
   const [rooms, setRooms] = useState([]);
   const [schedule, setSchedule] = useState([]);
   const [weekStart, setWeekStart] = useState(() => mondayOf(new Date()));
@@ -53,28 +54,46 @@ const MriRoomsScreen = ({ navigation }) => {
   const [editing, setEditing] = useState(null); // null | 'new' | room id
   const [form, setForm] = useState(emptyRoom);
 
+  const isPlatformAdmin = ['admin', 'system_admin'].includes(me?.role);
   const canCreateDelete = ['admin', 'system_admin', 'hospital_admin'].includes(me?.role);
   const canEditRoom = ['admin', 'system_admin', 'hospital_admin', 'technician'].includes(me?.role);
-  const canRelease = ['admin', 'system_admin', ...RELEASE_ROLES].includes(me?.role);
+  const canRelease = RELEASE_ROLES.includes(me?.role);
 
   const load = useCallback(async () => {
+    if (!meLoaded) return;
     setLoading(true);
     try {
-      const [roomRes, weekRes] = await Promise.all([
-        get('/api/v1/mri-rooms'),
-        get(`/api/v1/mri-rooms/schedule/weekly?weekStart=${isoDate(weekStart)}`),
-      ]);
-      setRooms(roomRes?.data || []);
-      setSchedule(weekRes?.data?.schedule || []);
+      const requests = [get('/api/v1/mri-rooms')];
+      if (!isPlatformAdmin) {
+        requests.push(get(`/api/v1/mri-rooms/schedule/weekly?weekStart=${isoDate(weekStart)}`));
+      }
+      const results = await Promise.allSettled(requests);
+      const roomResult = results[0];
+      const weekResult = results[1];
+      if (roomResult?.status === 'fulfilled') {
+        setRooms(roomResult.value?.data || []);
+      } else {
+        throw roomResult?.reason || new Error('Không tải được phòng máy.');
+      }
+      if (weekResult?.status === 'fulfilled') {
+        setSchedule(weekResult.value?.data?.schedule || []);
+      } else {
+        setSchedule([]);
+      }
     } catch (err) {
       notify('Không tải được phòng máy', err.message || 'Vui lòng thử lại.', 'error');
     } finally {
       setLoading(false);
     }
-  }, [weekStart, notify]);
+  }, [meLoaded, isPlatformAdmin, weekStart, notify]);
 
-  useFocusEffect(useCallback(() => { load(); }, [load]));
-  useEffect(() => { get('/auth/me').then((res) => setMe(res?.user || null)).catch(() => {}); }, []);
+  useFocusEffect(useCallback(() => { if (meLoaded) load(); }, [meLoaded, load]));
+  useEffect(() => {
+    get('/auth/me')
+      .then((res) => setMe(res?.user || null))
+      .catch(() => {})
+      .finally(() => setMeLoaded(true));
+  }, []);
 
   const startEdit = (room) => {
     setEditing(room ? room._id : 'new');
@@ -265,31 +284,37 @@ const MriRoomsScreen = ({ navigation }) => {
             })()}
 
             <Text style={w.section}>Lịch tuần {isoDate(weekStart)} đến {isoDate(weekEnd)}</Text>
-            <View style={w.actions}>
-              <WorkButton label="Tuần trước" variant="ghost" onPress={() => shiftWeek(-7)} />
-              <WorkButton label="Tuần này" variant="ghost" onPress={() => setWeekStart(mondayOf(new Date()))} />
-              <WorkButton label="Tuần sau" variant="ghost" onPress={() => shiftWeek(7)} />
-            </View>
-            {!loading && schedule.map(({ room, slots }) => (
-              <WorkCard key={room._id}>
-                <View style={w.head}>
-                  <Text style={w.title}>{room.name}</Text>
-                  <Text style={room.status === 'active' ? w.status : w.statusAlert}>
-                    {ROOM_STATUS.find((s) => s.value === room.status)?.label || room.status}
-                  </Text>
+            {isPlatformAdmin ? (
+              <EmptyNote text="Tài khoản quản trị nền tảng chỉ quản lý cấu hình phòng máy MRI; lịch chụp bệnh nhân được quản lý tại từng bệnh viện." />
+            ) : (
+              <>
+                <View style={w.actions}>
+                  <WorkButton label="Tuần trước" variant="ghost" onPress={() => shiftWeek(-7)} />
+                  <WorkButton label="Tuần này" variant="ghost" onPress={() => setWeekStart(mondayOf(new Date()))} />
+                  <WorkButton label="Tuần sau" variant="ghost" onPress={() => shiftWeek(7)} />
                 </View>
-                {slots.filter((slot) => slot.status !== 'available').length === 0 ? <Text style={w.meta}>Không có lịch chụp trong tuần.</Text> : slots.filter((slot) => slot.status !== 'available').map((slot) => (
-                  <View key={slot._id} style={[w.head, { alignItems: 'center' }]}>
-                    <Text style={[w.meta, { flex: 1, minWidth: 180 }]}>
-                      {fmtDateTime(slot.startTime)} · {personName(slot.patientId)} · {SLOT_STATUS[slot.status] || slot.status}{slot.priority === 1 ? ' · Cấp cứu' : ''}
-                    </Text>
-                    {canRelease && ['booked', 'in_progress'].includes(slot.status)
-                      ? <WorkButton label="Giải phóng phòng" variant="ghost" busy={busy === slot._id} onPress={() => releaseSlot(slot)} />
-                      : null}
-                  </View>
+                {!loading && schedule.map(({ room, slots }) => (
+                  <WorkCard key={room._id}>
+                    <View style={w.head}>
+                      <Text style={w.title}>{room.name}</Text>
+                      <Text style={room.status === 'active' ? w.status : w.statusAlert}>
+                        {ROOM_STATUS.find((s) => s.value === room.status)?.label || room.status}
+                      </Text>
+                    </View>
+                    {slots.filter((slot) => slot.status !== 'available').length === 0 ? <Text style={w.meta}>Không có lịch chụp trong tuần.</Text> : slots.filter((slot) => slot.status !== 'available').map((slot) => (
+                      <View key={slot._id} style={[w.head, { alignItems: 'center' }]}>
+                        <Text style={[w.meta, { flex: 1, minWidth: 180 }]}>
+                          {fmtDateTime(slot.startTime)} · {personName(slot.patientId)} · {SLOT_STATUS[slot.status] || slot.status}{slot.priority === 1 ? ' · Cấp cứu' : ''}
+                        </Text>
+                        {canRelease && ['booked', 'in_progress'].includes(slot.status)
+                          ? <WorkButton label="Giải phóng phòng" variant="ghost" busy={busy === slot._id} onPress={() => releaseSlot(slot)} />
+                          : null}
+                      </View>
+                    ))}
+                  </WorkCard>
                 ))}
-              </WorkCard>
-            ))}
+              </>
+            )}
           </PageContainer>
         </ScrollView>
       </View>

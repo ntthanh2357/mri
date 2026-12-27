@@ -95,5 +95,41 @@ test('module lâm sàng BE có chốt chặn tài khoản nền tảng', () => {
   assert.ok(!/userRole === "admin" \|\| userRole === "system_admin"\) \{\s*return patient;/.test(be('utils/tenancy.util.js')), 'checkPatientTenancy còn cho admin xem bệnh nhân');
 });
 
+test('RoleGuard bảo vệ 10 route nội bộ/quản trị theo SoD trên cả AppNavigator và StaffPortal', () => {
+  const fe = (rel) => fs.readFileSync(path.join(ROOT, 'FE', 'src', rel), 'utf8');
+  const guardSrc = fe('components/RoleGuard.js');
+  assert.ok(guardSrc.includes('export function withRoleGuard('), 'RoleGuard phải export withRoleGuard');
+  assert.ok(guardSrc.includes('export function evaluateRoleAccess('), 'RoleGuard phải export evaluateRoleAccess');
+  // SoD invariants in ROUTE_ROLE_GROUPS
+  assert.ok(/SYSTEM_ADMIN:\s*\['admin',\s*'system_admin'\]/.test(guardSrc), 'SYSTEM_ADMIN chỉ cho admin/system_admin');
+  assert.ok(/HOSPITAL_ADMIN:\s*\['hospital_admin'\]/.test(guardSrc), 'HOSPITAL_ADMIN chỉ cho hospital_admin');
+  assert.ok(!/EMR_DASHBOARD:[^\n]*system_admin/.test(guardSrc), 'EMR_DASHBOARD không cho system_admin');
+  assert.ok(!/EMR_DASHBOARD:[^\n]*'patient'/.test(guardSrc), 'EMR_DASHBOARD không cho patient');
+  assert.ok(!/DOCTOR_WORK_QUEUE:[^\n]*'patient'/.test(guardSrc), 'DOCTOR_WORK_QUEUE không cho patient');
+
+  const guardedRoutes = [
+    'GuardedClinicDashboard',
+    'GuardedAdminBackoffice',
+    'GuardedFinancials',
+    'GuardedClinicalAudit',
+    'GuardedStaffManagement',
+    'GuardedComplianceCenter',
+    'GuardedEMRDashboard',
+    'GuardedDoctorWorkQueue',
+    'GuardedNurseReception',
+    'GuardedPharmacyQueue',
+  ];
+  for (const navFile of ['navigation/AppNavigator.js', 'navigation/StaffPortal.js']) {
+    const navSrc = fe(navFile);
+    for (const sym of guardedRoutes) {
+      assert.ok(navSrc.includes(`component={${sym}}`), `${navFile} thiếu bọc ${sym}`);
+    }
+  }
+  // Không còn double header trên AdminBackoffice
+  assert.ok(fe('navigation/AppNavigator.js').includes('name="AdminBackoffice" component={GuardedAdminBackoffice} options={{ title: \'Admin Backoffice\', headerShown: false }}'));
+  // Deep-link native scheme neuroscan://
+  assert.ok(fe('navigation/linking.js').includes("'neuroscan://'"), 'linking.js phải có prefix neuroscan://');
+});
+
 console.log(`\nSUMMARY: ${passed}/${passed + failed} CLINICAL PERMISSION TESTS PASSED${failed ? ` (${failed} failed)` : ' (100%)'}`);
 process.exit(failed ? 1 : 0);

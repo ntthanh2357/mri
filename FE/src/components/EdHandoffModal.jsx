@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Portal from './ui/Portal';
 import { useAppDialog } from './ui/AppDialog';
 import {
@@ -13,12 +13,16 @@ import {
   Scan
 } from 'lucide-react';
 import { post, put } from '../services/api.service';
+import { useCurrentRole } from '../controllers/useCurrentRole';
 
 export default function EdHandoffModal({
   isOpen,
   onClose,
-  onSuccess
+  onSuccess,
+  currentUser,
 }) {
+  const hookRole = useCurrentRole();
+  const canAcceptHandoff = ['doctor', 'department_head'].includes(currentUser?.role || hookRole);
   const [loading, setLoading] = useState(false);
   const [step, setStep] = useState('form'); // 'form' | 'created'
 
@@ -44,6 +48,25 @@ export default function EdHandoffModal({
 
   const [createdEvent, setCreatedEvent] = useState(null);
 
+  useEffect(() => {
+    if (!isOpen) {
+      setLoading(false);
+      setStep('form');
+      setHisPatientCode('');
+      setIsUnidentifiedPatient(false);
+      setPatientName('');
+      setAge('');
+      setGender('');
+      setEdDoctorName('');
+      setSituation('');
+      setBackground('');
+      setAssessment('');
+      setRecommendation('');
+      setPacsAccessionNumber('');
+      setCreatedEvent(null);
+    }
+  }, [isOpen]);
+
   // Popup thay cho alert() của trình duyệt
   const { dialog, notify } = useAppDialog();
   const alert = (msg = '') => {
@@ -62,11 +85,12 @@ export default function EdHandoffModal({
 
     setLoading(true);
     try {
+      const trimmedAge = String(age ?? '').trim();
       const res = await post('/api/v1/emergency/ed-handoff', {
         hisPatientCode: isUnidentifiedPatient ? '' : hisPatientCode,
         isUnidentifiedPatient,
         patientName: isUnidentifiedPatient ? '' : patientName,
-        age: age ? Number(age) : 40,
+        age: trimmedAge !== '' && Number.isFinite(Number(trimmedAge)) ? Number(trimmedAge) : null,
         gender,
         edDoctorName,
         situation,
@@ -330,14 +354,20 @@ export default function EdHandoffModal({
                 <p><b>Trách nhiệm hiện tại:</b> <span className="text-amber-700 font-bold uppercase">{createdEvent.isbarHandoff?.clinicalResponsibility}</span></p>
               </div>
 
-              <div className="flex items-center justify-center gap-3 pt-2">
-                <button
-                  disabled={loading}
-                  onClick={handleDoctorAccept}
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-2"
-                >
-                  <ShieldCheck className="w-4 h-4" /> Bác Sĩ Ngoại TK: Chấp Thuận Nhận Bệnh (Accept)
-                </button>
+              <div className="flex flex-col items-center justify-center gap-3 pt-2">
+                {canAcceptHandoff ? (
+                  <button
+                    disabled={loading}
+                    onClick={handleDoctorAccept}
+                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-2"
+                  >
+                    <ShieldCheck className="w-4 h-4" /> Bác Sĩ Ngoại TK: Chấp Thuận Nhận Bệnh (Accept)
+                  </button>
+                ) : (
+                  <p className="text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-4 py-2">
+                    Đã gửi thông báo — Chờ Bác sĩ hoặc Trưởng khoa Ngoại Thần Kinh chấp thuận nhận bệnh.
+                  </p>
+                )}
                 <button
                   onClick={onClose}
                   className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold rounded-xl"

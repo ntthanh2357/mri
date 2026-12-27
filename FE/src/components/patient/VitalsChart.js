@@ -28,15 +28,15 @@ const VitalsChart = ({ items }) => {
   const status = latest ? STATUS_OF[key](latest.values) : null;
 
   const renderChart = () => {
-    if (!width) return null;
+    const chartWidth = width > 0 ? width : 480;
     const { min, max } = chartRange(points, metric.band);
-    const w = width - PAD.left - PAD.right;
+    const w = chartWidth - PAD.left - PAD.right;
     const h = HEIGHT - PAD.top - PAD.bottom;
     const x = (i) => PAD.left + (points.length === 1 ? w / 2 : (i * w) / (points.length - 1));
     const y = (v) => PAD.top + h - ((v - min) / (max - min)) * h;
     const refs = key === 'bp' ? [120, 80] : [];
     return (
-      <Svg width={width} height={HEIGHT}>
+      <Svg width={width > 0 ? width : '100%'} height={HEIGHT} viewBox={`0 0 ${chartWidth} ${HEIGHT}`}>
         {key === 'bp' ? null : (
           <Rect x={PAD.left} y={y(metric.band.max)} width={w} height={Math.max(0, y(metric.band.min) - y(metric.band.max))} fill={Colors.brandGreenSoft} />
         )}

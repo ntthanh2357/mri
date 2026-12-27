@@ -6,11 +6,12 @@ import {
   ScrollView,
   TextInput,
   TouchableOpacity,
-  SafeAreaView,
   ActivityIndicator,
   useWindowDimensions,
   Modal,
+  Platform,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageContainer from '../components/layout/PageContainer';
@@ -100,24 +101,31 @@ const DAYS_OF_WEEK = [
   { label: 'Chủ Nhật', short: 'CN', key: 0 },
 ];
 
-/** Format Date object or ISO string to standard YYYY-MM-DD */
+const VN_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Ho_Chi_Minh',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+/** Format Date object or ISO string to YYYY-MM-DD strictly in Asia/Ho_Chi_Minh timezone */
 const formatDateKey = (dateInput) => {
   if (!dateInput) return '';
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
   const d = new Date(dateInput);
   if (isNaN(d.getTime())) return '';
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  return VN_DATE_FMT.format(d);
 };
 
-/** Get Monday 00:00:00 of the week containing the given date */
+/** Get Monday 00:00:00 of the Asia/Ho_Chi_Minh week containing the given date */
 const getWeekStart = (date) => {
-  const d = new Date(date);
-  const day = d.getDay();
-  const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-  const monday = new Date(d.setDate(diff));
-  monday.setHours(0, 0, 0, 0);
+  const key = formatDateKey(date);
+  if (!key) return new Date(date);
+  const [y, m, day] = key.split('-').map(Number);
+  const dow = new Date(Date.UTC(y, m - 1, day)).getUTCDay();
+  const monday = new Date(y, m - 1, day - dow + (dow === 0 ? -6 : 1), 0, 0, 0, 0);
   return monday;
 };
 
@@ -127,13 +135,23 @@ const timeToMinutes = (t) => {
   return h * 60 + m;
 };
 
+const parseStrictYmd = (raw) => {
+  const s = String(raw || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const [y, m, d] = s.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > new Date(y, m, 0).getDate()) return null;
+  return new Date(y, m - 1, d, 0, 0, 0, 0);
+};
+
 const isTimeOverlap = (aStart, aEnd, bStart, bEnd) => {
   const s1 = timeToMinutes(aStart);
   const e1 = timeToMinutes(aEnd);
   const s2 = timeToMinutes(bStart);
   const e2 = timeToMinutes(bEnd);
   if (s1 === null || e1 === null || s2 === null || e2 === null) return false;
-  return s1 < e2 && s2 < e1;
+  const end1 = e1 <= s1 ? e1 + 1440 : e1;
+  const end2 = e2 <= s2 ? e2 + 1440 : e2;
+  return s1 < end2 && s2 < end1;
 };
 
 export default function StaffSchedulingScreen({ navigation }) {
@@ -151,6 +169,7 @@ export default function StaffSchedulingScreen({ navigation }) {
   const [roleFilter, setRoleFilter] = useState('');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [busyActionId, setBusyActionId] = useState(null);
 
   // Shift Registrations & Swap Requests
   const [registrations, setRegistrations] = useState([]);
@@ -161,6 +180,7 @@ export default function StaffSchedulingScreen({ navigation }) {
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [selectedStaff, setSelectedStaff] = useState(null);
   const [selectedDate, setSelectedDate] = useState(new Date());
+  const [selectedDateText, setSelectedDateText] = useState(() => formatDateKey(new Date()));
   const [selectedSchedule, setSelectedSchedule] = useState(null);
 
   // Form Fields
@@ -200,7 +220,7 @@ export default function StaffSchedulingScreen({ navigation }) {
   };
 
   const isHospitalAdmin = useMemo(() => {
-    return ['hospital_admin', 'admin', 'system_admin'].includes(currentUser?.role);
+    return ['hospital_admin', 'department_head', 'admin', 'system_admin'].includes(currentUser?.role);
   }, [currentUser]);
 
   // Fetch Current User
@@ -210,7 +230,7 @@ export default function StaffSchedulingScreen({ navigation }) {
       if (res && res.user) {
         const u = { ...res.user, id: res.user._id || res.user.id };
         setCurrentUser(u);
-        if (!['hospital_admin', 'admin', 'system_admin'].includes(u.role)) {
+        if (!['hospital_admin', 'department_head', 'admin', 'system_admin'].includes(u.role)) {
           setActiveTab('my-schedule');
         }
       }
@@ -275,8 +295,9 @@ export default function StaffSchedulingScreen({ navigation }) {
   useEffect(() => {
     fetchCurrentUser();
     fetchStaffList();
-    // Tải ngay phiếu đăng ký của người dùng để đếm KPI / badge tab chính xác khi vào màn
+    // Tải ngay phiếu đăng ký & yêu cầu đổi ca để đếm KPI / badge tab chính xác khi vào màn
     fetchRegistrations();
+    fetchSwapRequests();
   }, []);
 
   useEffect(() => {
@@ -349,6 +370,7 @@ export default function StaffSchedulingScreen({ navigation }) {
     setSelectedSchedule(null);
     setSelectedStaff(currentUser);
     setSelectedDate(date);
+    setSelectedDateText(formatDateKey(date));
     handleSelectShiftPreset('sáng');
     setNotes('');
     setStatus('pending');
@@ -360,6 +382,7 @@ export default function StaffSchedulingScreen({ navigation }) {
     setSelectedSchedule(null);
     setSelectedStaff(staff);
     setSelectedDate(date);
+    setSelectedDateText(formatDateKey(date));
     handleSelectShiftPreset('sáng');
     setNotes('');
     setStatus('confirmed');
@@ -368,9 +391,11 @@ export default function StaffSchedulingScreen({ navigation }) {
 
   // Open Modal: Edit existing shift (Admin only, or staff if viewing)
   const handleOpenEditShift = (sched, staff, date) => {
+    const nextDate = new Date(sched.date);
     setSelectedSchedule(sched);
     setSelectedStaff(staff || sched.staffId);
-    setSelectedDate(new Date(sched.date));
+    setSelectedDate(nextDate);
+    setSelectedDateText(formatDateKey(nextDate));
     setShift(sched.shift);
     setStartTime(sched.startTime || SHIFT_CONFIG[sched.shift]?.startTime || '07:00');
     setEndTime(sched.endTime || SHIFT_CONFIG[sched.shift]?.endTime || '15:00');
@@ -380,15 +405,16 @@ export default function StaffSchedulingScreen({ navigation }) {
   };
 
   // Perform Save Schedule (Register vs Admin Assign)
-  const performSaveSchedule = async () => {
+  const performSaveSchedule = async (overrideDate = null) => {
     setSubmitting(true);
     try {
-      const targetDateKey = formatDateKey(selectedDate);
+      const targetDateKey = formatDateKey(overrideDate || selectedDate);
       let res;
 
       if (selectedSchedule) {
         // Update existing schedule (Admin)
         res = await put(`/api/v1/schedules/${selectedSchedule._id}`, {
+          date: targetDateKey,
           shift,
           startTime,
           endTime,
@@ -404,7 +430,7 @@ export default function StaffSchedulingScreen({ navigation }) {
           startTime,
           endTime,
           notes,
-          status,
+          status: status === 'pending' ? 'confirmed' : status,
         });
       } else {
         // Staff self-registers for a shift (or Admin self-registers)
@@ -439,8 +465,16 @@ export default function StaffSchedulingScreen({ navigation }) {
 
   // Save Schedule with Overlap Warning
   const handleSaveSchedule = () => {
+    const parsed = parseStrictYmd(selectedDateText);
+    if (!parsed) {
+      showDialog('Ngày không hợp lệ', 'Vui lòng nhập ngày trực đúng định dạng YYYY-MM-DD (ví dụ 2026-12-01).');
+      return;
+    }
+    if (formatDateKey(parsed) !== formatDateKey(selectedDate)) {
+      setSelectedDate(parsed);
+    }
     const staffId = selectedStaff?._id || selectedStaff?.id;
-    const siblingShifts = findSchedules(staffId, selectedDate).filter(
+    const siblingShifts = findSchedules(staffId, parsed).filter(
       (s) => !selectedSchedule || s._id !== selectedSchedule._id
     );
 
@@ -452,13 +486,13 @@ export default function StaffSchedulingScreen({ navigation }) {
         `Ca này (${startTime}-${endTime}) chồng giờ với ${SHIFT_CONFIG[conflict.shift]?.label || conflict.shift} (${conflict.startTime}-${conflict.endTime}) đã có trong ngày. Bạn có chắc chắn muốn tiếp tục lưu?`,
         [
           { text: 'Hủy bỏ', style: 'cancel' },
-          { text: 'Vẫn tiếp tục', onPress: performSaveSchedule },
+          { text: 'Vẫn tiếp tục', onPress: () => performSaveSchedule(parsed) },
         ]
       );
       return;
     }
 
-    performSaveSchedule();
+    performSaveSchedule(parsed);
   };
 
   // Delete Schedule
@@ -522,6 +556,8 @@ export default function StaffSchedulingScreen({ navigation }) {
 
   // Admin Approve Shift Registration
   const handleApproveRegistration = async (regId) => {
+    if (busyActionId) return;
+    setBusyActionId(regId);
     try {
       const res = await put(`/api/v1/schedules/registrations/${regId}/review`, {
         status: 'confirmed',
@@ -534,6 +570,8 @@ export default function StaffSchedulingScreen({ navigation }) {
       }
     } catch (err) {
       showDialog('Lỗi', err.message || 'Không thể duyệt ca trực.');
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -546,7 +584,8 @@ export default function StaffSchedulingScreen({ navigation }) {
 
   // Submit Rejection
   const handleSubmitRejection = async () => {
-    if (!rejectingItem) return;
+    if (!rejectingItem || busyActionId) return;
+    setBusyActionId(rejectingItem._id);
     try {
       const res = await put(`/api/v1/schedules/registrations/${rejectingItem._id}/review`, {
         status: 'rejected',
@@ -560,6 +599,8 @@ export default function StaffSchedulingScreen({ navigation }) {
       }
     } catch (err) {
       showDialog('Lỗi', err.message || 'Không thể từ chối ca trực.');
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -578,12 +619,17 @@ export default function StaffSchedulingScreen({ navigation }) {
       showDialog('Thiếu thông tin', 'Vui lòng nhập ngày bạn muốn đổi ca sang (YYYY-MM-DD).');
       return;
     }
+    const parsedTarget = parseStrictYmd(targetDateStr);
+    if (!parsedTarget) {
+      showDialog('Ngày không hợp lệ', 'Vui lòng nhập ngày đổi ca đúng định dạng YYYY-MM-DD (ví dụ 2026-12-01).');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await post('/api/v1/schedules/swap-requests', {
         scheduleId: swapSchedule._id,
         targetStaffId: targetStaffId || undefined,
-        targetDate: new Date(targetDateStr).toISOString(),
+        targetDate: formatDateKey(parsedTarget),
         reason: swapReason,
       });
 
@@ -602,6 +648,7 @@ export default function StaffSchedulingScreen({ navigation }) {
 
   // Admin Review Swap Request
   const handleReviewSwap = (requestId, isApproved) => {
+    if (busyActionId) return;
     showDialog(
       isApproved ? 'Duyệt đổi ca' : 'Từ chối đổi ca',
       `Bạn có chắc chắn muốn ${isApproved ? 'đồng ý phê duyệt' : 'từ chối'} yêu cầu đổi ca này?`,
@@ -610,6 +657,8 @@ export default function StaffSchedulingScreen({ navigation }) {
         {
           text: isApproved ? 'Duyệt ca' : 'Từ chối',
           onPress: async () => {
+            if (busyActionId) return;
+            setBusyActionId(requestId);
             try {
               const res = await put(`/api/v1/schedules/swap-requests/${requestId}`, {
                 status: isApproved ? 'approved' : 'rejected',
@@ -622,6 +671,8 @@ export default function StaffSchedulingScreen({ navigation }) {
               }
             } catch (err) {
               showDialog('Lỗi', err.message || 'Không thể xử lý yêu cầu đổi ca.');
+            } finally {
+              setBusyActionId(null);
             }
           },
         },
@@ -634,15 +685,24 @@ export default function StaffSchedulingScreen({ navigation }) {
     switch (role) {
       case 'doctor':
         return 'Bác sĩ Ung Thư Não';
+      case 'department_head':
+        return 'Trưởng khoa Ung Thư Não';
+      case 'radiologist':
+        return 'Bác sĩ Chẩn đoán Hình ảnh (CĐHA)';
       case 'nurse':
         return 'Điều dưỡng Hồi sức & Chăm sóc';
       case 'technician':
         return 'KTV CĐHA & MRI 3.0T';
+      case 'lab_technician':
+        return 'KTV Xét nghiệm (LIS)';
+      case 'pharmacist':
+        return 'Dược sĩ Khoa Dược';
       case 'receptionist':
         return 'Nhân viên Tiếp đón & Phân luồng';
       case 'hospital_admin':
-        return 'Trưởng Khoa / Lãnh đạo BV';
+        return 'Quản lý Bệnh viện';
       case 'admin':
+      case 'system_admin':
         return 'Quản trị viên Hệ thống';
       default:
         return role || 'Nhân sự';
@@ -749,17 +809,52 @@ export default function StaffSchedulingScreen({ navigation }) {
                 <View style={styles.filterBox}>
                   <Filter size={14} color="#64748B" />
                   <Text style={styles.filterBoxLabel}>Khoa/Chức vụ:</Text>
-                  <select
-                    value={roleFilter}
-                    onChange={(e) => setRoleFilter(e.target.value)}
-                    style={styles.filterSelectNative}
-                  >
-                    <option value="">Tất cả chức vụ lâm sàng</option>
-                    <option value="doctor">Bác sĩ Ung Thư Não</option>
-                    <option value="technician">Kỹ thuật viên CĐHA & MRI</option>
-                    <option value="nurse">Điều dưỡng Chăm sóc</option>
-                    <option value="receptionist">Nhân viên Tiếp đón</option>
-                  </select>
+                  {Platform.OS === 'web' ? (
+                    <select
+                      value={roleFilter}
+                      onChange={(e) => setRoleFilter(e.target.value)}
+                      style={styles.filterSelectNative}
+                    >
+                      <option value="">Tất cả chức vụ lâm sàng</option>
+                      <option value="doctor">Bác sĩ Ung Thư Não</option>
+                      <option value="department_head">Trưởng khoa Ung Thư Não</option>
+                      <option value="radiologist">Bác sĩ CĐHA</option>
+                      <option value="technician">Kỹ thuật viên CĐHA & MRI</option>
+                      <option value="lab_technician">KTV Xét nghiệm (LIS)</option>
+                      <option value="nurse">Điều dưỡng Chăm sóc</option>
+                      <option value="pharmacist">Dược sĩ Khoa Dược</option>
+                      <option value="receptionist">Nhân viên Tiếp đón</option>
+                    </select>
+                  ) : (
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                      {[
+                        { value: '', label: 'Tất cả' },
+                        { value: 'doctor', label: 'Bác sĩ' },
+                        { value: 'department_head', label: 'Trưởng khoa' },
+                        { value: 'radiologist', label: 'BS CĐHA' },
+                        { value: 'technician', label: 'KTV MRI' },
+                        { value: 'lab_technician', label: 'KTV XN' },
+                        { value: 'nurse', label: 'Điều dưỡng' },
+                        { value: 'pharmacist', label: 'Dược sĩ' },
+                        { value: 'receptionist', label: 'Tiếp đón' },
+                      ].map((opt) => (
+                        <TouchableOpacity
+                          key={opt.value}
+                          onPress={() => setRoleFilter(opt.value)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 6,
+                            backgroundColor: roleFilter === opt.value ? Colors.brandGreen : '#F1F5F9',
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '600', color: roleFilter === opt.value ? '#FFF' : '#334155' }}>
+                            {opt.label}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </ScrollView>
+                  )}
                 </View>
               </View>
 
@@ -1016,6 +1111,8 @@ export default function StaffSchedulingScreen({ navigation }) {
                             const IconComp = cfg.icon;
                             const isPending = sched.status === 'pending';
                             const isRejected = sched.status === 'rejected';
+                            const isConfirmed = sched.status === 'confirmed';
+                            const isOff = sched.status === 'off';
 
                             return (
                               <View
@@ -1059,7 +1156,7 @@ export default function StaffSchedulingScreen({ navigation }) {
                                           : { color: Colors.brandGreen },
                                       ]}
                                     >
-                                      {isPending ? 'Chờ duyệt' : isRejected ? 'Từ chối' : 'Đã xác nhận'}
+                                      {isPending ? 'Chờ duyệt' : isRejected ? 'Từ chối' : isOff ? 'Nghỉ phép' : 'Đã xác nhận'}
                                     </Text>
                                   </View>
                                 </View>
@@ -1083,7 +1180,7 @@ export default function StaffSchedulingScreen({ navigation }) {
                                       <Trash2 size={12} color="#B91C1C" />
                                       <Text style={styles.btnCancelPendingText}>Hủy đăng ký ca này</Text>
                                     </TouchableOpacity>
-                                  ) : (
+                                  ) : isConfirmed ? (
                                     <TouchableOpacity
                                       style={styles.btnRequestSwap}
                                       onPress={() => handleOpenSwapModal(sched)}
@@ -1091,7 +1188,7 @@ export default function StaffSchedulingScreen({ navigation }) {
                                       <RefreshCw size={12} color={Colors.brandGreen} />
                                       <Text style={styles.btnRequestSwapText}>Yêu cầu đổi ca</Text>
                                     </TouchableOpacity>
-                                  )}
+                                  ) : null}
                                 </View>
                               </View>
                             );
@@ -1282,7 +1379,8 @@ export default function StaffSchedulingScreen({ navigation }) {
                           {isHospitalAdmin && isPending && (
                             <View style={styles.adminActionRow}>
                               <TouchableOpacity
-                                style={styles.btnActionReject}
+                                style={[styles.btnActionReject, busyActionId && styles.buttonDisabled]}
+                                disabled={Boolean(busyActionId)}
                                 onPress={() => handleOpenRejectModal(reg)}
                               >
                                 <X size={14} color="#B91C1C" />
@@ -1290,11 +1388,14 @@ export default function StaffSchedulingScreen({ navigation }) {
                               </TouchableOpacity>
 
                               <TouchableOpacity
-                                style={styles.btnActionApprove}
+                                style={[styles.btnActionApprove, busyActionId && styles.buttonDisabled]}
+                                disabled={Boolean(busyActionId)}
                                 onPress={() => handleApproveRegistration(reg._id)}
                               >
                                 <Check size={14} color="#FFFFFF" />
-                                <Text style={styles.btnActionApproveText}>Phê duyệt</Text>
+                                <Text style={styles.btnActionApproveText}>
+                                  {busyActionId === reg._id ? 'Đang xử lý...' : 'Phê duyệt'}
+                                </Text>
                               </TouchableOpacity>
                             </View>
                           )}
@@ -1435,7 +1536,8 @@ export default function StaffSchedulingScreen({ navigation }) {
                           {isHospitalAdmin && isPending && (
                             <View style={styles.adminActionRow}>
                               <TouchableOpacity
-                                style={styles.btnActionReject}
+                                style={[styles.btnActionReject, busyActionId && styles.buttonDisabled]}
+                                disabled={Boolean(busyActionId)}
                                 onPress={() => handleReviewSwap(req._id, false)}
                               >
                                 <X size={14} color="#B91C1C" />
@@ -1443,11 +1545,14 @@ export default function StaffSchedulingScreen({ navigation }) {
                               </TouchableOpacity>
 
                               <TouchableOpacity
-                                style={styles.btnActionApprove}
+                                style={[styles.btnActionApprove, busyActionId && styles.buttonDisabled]}
+                                disabled={Boolean(busyActionId)}
                                 onPress={() => handleReviewSwap(req._id, true)}
                               >
                                 <Check size={14} color="#FFFFFF" />
-                                <Text style={styles.btnActionApproveText}>Duyệt</Text>
+                                <Text style={styles.btnActionApproveText}>
+                                  {busyActionId === req._id ? 'Đang xử lý...' : 'Duyệt'}
+                                </Text>
                               </TouchableOpacity>
                             </View>
                           )}
@@ -1512,24 +1617,62 @@ export default function StaffSchedulingScreen({ navigation }) {
                 <View style={styles.field}>
                   <Text style={styles.label}>Nhân viên y tế *</Text>
                   {isHospitalAdmin && !selectedSchedule ? (
-                    <View style={styles.selectWrapper}>
-                      <select
-                        value={selectedStaff?._id || selectedStaff?.id || ''}
-                        onChange={(e) => {
-                          const s = staffList.find((item) => item._id === e.target.value);
-                          if (s) setSelectedStaff(s);
-                        }}
-                        style={styles.htmlSelect}
-                      >
+                    Platform.OS === 'web' ? (
+                      <View style={styles.selectWrapper}>
+                        <select
+                          value={selectedStaff?._id || selectedStaff?.id || ''}
+                          onChange={(e) => {
+                            const s = staffList.find((item) => item._id === e.target.value);
+                            if (s) {
+                              setSelectedStaff(s);
+                              if (isHospitalAdmin && !selectedSchedule) {
+                                setStatus(s._id !== currentUser?.id ? 'confirmed' : 'pending');
+                              }
+                            }
+                          }}
+                          style={styles.htmlSelect}
+                        >
+                          {staffList
+                            .filter((s) => !['patient', 'admin', 'system_admin'].includes(s.role))
+                            .map((s) => (
+                              <option key={s._id} value={s._id}>
+                                {s.profile?.name || s.email} — {getRoleLabel(s.role)}
+                              </option>
+                            ))}
+                        </select>
+                      </View>
+                    ) : (
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
                         {staffList
                           .filter((s) => !['patient', 'admin', 'system_admin'].includes(s.role))
-                          .map((s) => (
-                            <option key={s._id} value={s._id}>
-                              {s.profile?.name || s.email} — {getRoleLabel(s.role)}
-                            </option>
-                          ))}
-                      </select>
-                    </View>
+                          .map((s) => {
+                            const isSel = (selectedStaff?._id || selectedStaff?.id) === s._id;
+                            return (
+                              <TouchableOpacity
+                                key={s._id}
+                                onPress={() => {
+                                  setSelectedStaff(s);
+                                  if (isHospitalAdmin && !selectedSchedule) {
+                                    setStatus(s._id !== currentUser?.id ? 'confirmed' : 'pending');
+                                  }
+                                }}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 6,
+                                  borderRadius: 8,
+                                  borderWidth: 1,
+                                  borderColor: isSel ? Colors.brandGreen : '#CBD5E1',
+                                  backgroundColor: isSel ? '#ECFDF5' : '#FFF',
+                                }}
+                              >
+                                <Text style={{ fontSize: 12, fontWeight: isSel ? '700' : '500', color: isSel ? '#065F46' : '#334155' }}>
+                                  {s.profile?.name || s.email}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                      </ScrollView>
+                    )
                   ) : (
                     <View style={styles.staffReadOnlyBox}>
                       <User size={16} color={Colors.brandGreen} />
@@ -1552,19 +1695,22 @@ export default function StaffSchedulingScreen({ navigation }) {
                     style={styles.input}
                     placeholder="YYYY-MM-DD (Ví dụ: 2026-09-30)"
                     placeholderTextColor={Colors.secondary}
-                    value={formatDateKey(selectedDate)}
+                    value={selectedDateText}
                     onChangeText={(val) => {
-                      const d = new Date(val);
-                      if (!isNaN(d.getTime())) {
-                        setSelectedDate(d);
-                      }
+                      setSelectedDateText(val);
+                      const d = parseStrictYmd(val);
+                      if (d) setSelectedDate(d);
                     }}
                   />
                   {/* Quick Date Presets */}
                   <View style={styles.quickDateRow}>
                     <TouchableOpacity
                       style={styles.quickDateChip}
-                      onPress={() => setSelectedDate(new Date())}
+                      onPress={() => {
+                        const today = new Date();
+                        setSelectedDate(today);
+                        setSelectedDateText(formatDateKey(today));
+                      }}
                     >
                       <Text style={styles.quickDateChipText}>Hôm nay</Text>
                     </TouchableOpacity>
@@ -1574,6 +1720,7 @@ export default function StaffSchedulingScreen({ navigation }) {
                         const d = new Date();
                         d.setDate(d.getDate() + 1);
                         setSelectedDate(d);
+                        setSelectedDateText(formatDateKey(d));
                       }}
                     >
                       <Text style={styles.quickDateChipText}>Ngày mai</Text>
@@ -1585,7 +1732,10 @@ export default function StaffSchedulingScreen({ navigation }) {
                           styles.quickDateChip,
                           isSameDay(wd, selectedDate) && styles.quickDateChipActive,
                         ]}
-                        onPress={() => setSelectedDate(wd)}
+                        onPress={() => {
+                          setSelectedDate(wd);
+                          setSelectedDateText(formatDateKey(wd));
+                        }}
                       >
                         <Text
                           style={[
@@ -1686,17 +1836,44 @@ export default function StaffSchedulingScreen({ navigation }) {
                 {isHospitalAdmin && (
                   <View style={styles.field}>
                     <Text style={styles.label}>Trạng thái ca trực</Text>
-                    <View style={styles.selectWrapper}>
-                      <select
-                        value={status}
-                        onChange={(e) => setStatus(e.target.value)}
-                        style={styles.htmlSelect}
-                      >
-                        <option value="confirmed">Đã phê duyệt (Confirmed)</option>
-                        <option value="pending">Chờ phê duyệt (Pending)</option>
-                        <option value="off">Nghỉ ca (Off)</option>
-                      </select>
-                    </View>
+                    {Platform.OS === 'web' ? (
+                      <View style={styles.selectWrapper}>
+                        <select
+                          value={status}
+                          onChange={(e) => setStatus(e.target.value)}
+                          style={styles.htmlSelect}
+                        >
+                          <option value="confirmed">Đã phê duyệt (Confirmed)</option>
+                          <option value="pending">Chờ phê duyệt (Pending)</option>
+                          <option value="off">Nghỉ ca (Off)</option>
+                        </select>
+                      </View>
+                    ) : (
+                      <View style={{ flexDirection: 'row', gap: 8 }}>
+                        {[
+                          { value: 'confirmed', label: 'Đã phê duyệt' },
+                          { value: 'pending', label: 'Chờ phê duyệt' },
+                          { value: 'off', label: 'Nghỉ ca' },
+                        ].map((opt) => (
+                          <TouchableOpacity
+                            key={opt.value}
+                            onPress={() => setStatus(opt.value)}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: status === opt.value ? Colors.brandGreen : '#CBD5E1',
+                              backgroundColor: status === opt.value ? '#ECFDF5' : '#FFF',
+                            }}
+                          >
+                            <Text style={{ fontSize: 12, fontWeight: '600', color: status === opt.value ? '#065F46' : '#334155' }}>
+                              {opt.label}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    )}
                   </View>
                 )}
               </ScrollView>
@@ -1793,22 +1970,62 @@ export default function StaffSchedulingScreen({ navigation }) {
 
               <View style={styles.field}>
                 <Text style={styles.label}>Đổi chéo với nhân sự (Để trống nếu muốn nhường ca)</Text>
-                <View style={styles.selectWrapper}>
-                  <select
-                    value={targetStaffId}
-                    onChange={(e) => setTargetStaffId(e.target.value)}
-                    style={styles.htmlSelect}
-                  >
-                    <option value="">Chọn nhân sự đổi cùng (Không bắt buộc)</option>
+                {Platform.OS === 'web' ? (
+                  <View style={styles.selectWrapper}>
+                    <select
+                      value={targetStaffId}
+                      onChange={(e) => setTargetStaffId(e.target.value)}
+                      style={styles.htmlSelect}
+                    >
+                      <option value="">Chọn nhân sự đổi cùng (Không bắt buộc)</option>
+                      {staffList
+                        .filter((s) => s._id !== currentUser?.id)
+                        .map((s) => (
+                          <option key={s._id} value={s._id}>
+                            {s.profile?.name || s.email} ({getRoleLabel(s.role)})
+                          </option>
+                        ))}
+                    </select>
+                  </View>
+                ) : (
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                    <TouchableOpacity
+                      onPress={() => setTargetStaffId('')}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: !targetStaffId ? Colors.brandGreen : '#CBD5E1',
+                        backgroundColor: !targetStaffId ? '#ECFDF5' : '#FFF',
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: '600', color: !targetStaffId ? '#065F46' : '#334155' }}>
+                        Nhường ca (Không chọn)
+                      </Text>
+                    </TouchableOpacity>
                     {staffList
                       .filter((s) => s._id !== currentUser?.id)
                       .map((s) => (
-                        <option key={s._id} value={s._id}>
-                          {s.profile?.name || s.email} ({getRoleLabel(s.role)})
-                        </option>
+                        <TouchableOpacity
+                          key={s._id}
+                          onPress={() => setTargetStaffId(s._id)}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 8,
+                            borderWidth: 1,
+                            borderColor: targetStaffId === s._id ? Colors.brandGreen : '#CBD5E1',
+                            backgroundColor: targetStaffId === s._id ? '#ECFDF5' : '#FFF',
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '600', color: targetStaffId === s._id ? '#065F46' : '#334155' }}>
+                            {s.profile?.name || s.email}
+                          </Text>
+                        </TouchableOpacity>
                       ))}
-                  </select>
-                </View>
+                  </ScrollView>
+                )}
               </View>
 
               <View style={styles.field}>
@@ -1903,10 +2120,13 @@ export default function StaffSchedulingScreen({ navigation }) {
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  style={styles.modalDeleteBtn}
+                  style={[styles.modalDeleteBtn, busyActionId && styles.buttonDisabled]}
+                  disabled={Boolean(busyActionId)}
                   onPress={handleSubmitRejection}
                 >
-                  <Text style={styles.modalDeleteText}>Xác nhận từ chối</Text>
+                  <Text style={styles.modalDeleteText}>
+                    {busyActionId ? 'Đang xử lý...' : 'Xác nhận từ chối'}
+                  </Text>
                 </TouchableOpacity>
               </View>
             </View>

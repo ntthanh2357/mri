@@ -6,11 +6,12 @@ import {
   ScrollView,
   TextInput,
   TouchableOpacity,
-  SafeAreaView,
   ActivityIndicator,
   Alert,
+  Platform,
   useWindowDimensions,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageHeader from '../components/layout/PageHeader';
@@ -18,6 +19,8 @@ import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../compone
 import PageTabs from '../components/layout/PageTabs';
 import PageContainer from '../components/layout/PageContainer';
 import { get, post, put } from '../services/api.service';
+import { isFeatureEnabled } from '../constants/featureScope';
+import { passwordPolicyError } from '../utils/passwordPolicy';
 import { Plus, Save, Users, Search, Lock, Unlock } from 'lucide-react';
 
 const ROLE_LABELS = {
@@ -28,9 +31,20 @@ const ROLE_LABELS = {
   nurse: 'Điều dưỡng Hồi sức & Chăm sóc',
   technician: 'Kỹ thuật viên CĐHA & MRI',
   receptionist: 'Nhân viên Tiếp đón & Thu ngân',
-  pharmacist: 'Dược sĩ Bệnh viện (Khoa Dược)',
-  hospital_admin: 'Ban Lãnh đạo Khoa / Quản lý',
+  ...(isFeatureEnabled('pharmacy') ? { pharmacist: 'Dược sĩ Bệnh viện (Khoa Dược)' } : {}),
 };
+
+const DEPT_OPTIONS = [
+  { value: 'KUTN-SURG', label: 'Đơn nguyên Phẫu thuật & Hồi tỉnh Mở Sọ (KUTN-SURG)' },
+  { value: 'KUTN-ICU', label: 'Đơn nguyên Hồi sức Cấp cứu U Não - Neuro-ICU (KUTN-ICU)' },
+  { value: 'KUTN-CHEMO', label: 'Đơn nguyên Hóa trị & Xạ trị U Não - Phác đồ Stupp (KUTN-CHEMO)' },
+  { value: 'KUTN-PAL', label: 'Đơn nguyên Chăm sóc Giảm nhẹ & Phục hồi (KUTN-PAL)' },
+  { value: 'KUTN-CLI', label: 'Phòng khám Chuyên khoa U Não & Tiếp đón (KUTN-CLI)' },
+  { value: 'KCDHA', label: 'Khoa Chẩn đoán Hình ảnh Thần kinh & Mini-PACS (KCDHA)' },
+  ...(isFeatureEnabled('pharmacy') ? [{ value: 'KD', label: 'Khoa Dược Lâm sàng & Pha chế Hóa chất (KD)' }] : []),
+  { value: 'KXN', label: 'Khoa Xét nghiệm & GPB Sinh học Phân tử (KXN)' },
+  { value: 'KUTN', label: 'Khoa Ung Thư Não - Văn phòng Khoa (KUTN)' },
+];
 
 export default function StaffManagementScreen({ navigation }) {
   const [activeRoleTab, setActiveRoleTab] = useState('doctor');
@@ -81,6 +95,11 @@ export default function StaffManagementScreen({ navigation }) {
       Alert.alert('Yêu cầu', 'Vui lòng nhập đầy đủ các trường thông tin.');
       return;
     }
+    const pwdErr = passwordPolicyError(newUserPassword);
+    if (pwdErr) {
+      Alert.alert('Mật khẩu chưa đạt yêu cầu', pwdErr);
+      return;
+    }
     setCreatingUser(true);
     try {
       // Không gửi hospitalId từ client — BE sẽ tự lấy từ JWT để bảo mật
@@ -93,7 +112,7 @@ export default function StaffManagementScreen({ navigation }) {
       });
 
       if (response.success || response.user) {
-        Alert.alert('Thành công', `Đã cấp tài khoản thành công cho ${newUserName} (${ROLE_LABELS[activeRoleTab].toUpperCase()})!`);
+        Alert.alert('Thành công', `Đã cấp tài khoản thành công cho ${newUserName} (${(ROLE_LABELS[activeRoleTab] || activeRoleTab).toUpperCase()})!`);
         setNewUserName('');
         setNewUserEmail('');
         setNewUserPassword('');
@@ -104,7 +123,7 @@ export default function StaffManagementScreen({ navigation }) {
       }
     } catch (err) {
       console.error('Error creating user:', err);
-      Alert.alert('Lỗi kết nối', 'Không thể kết nối đến máy chủ.');
+      Alert.alert('Lỗi', err?.message || 'Không thể kết nối đến máy chủ.');
     } finally {
       setCreatingUser(false);
     }
@@ -113,7 +132,11 @@ export default function StaffManagementScreen({ navigation }) {
 
   const [grantTarget, setGrantTarget] = useState(null);
   const [licenseNote, setLicenseNote] = useState('');
-  const updateImagingSignPermission = async (staffId, canSignImaging, note) => {
+  const [busyStaffId, setBusyStaffId] = useState(null);
+
+  const performUpdateImagingSignPermission = async (staffId, canSignImaging, note) => {
+    if (busyStaffId) return;
+    setBusyStaffId(staffId);
     try {
       const res = await put(`/admin/staff/${staffId}/imaging-sign-permission`, { canSignImaging, licenseNote: note });
       Alert.alert('Thành công', res?.message || 'Đã cập nhật quyền ký CĐHA.');
@@ -122,10 +145,34 @@ export default function StaffManagementScreen({ navigation }) {
       fetchHospitalStaff();
     } catch (err) {
       Alert.alert('Lỗi', err.message || 'Không cập nhật được quyền ký CĐHA.');
+    } finally {
+      setBusyStaffId(null);
     }
   };
 
+  const updateImagingSignPermission = (staffId, canSignImaging, note) => {
+    if (busyStaffId) return;
+    if (!canSignImaging) {
+      if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        if (!window.confirm('Bạn có chắc chắn muốn thu hồi quyền ký báo cáo CĐHA của Trưởng khoa này?')) return;
+        performUpdateImagingSignPermission(staffId, false, note);
+      } else {
+        Alert.alert(
+          'Xác nhận thu hồi quyền',
+          'Bạn có chắc chắn muốn thu hồi quyền ký báo cáo CĐHA của Trưởng khoa này?',
+          [
+            { text: 'Hủy', style: 'cancel' },
+            { text: 'Thu hồi', style: 'destructive', onPress: () => performUpdateImagingSignPermission(staffId, false, note) },
+          ]
+        );
+      }
+      return;
+    }
+    performUpdateImagingSignPermission(staffId, canSignImaging, note);
+  };
+
   const handleToggleLock = async (staffId, email, isLocked) => {
+    if (busyStaffId) return;
     const actionText = isLocked ? 'MỞ KHÓA' : 'KHÓA';
     Alert.alert(
       'Xác nhận',
@@ -136,6 +183,7 @@ export default function StaffManagementScreen({ navigation }) {
           text: actionText,
           style: isLocked ? 'default' : 'destructive',
           onPress: async () => {
+            setBusyStaffId(staffId);
             try {
               const res = await put(`/api/v1/hospital/staff/${staffId}/toggle-lock`, {});
               if (res && res.success) {
@@ -145,6 +193,8 @@ export default function StaffManagementScreen({ navigation }) {
             } catch (err) {
               console.error('Lỗi khi thay đổi trạng thái khóa:', err);
               Alert.alert('Lỗi', err.message || 'Thay đổi trạng thái thất bại.');
+            } finally {
+              setBusyStaffId(null);
             }
           },
         },
@@ -230,7 +280,7 @@ export default function StaffManagementScreen({ navigation }) {
                   <Text style={styles.label}>Mật khẩu ban đầu *</Text>
                   <TextInput
                     style={styles.input}
-                    placeholder="Nhập từ 6 ký tự trở lên"
+                    placeholder="Tối thiểu 8 ký tự, gồm cả chữ và số"
                     placeholderTextColor={Colors.secondary}
                     secureTextEntry
                     value={newUserPassword}
@@ -241,34 +291,54 @@ export default function StaffManagementScreen({ navigation }) {
 
                 <View style={styles.field}>
                   <Text style={styles.label}>Đơn nguyên / Khoa phòng lâm sàng *</Text>
-                  <View style={{ borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, overflow: 'hidden', backgroundColor: '#F8FAFC' }}>
-                    <select
-                      value={newDepartmentId}
-                      onChange={(e) => setNewDepartmentId(e.target.value)}
-                      style={{
-                        width: '100%',
-                        height: 40,
-                        paddingLeft: 12,
-                        paddingRight: 12,
-                        fontSize: 13,
-                        color: Colors.brandNavy,
-                        border: 'none',
-                        outlineStyle: 'none',
-                        backgroundColor: 'transparent',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <option value="KUTN-SURG">Đơn nguyên Phẫu thuật & Hồi tỉnh Mở Sọ (KUTN-SURG)</option>
-                      <option value="KUTN-ICU">Đơn nguyên Hồi sức Cấp cứu U Não - Neuro-ICU (KUTN-ICU)</option>
-                      <option value="KUTN-CHEMO">Đơn nguyên Hóa trị & Xạ trị U Não - Phác đồ Stupp (KUTN-CHEMO)</option>
-                      <option value="KUTN-PAL">Đơn nguyên Chăm sóc Giảm nhẹ & Phục hồi (KUTN-PAL)</option>
-                      <option value="KUTN-CLI">Phòng khám Chuyên khoa U Não & Tiếp đón (KUTN-CLI)</option>
-                      <option value="KCDHA">Khoa Chẩn đoán Hình ảnh Thần kinh & Mini-PACS (KCDHA)</option>
-                      <option value="KD">Khoa Dược Lâm sàng & Pha chế Hóa chất (KD)</option>
-                      <option value="KXN">Khoa Xét nghiệm & GPB Sinh học Phân tử (KXN)</option>
-                      <option value="KUTN">Khoa Ung Thư Não - Văn phòng Khoa (KUTN)</option>
-                    </select>
-                  </View>
+                  {Platform.OS === 'web' ? (
+                    <View style={{ borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, overflow: 'hidden', backgroundColor: '#F8FAFC' }}>
+                      <select
+                        value={newDepartmentId}
+                        onChange={(e) => setNewDepartmentId(e.target.value)}
+                        style={{
+                          width: '100%',
+                          height: 40,
+                          paddingLeft: 12,
+                          paddingRight: 12,
+                          fontSize: 13,
+                          color: Colors.brandNavy,
+                          border: 'none',
+                          outlineStyle: 'none',
+                          backgroundColor: 'transparent',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {DEPT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </View>
+                  ) : (
+                    <View style={{ gap: 6 }}>
+                      {DEPT_OPTIONS.map((opt) => {
+                        const selected = newDepartmentId === opt.value;
+                        return (
+                          <TouchableOpacity
+                            key={opt.value}
+                            onPress={() => setNewDepartmentId(opt.value)}
+                            style={{
+                              paddingHorizontal: 12,
+                              paddingVertical: 8,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: selected ? Colors.brandGreen : '#E2E8F0',
+                              backgroundColor: selected ? '#ECFDF5' : '#F8FAFC',
+                            }}
+                          >
+                            <Text style={{ fontSize: 12, fontWeight: selected ? '700' : '500', color: selected ? '#065F46' : Colors.brandNavy }}>
+                              {opt.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  )}
                 </View>
 
                 <TouchableOpacity
@@ -353,8 +423,9 @@ export default function StaffManagementScreen({ navigation }) {
                             </View>
 
                             <TouchableOpacity
+                              disabled={busyStaffId === item._id}
                               onPress={() => handleToggleLock(item._id, item.email, item.isLocked)}
-                              style={[styles.lockButton, item.isLocked ? styles.unlockButton : styles.lockButton]}
+                              style={[styles.lockButton, item.isLocked ? styles.unlockButton : styles.lockButton, busyStaffId === item._id && { opacity: 0.6 }]}
                             >
                               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                                 {item.isLocked ? <Unlock size={12} color={Colors.brandGreenPressed} /> : <Lock size={12} color="#475569" />}
@@ -380,7 +451,7 @@ export default function StaffManagementScreen({ navigation }) {
                                     onChangeText={setLicenseNote}
                                   />
                                   <View style={{ flexDirection: 'row', gap: 8 }}>
-                                    <TouchableOpacity style={styles.lockButton} onPress={() => updateImagingSignPermission(item._id, true, licenseNote)}>
+                                    <TouchableOpacity disabled={busyStaffId === item._id} style={[styles.lockButton, busyStaffId === item._id && { opacity: 0.6 }]} onPress={() => updateImagingSignPermission(item._id, true, licenseNote)}>
                                       <Text style={styles.lockButtonText}>Xác nhận cấp quyền</Text>
                                     </TouchableOpacity>
                                     <TouchableOpacity style={styles.lockButton} onPress={() => { setGrantTarget(null); setLicenseNote(''); }}>
@@ -390,7 +461,8 @@ export default function StaffManagementScreen({ navigation }) {
                                 </View>
                               ) : (
                                 <TouchableOpacity
-                                  style={[styles.lockButton, { alignSelf: 'flex-start' }]}
+                                  disabled={busyStaffId === item._id}
+                                  style={[styles.lockButton, { alignSelf: 'flex-start' }, busyStaffId === item._id && { opacity: 0.6 }]}
                                   onPress={() => (item.canSignImaging ? updateImagingSignPermission(item._id, false, '') : setGrantTarget(item._id))}
                                 >
                                   <Text style={styles.lockButtonText}>{item.canSignImaging ? 'Thu hồi quyền ký CĐHA' : 'Cấp quyền ký CĐHA'}</Text>

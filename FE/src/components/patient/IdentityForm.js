@@ -25,14 +25,20 @@ const toDisplayDate = (d) => {
   const t = new Date(d);
   return isNaN(t) ? '' : `${String(t.getDate()).padStart(2, '0')}/${String(t.getMonth() + 1).padStart(2, '0')}/${t.getFullYear()}`;
 };
-/** "31/12/2027" → "2027-12-31"; rỗng → ''; sai → null */
+/** "31/12/2027" → "2027-12-31"; rỗng → ''; sai (hoặc tràn lịch như 31/02/2027) → null */
 const parseDisplayDate = (s) => {
   const v = (s || '').trim();
   if (!v) return '';
   const m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (!m) return null;
+  const d = Number(m[1]);
+  const mo = Number(m[2]);
+  const y = Number(m[3]);
   const iso = `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
-  return isNaN(new Date(iso)) ? null : iso;
+  const dt = new Date(`${iso}T00:00:00.000Z`);
+  if (isNaN(dt.getTime())) return null;
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) return null;
+  return iso;
 };
 
 const Field = ({ label, hint, children }) => (

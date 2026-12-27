@@ -6,12 +6,12 @@ import {
   ScrollView,
   TouchableOpacity,
   ActivityIndicator,
-  SafeAreaView,
   Platform,
   Linking,
   Image,
   useWindowDimensions,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Config from '../constants/config';
 import Colors from '../constants/colors';
 import { Feather } from '@expo/vector-icons';
@@ -22,6 +22,7 @@ import { apiRequest } from '../utils/apiClient';
 import { FileText, Image as ImageIcon, Paperclip, AlertTriangle } from 'lucide-react';
 import DocTypeIcon from '../components/DocTypeIcon';
 import { extractMedications, extractOrders } from '../utils/clinicalText';
+import { safeStorage } from '../utils/safeStorage';
 
 // ── Schemas ───────────────────────────────────────────────────────────────────
 // field types:
@@ -29,6 +30,8 @@ import { extractMedications, extractOrders } from '../utils/clinicalText';
 //   multiline:true  → TextInput multiline
 //   type:'radio'    → single-select (value = string)
 //   type:'checkbox' → multi-select  (value = comma-separated string)
+
+const CHECK_PRESCRIPTION_ROLES = ['doctor', 'department_head', 'pharmacist', 'hospital_admin'];
 
 const DOC_SCHEMAS = {
   mau_kham_benh: {
@@ -38,6 +41,11 @@ const DOC_SCHEMAS = {
       { key: 'maSo', label: 'Mã bệnh nhân / ID' },
       { key: 'doiTuong', label: 'Đối tượng', type: 'radio', options: ['Thu phí', 'BHYT', 'Miễn phí', 'Khác'] },
       { key: 'lyDoKham', label: 'Yêu cầu / Lý do khám', multiline: true },
+      { key: 'mach', label: 'Mạch (lần/phút)' },
+      { key: 'huyetAp', label: 'Huyết áp (mmHg)' },
+      { key: 'nhietDo', label: 'Nhiệt độ (°C)' },
+      { key: 'nhipTho', label: 'Nhịp thở (lần/phút)' },
+      { key: 'spo2', label: 'SpO2 (%)' },
     ],
   },
 
@@ -250,12 +258,12 @@ const RenderFileIcon = ({ fileName, fileType, docType, isUpload }) => {
     if (type.includes('image') || name.match(/\.(jpg|jpeg|png|webp|heic)$/)) return <ImageIcon size={20} color={Colors.brandGreen} />;
     return <Paperclip size={20} color={Colors.slateMuted} />;
   }
-  return <DocTypeIcon docType={docType} size={20} color={Colors.brandGreen} />;
+  return <DocTypeIcon type={docType} size={20} color={Colors.brandGreen} />;
 };
 
 // ── SavedDocRow ───────────────────────────────────────────────────────────────
 
-const SavedDocRow = ({ savedDoc, fields, index, onView, onOpen }) => {
+const SavedDocRow = ({ savedDoc, docKey, fields, index, onView, onOpen }) => {
   const isUpload = savedDoc.storageType === 'upload';
 
   // 2 trường đầu có dữ liệu, dạng "Nhãn: giá trị" để bệnh nhân nhận ra giấy tờ nào.
@@ -277,7 +285,7 @@ const SavedDocRow = ({ savedDoc, fields, index, onView, onOpen }) => {
         accessibilityLabel={isUpload ? `Mở tệp ${savedDoc.fileName || ''}` : 'Xem nội dung giấy tờ'}
       >
         <View style={styles.savedIcon}>
-          <RenderFileIcon fileName={savedDoc.fileName} fileType={savedDoc.fileType} docType={savedDoc.docType} isUpload={isUpload} />
+          <RenderFileIcon fileName={savedDoc.fileName} fileType={savedDoc.fileType} docType={savedDoc.docKey || savedDoc.docType || docKey} isUpload={isUpload} />
         </View>
         <View style={styles.savedRowInfo}>
           <Text style={styles.savedRowTitle} numberOfLines={1}>
@@ -324,37 +332,58 @@ const DocumentDetailScreen = ({ route, navigation }) => {
     if (doc?.docKey !== 'toa_thuoc' && doc?.docKey !== 'mri' && doc?.docKey !== 'ct_scan' && doc?.docKey !== 'phieu_chi_dinh') {
       return;
     }
+    let cancelled = false;
+    let delayDebounceId = null;
 
-    const meds = extractMedications(formData.danhSachThuoc || '');
-    const orders = extractOrders(formData);
-
-    if (meds.length === 0 && orders.length === 0) {
-      setWarnings([]);
-      return;
-    }
-
-    const delayDebounceId = setTimeout(async () => {
-      setChecking(true);
+    const runSafetyCheck = async () => {
+      let currentUser = null;
       try {
-        const res = await apiRequest('/api/drugs/check-prescription', {
-          method: 'POST',
-          body: JSON.stringify({
-            patientId,
-            medications: meds,
-            orders,
-          }),
-        });
-        if (res && res.data) {
-          setWarnings(res.data.warnings || []);
-        }
-      } catch (err) {
-        console.log('Error checking clinical safety:', err);
-      } finally {
-        setChecking(false);
+        const raw = (await safeStorage.getItemAsync?.('user')) ?? safeStorage.getItem('user');
+        currentUser = JSON.parse(raw || 'null');
+      } catch {
+        currentUser = null;
       }
-    }, 800);
+      if (cancelled || !currentUser?.role || !CHECK_PRESCRIPTION_ROLES.includes(currentUser.role)) {
+        return;
+      }
 
-    return () => clearTimeout(delayDebounceId);
+      const meds = extractMedications(formData.danhSachThuoc || '');
+      const orders = extractOrders(formData);
+
+      if (meds.length === 0 && orders.length === 0) {
+        setWarnings([]);
+        return;
+      }
+
+      delayDebounceId = setTimeout(async () => {
+        if (cancelled) return;
+        setChecking(true);
+        try {
+          const res = await apiRequest('/api/drugs/check-prescription', {
+            method: 'POST',
+            body: JSON.stringify({
+              patientId,
+              medications: meds,
+              orders,
+            }),
+          });
+          if (!cancelled && res && res.data) {
+            setWarnings(res.data.warnings || []);
+          }
+        } catch (err) {
+          console.log('Error checking clinical safety:', err);
+        } finally {
+          if (!cancelled) setChecking(false);
+        }
+      }, 800);
+    };
+
+    runSafetyCheck();
+
+    return () => {
+      cancelled = true;
+      if (delayDebounceId) clearTimeout(delayDebounceId);
+    };
   }, [formData, doc?.docKey, patientId]);
 
   // ── View manual data ───────────────────────────────────────────────────────
@@ -376,7 +405,7 @@ const DocumentDetailScreen = ({ route, navigation }) => {
   const handleOpenFile = (savedDoc) => {
     const fullUrl = buildFileUrl(savedDoc.fileUrl);
     if (!fullUrl) return;
-    if (Platform.OS === 'web') window.open(fullUrl, '_blank');
+    if (Platform.OS === 'web') window.open(fullUrl, '_blank', 'noopener,noreferrer');
     else Linking.openURL(fullUrl).catch(() => {});
   };
 
@@ -402,6 +431,7 @@ const DocumentDetailScreen = ({ route, navigation }) => {
             key={sd._id || i}
             index={i}
             savedDoc={sd}
+            docKey={doc?.docKey}
             fields={fields}
             onView={() => handleViewManual(sd)}
             onOpen={() => handleOpenFile(sd)}
@@ -419,7 +449,7 @@ const DocumentDetailScreen = ({ route, navigation }) => {
       <FadeIn style={styles.sheet}>
         <View style={styles.sheetHeader}>
           <View style={styles.sheetIcon}>
-            <DocTypeIcon docType={doc?.docKey} size={22} color={Colors.brandGreen} />
+            <DocTypeIcon type={doc?.docKey} size={22} color={Colors.brandGreen} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={styles.sheetTitle}>{schema?.title || doc?.label}</Text>

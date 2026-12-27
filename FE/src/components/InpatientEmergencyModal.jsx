@@ -69,16 +69,36 @@ export default function InpatientEmergencyModal({
   const [summaryNotes, setSummaryNotes] = useState('');
 
   useEffect(() => {
+    setActiveTab('overview');
+    setOrderText('');
+    setIsControlledSubstance(false);
+    setNurseReceivedId('');
+    setHemodynamicStable(false);
+    setRespiratoryStable(false);
+    setImplantPassed(false);
+    setMrEquipmentReady(false);
+    setMriNote('');
+    setIcuNote('');
+    setShowCancelPrompt(false);
+    setCancelReason('');
+    setOutcome('emergency_or_transferred');
+    setSummaryNotes('');
+    setLoading(false);
+
     if (existingEvent) {
       setEventData(existingEvent);
-      if (existingEvent.clinicalSeverity) {
-        setGcsScore(existingEvent.clinicalSeverity.gcsScore || '');
-        setNews2Score(existingEvent.clinicalSeverity.news2Score || '');
-        setAcuteSigns(existingEvent.clinicalSeverity.acuteSigns || []);
-        setReasonNotes(existingEvent.clinicalSeverity.reasonNotes || '');
-      }
+      setGcsScore(existingEvent.clinicalSeverity?.gcsScore || '');
+      setNews2Score(existingEvent.clinicalSeverity?.news2Score || '');
+      setAcuteSigns(existingEvent.clinicalSeverity?.acuteSigns || []);
+      setReasonNotes(existingEvent.clinicalSeverity?.reasonNotes || '');
+    } else {
+      setEventData(null);
+      setGcsScore('');
+      setNews2Score('');
+      setAcuteSigns([]);
+      setReasonNotes('');
     }
-  }, [existingEvent]);
+  }, [isOpen, existingEvent?._id, bed?._id, patient?._id]);
 
   // Popup thay cho alert() của trình duyệt
   const { dialog, notify } = useAppDialog();
@@ -92,8 +112,8 @@ export default function InpatientEmergencyModal({
 
   const patientName = patient?.profile?.name || patient?.profile?.fullName || bed?.currentPatientId?.profile?.name || 'Bệnh nhân nội trú';
   const patientId = patient?._id || bed?.currentPatientId?._id;
-  const roomNumber = bed?.roomNumber || 'P.302';
-  const bedNumber = bed?.bedNumber || 'G.01';
+  const roomNumber = bed?.roomNumber || eventData?.location?.roomNumber || existingEvent?.location?.roomNumber || '—';
+  const bedNumber = bed?.bedNumber || eventData?.location?.bedNumber || existingEvent?.location?.bedNumber || '—';
 
   // 1-Chạm kích hoạt cấp cứu
   const handleOneTouchTrigger = async () => {
@@ -591,7 +611,7 @@ export default function InpatientEmergencyModal({
                     </button>
 )}
 
-                    {canLeadEmergency && (
+                    {canLeadEmergency && isFeatureEnabled('beds') && (
 <button
                       onClick={() => setActiveTab('icu_bed')}
                       className="p-3 bg-slate-50 hover:bg-slate-100 rounded-xl border border-slate-200 text-left transition-all"

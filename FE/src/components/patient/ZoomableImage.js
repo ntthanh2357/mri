@@ -20,16 +20,28 @@ const ZoomableImage = ({ uri, label, height = 360 }) => {
 
   const zoom = ZOOMS[level];
   const width = boxWidth * zoom;
-  const step = (icon, name, to, disabled) => (
-    <Pressable onPress={() => setLevel(to)} disabled={disabled} accessibilityRole="button" accessibilityLabel={name} hitSlop={4}
-      style={({ hovered }) => [styles.step, hovered && !disabled && styles.stepHover, disabled && styles.disabled]}>
+  const step = (icon, name, delta, disabled) => (
+    <Pressable
+      onPress={() => setLevel((prev) => Math.max(0, Math.min(ZOOMS.length - 1, prev + delta)))}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={name}
+      hitSlop={4}
+      style={({ hovered }) => [styles.step, hovered && !disabled && styles.stepHover, disabled && styles.disabled]}
+    >
       <Feather name={icon} size={16} color={Colors.slateDark} />
     </Pressable>
   );
 
   return (
     <View style={styles.wrap}>
-      <View style={[styles.box, { height }]} onLayout={(e) => setBoxWidth(Math.floor(e.nativeEvent.layout.width) - 2)}>
+      <View
+        style={[styles.box, { height }]}
+        onLayout={(e) => {
+          const nextW = Math.floor(e.nativeEvent.layout.width) - 2;
+          setBoxWidth((prev) => (prev === nextW ? prev : nextW));
+        }}
+      >
         {boxWidth > 0 ? (
           <ScrollView>
             <ScrollView horizontal>
@@ -39,9 +51,9 @@ const ZoomableImage = ({ uri, label, height = 360 }) => {
         ) : null}
       </View>
       <View style={styles.bar}>
-        {step('zoom-out', 'Thu nhỏ ảnh', level - 1, level === 0)}
+        {step('zoom-out', 'Thu nhỏ ảnh', -1, level === 0)}
         <Text style={styles.zoomText} accessibilityLiveRegion="polite">{Math.round(zoom * 100)}%</Text>
-        {step('zoom-in', 'Phóng to ảnh', level + 1, level === ZOOMS.length - 1)}
+        {step('zoom-in', 'Phóng to ảnh', 1, level === ZOOMS.length - 1)}
         <View style={styles.grow} />
         <Text accessibilityRole="link" onPress={() => Linking.openURL(uri)} style={styles.link}>Mở ảnh ở tab mới</Text>
       </View>

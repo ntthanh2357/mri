@@ -6,17 +6,16 @@ import PageContainer from '../components/layout/PageContainer';
 import Colors from '../constants/colors';
 import { useAppDialog } from '../components/ui/AppDialog';
 import { get, post } from '../services/api.service';
-import { WorkButton, WorkCard, StatTiles, fmtDate, workStyles as w } from '../components/staff/WorkUI';
+import { WorkButton, WorkCard, workStyles as w } from '../components/staff/WorkUI';
 
-// Ban Giám đốc: gói dịch vụ, dung lượng và sao lưu. Quản trị nền tảng: toàn vẹn nhật ký và chuẩn hóa dữ liệu.
+// Ban Giám đốc: theo dõi tuân thủ lâm sàng & hướng dẫn phân quyền hạ tầng. Quản trị hệ thống (CNTT): lưu trữ, toàn vẹn nhật ký và chuẩn hóa dữ liệu.
 
 const PLATFORM_ROLES = ['admin', 'system_admin'];
-const STORAGE_ROLES = ['admin', 'hospital_admin'];
+const STORAGE_ROLES = ['admin', 'system_admin'];
 
 const ComplianceCenterScreen = ({ navigation }) => {
   const { dialog, confirm, notify } = useAppDialog();
   const [role, setRole] = useState(null);
-  const [subscription, setSubscription] = useState(null);
   const [capacity, setCapacity] = useState(null);
   const [integrity, setIntegrity] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -25,10 +24,6 @@ const ComplianceCenterScreen = ({ navigation }) => {
   const load = useCallback(async (currentRole) => {
     setLoading(true);
     try {
-      if (currentRole === 'hospital_admin') {
-        const res = await get('/admin/subscription-dashboard');
-        setSubscription(res || null);
-      }
       if (STORAGE_ROLES.includes(currentRole)) {
         const res = await get('/api/v1/drive-storage/capacity-check');
         setCapacity(res?.data || null);
@@ -83,34 +78,18 @@ const ComplianceCenterScreen = ({ navigation }) => {
     if (ok) await run('migrate', () => post('/admin/compliance/migrate-emr', {}), 'Đã chuẩn hóa');
   };
 
-  const sub = subscription?.subscription;
-  const usage = subscription?.usage;
-
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="ComplianceCenter">
       <View style={w.root}>
         <PageHeader
           bar
           title="Tuân thủ và dữ liệu"
-          subtitle="Tình trạng gói dịch vụ, lưu trữ và toàn vẹn nhật ký."
+          subtitle="Tình trạng dung lượng lưu trữ, sao lưu và toàn vẹn nhật ký kiểm toán."
           actions={<HeaderAction icon="refresh-cw" label="Tải lại" onPress={() => load(role)} />}
         />
         <ScrollView>
           <PageContainer style={w.page}>
             {loading ? <ActivityIndicator color={Colors.brandGreen} /> : null}
-
-            {sub ? (
-              <>
-                <Text style={w.section}>Gói dịch vụ</Text>
-                <StatTiles items={[
-                  { label: 'Gói hiện tại', value: sub.plan || '—' },
-                  { label: 'Hết hạn', value: fmtDate(sub.expiresAt) },
-                  { label: 'Còn lại (ngày)', value: sub.daysUntilExpiry ?? '—' },
-                  { label: 'Bệnh nhân', value: `${usage?.currentPatientCount ?? 0}/${usage?.maxPatients ?? 0}` },
-                ]} />
-                {(subscription.warnings || []).map((warning) => <Text key={warning} style={w.statusAlert}>{warning}</Text>)}
-              </>
-            ) : null}
 
             {STORAGE_ROLES.includes(role) ? (
               <>
@@ -127,7 +106,25 @@ const ComplianceCenterScreen = ({ navigation }) => {
                 {/* Sao lưu/dọn tệp lên Google Drive chưa được tích hợp (máy chủ trả 501). Trước đây nút bấm báo
                     thông báo sao lưu thành công dù không có gì được ghi, nên bỏ nút và nói rõ tình trạng. */}
                 <WorkCard>
-                  <Text style={w.meta}>Sao lưu dữ liệu của viện được thực hiện tự động (bản mã hóa) và theo yêu cầu bởi quản trị nền tảng. Đồng bộ và dọn tệp trên Google Drive chưa được kích hoạt.</Text>
+                  <Text style={w.meta}>Sao lưu dữ liệu của bệnh viện được thực hiện tự động (bản mã hóa) và theo yêu cầu bởi Phòng CNTT (Quản trị Hệ thống). Đồng bộ và dọn tệp trên Google Drive chưa được kích hoạt.</Text>
+                </WorkCard>
+              </>
+            ) : null}
+
+            {role === 'hospital_admin' ? (
+              <>
+                <Text style={w.section}>Phân quyền tuân thủ & hạ tầng (SoD)</Text>
+                <WorkCard>
+                  <Text style={w.title}>Giám sát lưu trữ & chuỗi băm thuộc Phòng CNTT</Text>
+                  <Text style={w.meta}>
+                    Theo nguyên tắc tách biệt nhiệm vụ (Separation of Duties), giám sát dung lượng lưu trữ hạ tầng, sao lưu và chuẩn hóa dữ liệu do Quản trị Hệ thống (CNTT) thực hiện. Ban Giám đốc theo dõi kiểm toán thao tác lâm sàng và phê duyệt tài chính tại phân hệ chuyên trách.
+                  </Text>
+                  <View style={w.actions}>
+                    <WorkButton
+                      label="Mở Kiểm toán lâm sàng"
+                      onPress={() => navigation.navigate('ClinicalAudit')}
+                    />
+                  </View>
                 </WorkCard>
               </>
             ) : null}

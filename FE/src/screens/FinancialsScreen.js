@@ -7,7 +7,6 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
   Alert,
   useWindowDimensions,
   TextInput,
@@ -15,9 +14,13 @@ import {
   Modal,
   Platform,
   FlatList,
+  Share,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import { get, post, put } from '../services/api.service';
+import { request } from '../api/client';
+import { useRefreshOnFocus } from '../utils/dataInvalidation';
 import styles from './FinancialsScreen.styles';
 import PageHeader, { HeaderAction } from '../components/layout/PageHeader';
 import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../components/reception/ReceptionUI';
@@ -96,16 +99,21 @@ const FinancialsScreen = ({ navigation }) => {
   const [detailsModalVisible, setDetailsModalVisible] = useState(false);
 
   // BHYT Export State (Module R.3 XML 4210)
+  const [bhytMonth, setBhytMonth] = useState(String(new Date().getMonth() + 1));
+  const [bhytYear, setBhytYear] = useState(String(new Date().getFullYear()));
   const [exportingBhyt, setExportingBhyt] = useState(false);
   const [bhytExportModal, setBhytExportModal] = useState(false);
   const [bhytExportData, setBhytExportData] = useState(null);
 
   const handleExportBhytXml = async () => {
+    const month = parseInt(String(bhytMonth || '').trim(), 10);
+    const year = parseInt(String(bhytYear || '').trim(), 10);
+    if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 2020 || year > 2100) {
+      Alert.alert('Kỳ xuất không hợp lệ', 'Vui lòng nhập tháng từ 1–12 và năm từ 2020–2100.');
+      return;
+    }
     setExportingBhyt(true);
     try {
-      const now = new Date();
-      const month = now.getMonth() + 1;
-      const year = now.getFullYear();
       const res = await post('/api/v1/bhyt/export-claims', { month, year });
       if (res && res.success) {
         setBhytExportData(res.data);
@@ -166,35 +174,35 @@ const FinancialsScreen = ({ navigation }) => {
     }
   }, [activeTab]);
 
+  const escapeXml = (val) =>
+    String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+
   const handleExportRevenueCSV = async () => {
     try {
       setLoading(true);
-      const token = Platform.OS === 'web' ? localStorage.getItem('token') : '';
-      const url = `${Config.API_URL}/admin/reports/revenue-export?month=${revMonth}&year=${revYear}`;
-      
-      const response = await fetch(url, {
-        headers: {
-          'Authorization': `Bearer ${token}`
-        }
-      });
-      
-      if (!response.ok) {
-        throw new Error('Không thể tải file báo cáo.');
-      }
-      
-      const csvText = await response.text();
-      
-      if (Platform.OS === 'web') {
+      const csvText = await request(`/admin/reports/revenue-export?month=${revMonth}&year=${revYear}`, { rawText: true });
+
+      if (Platform.OS === 'web' && typeof document !== 'undefined') {
         const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
         const link = document.createElement('a');
-        link.href = URL.createObjectURL(blob);
+        const objectUrl = URL.createObjectURL(blob);
+        link.href = objectUrl;
         link.setAttribute('download', `Bao_cao_doanh_thu_${revYear}_${revMonth}.csv`);
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
         Alert.alert('Thành công', 'Đã tải xuống báo cáo kiểm toán CSV.');
       } else {
-        Alert.alert('Thành công', 'Đã tải dữ liệu báo cáo thành công.');
+        await Share.share({
+          title: `Bao_cao_doanh_thu_${revYear}_${revMonth}.csv`,
+          message: String(csvText || ''),
+        });
       }
     } catch (err) {
       console.error(err);
@@ -211,28 +219,50 @@ const FinancialsScreen = ({ navigation }) => {
       const res = await get('/api/v1/invoices');
       if (res && res.invoices) {
         const invoices = res.invoices;
-        const paid = invoices.filter(inv => inv.status === 'đã thanh toán');
-        const refunded = invoices.filter(inv => inv.status === 'hoàn trả');
-        const totalPaid = paid.reduce((sum, inv) => sum + inv.totalAmount, 0);
-        const totalRefunded = refunded.reduce((sum, inv) => sum + inv.totalAmount, 0);
+        const now = new Date();
+        const curMonth = now.getMonth();
+        const curYear = now.getFullYear();
+        const paid = invoices.filter(inv =>
+          inv.status === 'đã thanh toán' ||
+          (inv.status === 'thanh toán một phần' && (Number(inv.paidAmount) || 0) > 0)
+        );
+        const paidThisMonth = paid.filter(inv => {
+          const d = new Date(inv.paidAt || inv.updatedAt || inv.createdAt);
+          return !Number.isNaN(d.getTime()) && d.getMonth() === curMonth && d.getFullYear() === curYear;
+        });
+        const refunded = invoices.filter(inv => {
+          const isRef = inv.status === 'hoàn trả' || (Number(inv.refundAmount) || 0) > 0;
+          if (!isRef) return false;
+          const d = new Date(inv.refundedAt || inv.updatedAt || inv.createdAt);
+          return !Number.isNaN(d.getTime()) && d.getMonth() === curMonth && d.getFullYear() === curYear;
+        });
+        const totalPaid = paidThisMonth.reduce((sum, inv) => {
+          const collected = inv.status === 'thanh toán một phần'
+            ? Math.min(Number(inv.paidAmount) || 0, Number(inv.totalAmount) || 0)
+            : (Number(inv.totalAmount) || 0);
+          return sum + Math.max(0, collected - (Number(inv.refundAmount) || 0));
+        }, 0);
+        const totalRefunded = refunded.reduce((sum, inv) => sum + (Number(inv.refundAmount) || (inv.status === 'hoàn trả' ? Number(inv.totalAmount) || 0 : 0)), 0);
 
         setStats({
           monthlyRevenue: totalPaid,
-          transactionCount: paid.length,
-          averageTransaction: paid.length > 0 ? Math.round(totalPaid / paid.length) : 0,
+          transactionCount: paidThisMonth.length,
+          averageTransaction: paidThisMonth.length > 0 ? Math.round(totalPaid / paidThisMonth.length) : 0,
           refunds: totalRefunded,
         });
 
-        // Tính toán phân bổ nguồn thu
+        // Tính toán phân bổ nguồn thu cùng kỳ tháng hiện tại (bỏ qua dòng đã hoàn tiền và hóa đơn chưa thanh toán đủ)
         let exam = 0;
         let mri = 0;
         let ai = 0;
         let drug = 0;
         let other = 0;
 
-        paid.forEach(inv => {
+        paidThisMonth.forEach(inv => {
+          if (inv.status !== 'đã thanh toán') return;
           if (inv.items && Array.isArray(inv.items)) {
             inv.items.forEach(item => {
+              if (item?.isRefunded) return;
               if (item.type === 'exam') exam += item.amount;
               else if (item.type === 'mri') mri += item.amount;
               else if (item.type === 'ai') ai += item.amount;
@@ -244,15 +274,26 @@ const FinancialsScreen = ({ navigation }) => {
 
         setRevenueDistribution({ exam, mri, ai, drug, other });
 
+        const STATUS_META = {
+          'đã thanh toán': { key: 'success', label: 'ĐÃ THANH TOÁN' },
+          'thanh toán một phần': { key: 'partial', label: 'THU MỘT PHẦN' },
+          'đang xử lý': { key: 'processing', label: 'ĐANG XỬ LÝ' },
+          'hoàn trả': { key: 'refunded', label: 'HOÀN TRẢ' },
+          'hủy': { key: 'cancelled', label: 'ĐÃ HỦY' },
+          'chờ thanh toán': { key: 'pending', label: 'CHỜ THANH TOÁN' },
+        };
+
         // Format recent transactions
         const txs = invoices.slice(0, 10).map(inv => {
           const formattedDate = new Date(inv.updatedAt || inv.createdAt);
           const dateStr = `${formattedDate.getDate()}/${formattedDate.getMonth() + 1}/${formattedDate.getFullYear()}`;
+          const meta = STATUS_META[inv.status] || STATUS_META['chờ thanh toán'];
           return {
             id: inv._id.toString().substring(18).toUpperCase(),
             patientName: inv.patientId?.profile?.name || 'Bệnh nhân',
             amount: inv.totalAmount,
-            status: inv.status === 'đã thanh toán' ? 'success' : 'pending',
+            status: meta.key,
+            statusLabel: meta.label,
             date: dateStr,
           };
         });
@@ -262,13 +303,15 @@ const FinancialsScreen = ({ navigation }) => {
     } catch (err) {
       console.error('Error fetching financial data:', err);
       const msg = (err && (err.message || err.errorMessage)) || '';
-      if ((err && (err.status === 403 || err.status === 404)) && /bệnh viện/i.test(msg)) {
+      if ((err && (err.status === 403 || err.status === 404)) && /bệnh viện|quản trị nền tảng/i.test(msg)) {
         setNoHospitalScope(true);
       }
     } finally {
       setLoading(false);
     }
   };
+
+  useRefreshOnFocus(navigation, fetchFinancialData, { domains: ['billing', 'visits'] });
 
   const fetchPricing = async () => {
     try {
@@ -283,20 +326,42 @@ const FinancialsScreen = ({ navigation }) => {
     } catch (err) {
       console.error('Error fetching hospital pricing:', err);
       const msg = (err && (err.message || err.errorMessage)) || '';
-      if ((err && (err.status === 403 || err.status === 404)) && /bệnh viện/i.test(msg)) {
+      if ((err && (err.status === 403 || err.status === 404)) && /bệnh viện|quản trị nền tảng/i.test(msg)) {
         setNoHospitalScope(true);
       }
     }
   };
 
   const handleUpdatePricing = async () => {
-    const parsedExam = Number(examFee);
-    const parsedMri = Number(mriFee);
-    const parsedAi = Number(aiFee);
-    const parsedMax = Number(maxPatients);
+    const rawExam = String(examFee ?? '').trim();
+    const rawMri = String(mriFee ?? '').trim();
+    const rawAi = String(aiFee ?? '').trim();
+    const rawMax = String(maxPatients ?? '').trim();
 
-    if (isNaN(parsedExam) || isNaN(parsedMri) || isNaN(parsedAi) || isNaN(parsedMax)) {
-      Alert.alert('Lỗi', 'Bảng giá dịch vụ và số bệnh nhân tối đa phải là chữ số hợp lệ.');
+    if (!rawExam || !rawMri || !rawAi || !rawMax) {
+      Alert.alert('Dữ liệu không hợp lệ', 'Vui lòng nhập đầy đủ phí khám, phí MRI, phí AI và số bệnh nhân tối đa.');
+      return;
+    }
+
+    const parsedExam = Number(rawExam);
+    const parsedMri = Number(rawMri);
+    const parsedAi = Number(rawAi);
+    const parsedMax = Number(rawMax);
+
+    if (!Number.isFinite(parsedExam) || parsedExam <= 0) {
+      Alert.alert('Dữ liệu không hợp lệ', 'Phí khám chuyên khoa phải là số dương lớn hơn 0.');
+      return;
+    }
+    if (!Number.isFinite(parsedMri) || parsedMri <= 0) {
+      Alert.alert('Dữ liệu không hợp lệ', 'Phí chụp MRI phải là số dương lớn hơn 0.');
+      return;
+    }
+    if (!Number.isFinite(parsedAi) || parsedAi < 0) {
+      Alert.alert('Dữ liệu không hợp lệ', 'Phí phân tích AI phải là số không âm.');
+      return;
+    }
+    if (!Number.isFinite(parsedMax) || !Number.isInteger(parsedMax) || parsedMax < 1) {
+      Alert.alert('Dữ liệu không hợp lệ', 'Số bệnh nhân tối đa/ngày phải là số nguyên lớn hơn hoặc bằng 1.');
       return;
     }
 
@@ -316,7 +381,7 @@ const FinancialsScreen = ({ navigation }) => {
       }
     } catch (err) {
       console.error('Error updating hospital pricing:', err);
-      Alert.alert('Lỗi kết nối', 'Không thể kết nối đến máy chủ.');
+      Alert.alert('Lỗi', err?.message || 'Không thể kết nối đến máy chủ.');
     } finally {
       setUpdatingPricing(false);
     }
@@ -497,10 +562,12 @@ const FinancialsScreen = ({ navigation }) => {
         fetchFinancialData();
       } else if (res && res.status === 'success') {
         const amt = (res.data?.refundedAmount || 0).toLocaleString('vi-VN');
-        const restockInfo = refundHasPendingDrugs
-          ? 'Thuốc chưa phát đã hoàn vị về đúng lô đã xuất (tồn kho tăng tương ứng).'
-          : 'Thuốc đã phát vật lý được chuyển vào Kho Biệt trữ chờ kiểm định / tiêu hủy.';
-        Alert.alert('Hoàn tiền thành công', `Đã hoàn ${amt}đ cho bệnh nhân. ${restockInfo}`);
+        const restockInfo = refundDrugItems.length === 0
+          ? ''
+          : refundHasPendingDrugs
+            ? ' Thuốc chưa phát đã hoàn vị về đúng lô đã xuất (tồn kho tăng tương ứng).'
+            : ' Thuốc đã phát vật lý được chuyển vào Kho Biệt trữ chờ kiểm định / tiêu hủy.';
+        Alert.alert('Hoàn tiền thành công', `Đã hoàn ${amt}đ cho bệnh nhân.${restockInfo}`);
         setRefundTarget(null);
         setRefundReason('');
         fetchFinancialData();
@@ -547,13 +614,35 @@ const FinancialsScreen = ({ navigation }) => {
                 title="Báo cáo tài chính"
                 subtitle="Doanh thu, giao dịch và báo cáo thuốc của bệnh viện."
               >
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 18, marginBottom: 30 }}>{isFeatureEnabled('bhyt') && <HeaderAction
-              variant="primary"
-              icon="file-text"
-              label={exportingBhyt ? 'Đang xuất…' : 'Xuất BHYT XML 4210'}
-              onPress={handleExportBhytXml}
-              disabled={exportingBhyt}
-            />}</View>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginTop: 18, marginBottom: 30 }}>{isFeatureEnabled('bhyt') && (
+                  <>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5 }}>
+                      <Text style={{ color: '#FFF', fontSize: 12, fontWeight: '700' }}>Tháng</Text>
+                      <TextInput
+                        value={bhytMonth}
+                        onChangeText={setBhytMonth}
+                        keyboardType="numeric"
+                        maxLength={2}
+                        style={{ width: 38, backgroundColor: '#FFF', color: '#0F172A', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 4, fontSize: 13, fontWeight: '700', textAlign: 'center' }}
+                      />
+                      <Text style={{ color: '#FFF', fontSize: 12, fontWeight: '700' }}>Năm</Text>
+                      <TextInput
+                        value={bhytYear}
+                        onChangeText={setBhytYear}
+                        keyboardType="numeric"
+                        maxLength={4}
+                        style={{ width: 58, backgroundColor: '#FFF', color: '#0F172A', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 4, fontSize: 13, fontWeight: '700', textAlign: 'center' }}
+                      />
+                    </View>
+                    <HeaderAction
+                      variant="primary"
+                      icon="file-text"
+                      label={exportingBhyt ? 'Đang xuất…' : 'Xuất BHYT XML 4210'}
+                      onPress={handleExportBhytXml}
+                      disabled={exportingBhyt}
+                    />
+                  </>
+                )}</View>
               </StaffBanner>
               <PillTabs
               value={activeTab}
@@ -782,9 +871,15 @@ const FinancialsScreen = ({ navigation }) => {
                       </View>
                       <View style={styles.txRight}>
                         <Text style={styles.txAmount}>{tx.amount.toLocaleString('vi-VN')}đ</Text>
-                        <View style={[styles.statusBadge, tx.status === 'success' ? styles.statusSuccess : styles.statusPending]}>
-                          <Text style={[styles.statusText, tx.status === 'success' ? styles.statusSuccessText : styles.statusPendingText]}>
-                            {tx.status === 'success' ? 'ĐÃ THANH TOÁN' : 'CHỜ THANH TOÁN'}
+                        <View style={[
+                          styles.statusBadge,
+                          tx.status === 'success' ? styles.statusSuccess : tx.status === 'refunded' ? styles.statusRefunded : styles.statusPending,
+                        ]}>
+                          <Text style={[
+                            styles.statusText,
+                            tx.status === 'success' ? styles.statusSuccessText : tx.status === 'refunded' ? styles.statusRefundedText : styles.statusPendingText,
+                          ]}>
+                            {tx.statusLabel || (tx.status === 'success' ? 'ĐÃ THANH TOÁN' : 'CHỜ THANH TOÁN')}
                           </Text>
                         </View>
                       </View>
@@ -824,7 +919,11 @@ const FinancialsScreen = ({ navigation }) => {
                     const anyDispensed = drugItems.some(it => it.dispenseStatus === 'DISPENSED') || inv.dispenseStatus === 'DISPENSED';
                     const refunded = inv.status === 'hoàn trả';
                     const paid = inv.status === 'đã thanh toán';
-                    const canRefundThis = paid && !inv.isPartialRefund && ['hospital_admin', 'admin'].includes(currentUserRole);
+                    const partial = inv.status === 'thanh toán một phần';
+                    const processing = inv.status === 'đang xử lý';
+                    const cancelled = inv.status === 'hủy';
+                    const pendingRefundApproval = inv.refundApproval?.approvalStatus === 'pending_second_approval';
+                    const canRefundThis = paid && currentUserRole === 'hospital_admin' && !pendingRefundApproval;
                     return (
                       <View key={inv._id} style={[styles.invRow, idx === invoices.length - 1 && styles.lastTxRow]}>
                         <View style={styles.txLeft}>
@@ -839,9 +938,14 @@ const FinancialsScreen = ({ navigation }) => {
                           <Text style={styles.txAmount}>{inv.totalAmount.toLocaleString('vi-VN')}đ</Text>
                           <View style={[styles.statusBadge, refunded ? styles.statusRefunded : paid ? styles.statusSuccess : styles.statusPending]}>
                             <Text style={[styles.statusText, refunded ? styles.statusRefundedText : paid ? styles.statusSuccessText : styles.statusPendingText]}>
-                              {refunded ? 'HOÀN TRẢ' : paid ? 'ĐÃ THANH TOÁN' : 'CHỜ THANH TOÁN'}
+                              {refunded ? 'HOÀN TRẢ' : paid ? 'ĐÃ THANH TOÁN' : partial ? 'THU MỘT PHẦN' : processing ? 'ĐANG XỬ LÝ' : cancelled ? 'ĐÃ HỦY' : 'CHỜ THANH TOÁN'}
                             </Text>
                           </View>
+                          {paid && currentUserRole === 'hospital_admin' && pendingRefundApproval && (
+                            <View style={[styles.btnRefund, { opacity: 0.7 }]}>
+                              <Text style={styles.btnRefundText}>Đang chờ duyệt hoàn</Text>
+                            </View>
+                          )}
                           {canRefundThis && (
                             <TouchableOpacity
                               style={styles.btnRefund}
@@ -1271,8 +1375,29 @@ const FinancialsScreen = ({ navigation }) => {
               <View style={{ flexDirection: 'row', gap: 10 }}>
                 <TouchableOpacity
                   style={{ flex: 1, backgroundColor: Colors.brandGreen, paddingVertical: 12, borderRadius: 8, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6 }}
-                  onPress={() => {
-                    Alert.alert('Thành công', 'Đã tải xuống dữ liệu XML 4210 chuẩn Bảo hiểm xã hội!');
+                  onPress={async () => {
+                    if (!bhytExportData) return;
+                    const xmlRows = (bhytExportData.claims || []).map((c) =>
+                      `  <HO_SO><STT>${escapeXml(c.stt)}</STT><MA_THE>${escapeXml(c.soThe || '')}</MA_THE><HO_TEN>${escapeXml(c.hoTen || '')}</HO_TEN><MA_BN>${escapeXml(c.maYTe || '')}</MA_BN><TY_LE>${escapeXml(c.tyLeHuong || 0)}</TY_LE><T_TONGCHI>${escapeXml(c.tongChiPhi || 0)}</T_TONGCHI><T_BHTT>${escapeXml(c.bhytChiTra || 0)}</T_BHTT><T_BNCCT>${escapeXml(c.benhNhanDongChiTra || 0)}</T_BNCCT></HO_SO>`
+                    ).join('\n');
+                    const xmlContent = `<?xml version="1.0" encoding="UTF-8"?>\n<GIAM_DINH_BHYT_4210 period="${escapeXml(bhytExportData.period || '')}">\n${xmlRows}\n</GIAM_DINH_BHYT_4210>`;
+                    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+                      const blob = new Blob([xmlContent], { type: 'application/xml;charset=utf-8;' });
+                      const link = document.createElement('a');
+                      const objectUrl = URL.createObjectURL(blob);
+                      link.href = objectUrl;
+                      link.setAttribute('download', `BHYT_XML4210_${String(bhytExportData.period || 'export').replace(/[\\/]/g, '_')}.xml`);
+                      document.body.appendChild(link);
+                      link.click();
+                      document.body.removeChild(link);
+                      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+                      Alert.alert('Thành công', 'Đã tải xuống dữ liệu XML 4210 chuẩn Bảo hiểm xã hội!');
+                    } else {
+                      await Share.share({
+                        title: `BHYT_XML4210_${String(bhytExportData.period || 'export').replace(/[\\/]/g, '_')}.xml`,
+                        message: xmlContent,
+                      });
+                    }
                     setBhytExportModal(false);
                   }}
                 >
@@ -1312,8 +1437,10 @@ const FinancialsScreen = ({ navigation }) => {
 
               <Text style={{ fontSize: 13, color: '#64748B', marginBottom: 14 }}>
                 Hóa đơn <Text style={{ fontWeight: 'bold', color: Colors.brandNavy }}>#{(refundTarget?._id || '').toString().slice(-6).toUpperCase()}</Text> —{' '}
-                <Text style={{ fontWeight: 'bold', color: Colors.brandNavy }}>{refundTarget?.patientId?.profile?.name || 'Bệnh nhân'}</Text> · Tổng:{' '}
-                <Text style={{ fontWeight: 'bold', color: '#B91C1C' }}>{(refundTarget?.totalAmount || 0).toLocaleString('vi-VN')}đ</Text>
+                <Text style={{ fontWeight: 'bold', color: Colors.brandNavy }}>{refundTarget?.patientId?.profile?.name || 'Bệnh nhân'}</Text> · Số tiền BN thực trả còn lại:{' '}
+                <Text style={{ fontWeight: 'bold', color: '#B91C1C' }}>
+                  {Math.max(0, (refundTarget?.patientPayAmount ?? refundTarget?.totalAmount ?? 0) - (Number(refundTarget?.refundAmount) || 0)).toLocaleString('vi-VN')}đ
+                </Text>
               </Text>
 
               {refundHasPendingDrugs && (

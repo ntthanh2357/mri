@@ -155,7 +155,15 @@ const PreScreeningStrip = ({ patientId, role }) => {
 const PatientSafetyStrip = ({ patientId, role }) => {
   const { loading, data, error } = usePatientSafety(patientId);
   const showPreScreening = !role || can(role, 'preScreeningRead');
-  if (!patientId || loading) return null;
+  if (!patientId) return null;
+
+  if (loading) {
+    return showPreScreening ? (
+      <View style={styles.wrap}>
+        <PreScreeningStrip patientId={patientId} role={role} />
+      </View>
+    ) : null;
+  }
 
   if (error) {
     return (

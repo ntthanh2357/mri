@@ -6,13 +6,13 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
   Alert,
   useWindowDimensions,
   TextInput,
   Modal,
   ActivityIndicator,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import { isFeatureEnabled } from '../constants/featureScope';
 import ResponsiveLayout from '../components/ResponsiveLayout';
@@ -82,27 +82,8 @@ const getRoleBadgeStyle = (role) => {
 };
 
 const ClinicDashboardScreen = ({ navigation }) => {
-  const [showAddUserModal, setShowAddUserModal] = useState(false);
-  const [newUserName, setNewUserName] = useState('');
-  const [newUserEmail, setNewUserEmail] = useState('');
-  const [newUserPassword, setNewUserPassword] = useState('');
-  const [activeRoleTab, setActiveRoleTab] = useState('doctor');
-  const [creatingUser, setCreatingUser] = useState(false);
-
   const [hospitalStaff, setHospitalStaff] = useState([]);
   const [loadingStaff, setLoadingStaff] = useState(false);
-
-  const ROLE_LABELS = {
-    department_head: 'Trưởng khoa',
-    doctor: 'Bác sĩ',
-    radiologist: 'BS CĐHA',
-    // Phân hệ Dược ngoài phạm vi: không cấp tài khoản dược sĩ mới (máy chủ cũng từ chối)
-    ...(isFeatureEnabled('pharmacy') ? { pharmacist: 'Dược sĩ' } : {}),
-    lab_technician: 'KTV Xét nghiệm',
-    nurse: 'Điều dưỡng',
-    technician: 'Kỹ thuật viên',
-    receptionist: 'Lễ tân'
-  };
 
   const fetchHospitalStaff = async () => {
     setLoadingStaff(true);
@@ -116,11 +97,6 @@ const ClinicDashboardScreen = ({ navigation }) => {
     } finally {
       setLoadingStaff(false);
     }
-  };
-
-  const handleOpenStaffModal = () => {
-    fetchHospitalStaff();
-    setShowAddUserModal(true);
   };
 
   // Dynamic dashboard states
@@ -184,43 +160,10 @@ const ClinicDashboardScreen = ({ navigation }) => {
     fetchHospitalStaff();
   }, []);
 
-  const handleCreateUser = async () => {
-    if (!newUserName.trim() || !newUserEmail.trim() || !newUserPassword.trim()) {
-      Alert.alert('Yêu cầu', 'Vui lòng nhập đầy đủ các trường thông tin.');
-      return;
-    }
-    setCreatingUser(true);
-    try {
-      const response = await post('/auth/register', {
-        email: newUserEmail,
-        password: newUserPassword,
-        name: newUserName,
-        role: activeRoleTab,
-        hospitalId: currentUser?.hospitalId || undefined,
-      });
-
-      if (response.success || response.user) {
-        Alert.alert('Thành công', `Đã cấp tài khoản thành công cho ${newUserName} (${ROLE_LABELS[activeRoleTab].toUpperCase()})!`);
-        setNewUserName('');
-        setNewUserEmail('');
-        setNewUserPassword('');
-        // Refresh stats and staff list
-        fetchDashboardData();
-        fetchHospitalStaff();
-      } else {
-        Alert.alert('Lỗi', response.message || 'Không thể tạo tài khoản.');
-      }
-    } catch (err) {
-      console.error('Error creating user:', err);
-      Alert.alert('Lỗi kết nối', 'Không thể kết nối đến máy chủ.');
-    } finally {
-      setCreatingUser(false);
-    }
-  };
-
   const { width } = useWindowDimensions();
   const isDesktop = width > 768;
   const isWide = width >= Layout.wide;
+  const isNarrow = width < 520;
 
 
   return (
@@ -275,12 +218,12 @@ const ClinicDashboardScreen = ({ navigation }) => {
               ].map((k) => {
                 const Icon = k.icon;
                 return (
-                  <View key={k.key} style={[hd.kpi, { width: isWide ? '23.6%' : '48.5%' }]} dataSet={{ hover: 'lift' }}>
+                  <View key={k.key} style={[hd.kpi, { width: isWide ? '23.6%' : '48.5%' }, isNarrow && { padding: 14 }]} dataSet={{ hover: 'lift' }}>
                     <View style={[hd.kpiIcon, { backgroundColor: k.bg }]}><Icon size={20} color={k.color} /></View>
                     {loadingStats ? (
                       <ActivityIndicator size="small" color={k.color} style={{ alignSelf: 'flex-start', marginVertical: 8 }} />
                     ) : (
-                      <Text style={[hd.kpiValue, { color: k.color }]} numberOfLines={1}>{k.value}</Text>
+                      <Text style={[hd.kpiValue, { color: k.color }, isNarrow && { fontSize: String(k.value).length > 8 ? 17 : 22 }]} numberOfLines={1} adjustsFontSizeToFit>{k.value}</Text>
                     )}
                     <Text style={hd.kpiLabel}>{k.label}</Text>
                     <Text style={hd.kpiSub}>{k.sub}</Text>
@@ -448,190 +391,6 @@ const ClinicDashboardScreen = ({ navigation }) => {
             </View>
           </PageContainer>
         </ScrollView>
-        <Modal
-          visible={showAddUserModal}
-          transparent={true}
-          animationType="fade"
-          onRequestClose={() => setShowAddUserModal(false)}
-        >
-          <View style={{ flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.6)', justifyContent: 'center', alignItems: 'center', padding: 20 }}>
-            <View style={{ backgroundColor: '#FFFFFF', width: isDesktop ? 680 : '100%', maxHeight: '90%', borderRadius: 16, borderWidth: 1, borderColor: '#E2E8F0', shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.1, shadowRadius: 12, overflow: 'hidden' }}>
-
-              {/* Modal Header */}
-              <View style={{ padding: 20, borderBottomWidth: 1, borderBottomColor: '#F1F5F9', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                <View>
-                  <Text style={{ fontSize: 18, fontWeight: 'bold', color: Colors.brandNavy }}>Quản lý & Cấp tài khoản nhân sự</Text>
-                  <Text style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>Phân quyền và cấp tài khoản làm việc cho từng chức vụ.</Text>
-                </View>
-                <TouchableOpacity onPress={() => setShowAddUserModal(false)} style={{ padding: 6 }}>
-                  <X size={20} color={Colors.secondary} />
-                </TouchableOpacity>
-              </View>
-
-              {/* Roles Tabs Bar */}
-              <View style={{ flexDirection: 'row', backgroundColor: '#F8FAFC', borderBottomWidth: 1, borderBottomColor: '#E2E8F0', paddingHorizontal: 16, paddingTop: 10 }}>
-                {Object.keys(ROLE_LABELS).map((role) => (
-                  <TouchableOpacity
-                    key={role}
-                    style={{
-                      paddingHorizontal: 16,
-                      paddingBottom: 10,
-                      borderBottomWidth: 2,
-                      borderBottomColor: activeRoleTab === role ? Colors.brandGreen : 'transparent',
-                      marginRight: 8,
-                    }}
-                    onPress={() => setActiveRoleTab(role)}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      {role === 'doctor' ? (
-                        <Stethoscope size={14} color={activeRoleTab === role ? Colors.brandGreen : '#64748B'} />
-                      ) : role === 'nurse' ? (
-                        <HeartPulse size={14} color={activeRoleTab === role ? Colors.brandGreen : '#64748B'} />
-                      ) : role === 'technician' ? (
-                        <Microscope size={14} color={activeRoleTab === role ? Colors.brandGreen : '#64748B'} />
-                      ) : (
-                        <Briefcase size={14} color={activeRoleTab === role ? Colors.brandGreen : '#64748B'} />
-                      )}
-                      <Text style={{ fontSize: 13, fontWeight: 'bold', color: activeRoleTab === role ? Colors.brandGreen : '#64748B' }}>
-                        {ROLE_LABELS[role]}
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
-                ))}
-              </View>
-
-              <ScrollView style={{ padding: 20 }}>
-
-                {/* Form Section */}
-                <View style={{ marginBottom: 24, paddingBottom: 24, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 14 }}>
-                    <UserPlus size={16} color={Colors.brandGreen} />
-                    <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#334155' }}>
-                      Cấp tài khoản {ROLE_LABELS[activeRoleTab]} mới
-                    </Text>
-                  </View>
-
-                  <View style={{ flexDirection: isDesktop ? 'row' : 'column', gap: 12, marginBottom: 14 }}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#475569', marginBottom: 4 }}>Họ và tên *</Text>
-                      <TextInput
-                        style={{ height: 40, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, paddingHorizontal: 12, fontSize: 13, backgroundColor: '#F8FAFC' }}
-                        placeholder={`Ví dụ: ${activeRoleTab === 'doctor' ? 'Bác sĩ Lê Mạnh Minh' : activeRoleTab === 'nurse' ? 'Y tá Nguyễn Thị Hà' : activeRoleTab === 'technician' ? 'KTV Trần Văn Hùng' : 'Lễ tân Vũ Hoài An'}`}
-                        value={newUserName}
-                        onChangeText={setNewUserName}
-                      />
-                    </View>
-
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#475569', marginBottom: 4 }}>Địa chỉ Email *</Text>
-                      <TextInput
-                        style={{ height: 40, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, paddingHorizontal: 12, fontSize: 13, backgroundColor: '#F8FAFC' }}
-                        placeholder="email@benhvien.vn"
-                        value={newUserEmail}
-                        onChangeText={setNewUserEmail}
-                        keyboardType="email-address"
-                        autoCapitalize="none"
-                      />
-                    </View>
-                  </View>
-
-                  <View style={{ flexDirection: isDesktop ? 'row' : 'column', gap: 12, marginBottom: 16 }}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#475569', marginBottom: 4 }}>Mật khẩu ban đầu *</Text>
-                      <TextInput
-                        style={{ height: 40, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, paddingHorizontal: 12, fontSize: 13, backgroundColor: '#F8FAFC' }}
-                        placeholder="Nhập từ 6 ký tự"
-                        secureTextEntry
-                        value={newUserPassword}
-                        onChangeText={setNewUserPassword}
-                        autoCapitalize="none"
-                      />
-                    </View>
-                    <View style={{ flex: 1, justifyContent: 'flex-end' }}>
-                      <TouchableOpacity
-                        style={{ height: 40, backgroundColor: Colors.brandGreen, borderRadius: 8, justifyContent: 'center', alignItems: 'center', opacity: creatingUser ? 0.7 : 1 }}
-                        onPress={handleCreateUser}
-                        disabled={creatingUser}
-                      >
-                        {creatingUser ? (
-                          <ActivityIndicator size="small" color="#FFFFFF" />
-                        ) : (
-                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                            <Save size={14} color="#FFF" />
-                            <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#FFFFFF' }}>Tạo tài khoản {ROLE_LABELS[activeRoleTab]}</Text>
-                          </View>
-                        )}
-                      </TouchableOpacity>
-                    </View>
-                  </View>
-                </View>
-
-                {/* List Section */}
-                <View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 12 }}>
-                    <List size={16} color={Colors.brandGreen} />
-                    <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#334155' }}>
-                      Danh sách {ROLE_LABELS[activeRoleTab]} hiện tại ({hospitalStaff.filter(s => s.role === activeRoleTab).length})
-                    </Text>
-                  </View>
-
-                  {loadingStaff ? (
-                    <ActivityIndicator size="small" color={Colors.brandGreen} style={{ marginVertical: 20 }} />
-                  ) : hospitalStaff.filter(s => s.role === activeRoleTab).length === 0 ? (
-                    <View style={{ padding: 24, alignItems: 'center', borderWidth: 1, borderStyle: 'dashed', borderColor: '#CBD5E1', borderRadius: 10 }}>
-                      <Text style={{ color: Colors.secondary, fontSize: 13 }}>Chưa có tài khoản {ROLE_LABELS[activeRoleTab]} nào được cấp.</Text>
-                    </View>
-                  ) : (
-                    <View style={{ gap: 8 }}>
-                      {hospitalStaff
-                        .filter(s => s.role === activeRoleTab)
-                        .map((s) => {
-                          const dateStr = s.createdAt ? new Date(s.createdAt).toLocaleDateString('vi-VN') : '—';
-                          return (
-                            <View key={s.email} style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 12, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 10 }}>
-                              <View>
-                                <Text style={{ fontSize: 13, fontWeight: 'bold', color: Colors.brandNavy }}>{s.profile?.name || 'Nhân viên'}</Text>
-                                <Text style={{ fontSize: 12, color: '#64748B', marginTop: 1 }}>{s.email}</Text>
-                                <Text style={{ fontSize: 12, color: Colors.secondary, marginTop: 2 }}>Ngày tạo: {dateStr}</Text>
-                              </View>
-                              <View style={{ alignItems: 'flex-end' }}>
-                                <View style={{
-                                  paddingHorizontal: 8,
-                                  paddingVertical: 3,
-                                  borderRadius: 6,
-                                  backgroundColor: s.isLocked ? '#FEE2E2' : s.isVerified ? Colors.brandGreenSoft : '#FEF3C7'
-                                }}>
-                                  <Text style={{
-                                    fontSize: 12,
-                                    fontWeight: '600',
-                                    color: s.isLocked ? '#991B1B' : s.isVerified ? Colors.brandGreenPressed : '#B45309'
-                                  }}>
-                                    {s.isLocked ? 'Đã khóa' : s.isVerified ? 'Hoạt động' : 'Chờ kích hoạt'}
-                                  </Text>
-                                </View>
-                              </View>
-                            </View>
-                          );
-                        })}
-                    </View>
-                  )}
-                </View>
-
-                <View style={{ height: 40 }} />
-              </ScrollView>
-
-              {/* Modal Footer */}
-              <View style={{ padding: 16, borderTopWidth: 1, borderTopColor: '#F1F5F9', backgroundColor: '#F8FAFC', flexDirection: 'row', justifyContent: 'flex-end' }}>
-                <TouchableOpacity
-                  style={{ height: 36, paddingHorizontal: 16, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, justifyContent: 'center', alignItems: 'center', backgroundColor: '#FFFFFF' }}
-                  onPress={() => setShowAddUserModal(false)}
-                >
-                  <Text style={{ fontSize: 13, fontWeight: '600', color: '#64748B' }}>Đóng</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </View>
-        </Modal>
       </SafeAreaView>
     </ResponsiveLayout>
   );

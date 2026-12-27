@@ -17,7 +17,7 @@ const decode = (source, width, height, canvas) => {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  return jsQR(frame.data, frame.width, frame.height, { inversionAttempts: 'dontInvert' })?.data || null;
+  return jsQR(frame.data, frame.width, frame.height, { inversionAttempts: 'attemptBoth' })?.data || null;
 };
 
 /** Mở hộp chọn ảnh, đọc mã QR trong ảnh. Trả chữ trong mã, '' nếu ảnh không có mã, null nếu người dùng huỷ. */
@@ -25,20 +25,31 @@ export const pickQrImage = () => new Promise((resolve, reject) => {
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = 'image/*';
-  input.oncancel = () => resolve(null);
+  let settled = false;
+  const finish = (fn) => {
+    if (settled) return;
+    settled = true;
+    window.removeEventListener('focus', onFocus);
+    fn();
+  };
+  const onFocus = () => setTimeout(() => {
+    if (!settled && (!input.files || input.files.length === 0)) finish(() => resolve(null));
+  }, 400);
+  input.oncancel = () => finish(() => resolve(null));
   input.onchange = async (e) => {
     const file = e.target.files?.[0];
-    if (!file) { resolve(null); return; }
-    if (file.size > MAX_IMAGE_BYTES) { reject(new Error('Ảnh quá lớn (tối đa 15 MB). Hãy chọn ảnh chụp màn hình hoặc ảnh nhỏ hơn.')); return; }
+    if (!file) { finish(() => resolve(null)); return; }
+    if (file.size > MAX_IMAGE_BYTES) { finish(() => reject(new Error('Ảnh quá lớn (tối đa 15 MB). Hãy chọn ảnh chụp màn hình hoặc ảnh nhỏ hơn.'))); return; }
     try {
       const bitmap = await createImageBitmap(file);
       const text = decode(bitmap, bitmap.width, bitmap.height, document.createElement('canvas'));
       bitmap.close?.();
-      resolve(text || '');
+      finish(() => resolve(text || ''));
     } catch (err) {
-      reject(new Error('Không đọc được ảnh này. Hãy chọn ảnh JPEG hoặc PNG.'));
+      finish(() => reject(new Error('Không đọc được ảnh này. Hãy chọn ảnh JPEG hoặc PNG.')));
     }
   };
+  window.addEventListener('focus', onFocus);
   input.click();
 });
 
@@ -85,11 +96,14 @@ const QrScanner = ({ active, onDetect, onError }) => {
         stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
         if (stopped) { stream.getTracks().forEach((t) => t.stop()); return; }
         const video = videoRef.current;
+        if (!video) { stream.getTracks().forEach((t) => t.stop()); return; }
         video.srcObject = stream;
         await video.play();
+        if (stopped) { stream.getTracks().forEach((t) => t.stop()); return; }
         raf = requestAnimationFrame(tick);
       } catch (err) {
         if (stream) stream.getTracks().forEach((t) => t.stop()); // vd. video.play() bị từ chối sau khi đã mở camera
+        if (stopped) return;
         handlers.current.onError(err?.name === 'NotAllowedError'
           ? 'Bạn chưa cho phép dùng camera. Hãy cấp quyền camera cho trang này, hoặc chọn ảnh có mã QR.'
           : 'Không mở được camera trên thiết bị này. Hãy chọn ảnh có mã QR hoặc dán liên kết.');
@@ -99,6 +113,7 @@ const QrScanner = ({ active, onDetect, onError }) => {
     return () => {
       stopped = true;
       cancelAnimationFrame(raf);
+      if (videoRef.current) videoRef.current.srcObject = null;
       if (stream) stream.getTracks().forEach((t) => t.stop());
     };
   }, [active]);

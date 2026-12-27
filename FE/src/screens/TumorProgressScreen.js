@@ -53,6 +53,7 @@ const TumorProgressScreen = ({ navigation, route }) => {
           bar
           title="Diễn tiến khối u"
           subtitle={[patientName, medicalId].filter(Boolean).join(' · ') || 'Theo tiêu chuẩn RANO'}
+          onBack={() => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate('DoctorPatientList'))}
           actions={<HeaderAction icon="refresh-cw" label="Tải lại" onPress={load} />}
         />
         <ScrollView>

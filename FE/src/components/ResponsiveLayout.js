@@ -12,12 +12,22 @@ import {
   TextInput,
   ActivityIndicator,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { setAuthToken } from '../services/api.service';
 import Colors from '../constants/colors';
+import Config from '../constants/config';
+import { assetUrl } from '../utils/recordShare';
 import PressableScale from './PressableScale';
 import { portalLoginRoute } from '../utils/navigationRef';
 import { filterMenuInScope, isFeatureEnabled } from '../constants/featureScope';
 import performLogout from '../utils/logout';
+import {
+  getShellState,
+  subscribeShellStore,
+  ensureShellUser,
+  setShellUser,
+  refreshShellNotifications,
+} from '../utils/shellStore';
 import { 
   LayoutDashboard, 
   FolderOpen, 
@@ -109,10 +119,17 @@ const ResponsiveLayout = ({
   onLogout,
 }) => {
   const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const isDesktop = width > 768;
-  const [localUser, setLocalUser] = React.useState(user || null);
-  const [notifications, setNotifications] = React.useState([]);
-  const [unreadCount, setUnreadCount] = React.useState(0);
+  const initialShell = getShellState();
+  const [localUser, setLocalUser] = React.useState(user || initialShell.user || null);
+  const [avatarLoadError, setAvatarLoadError] = React.useState(false);
+  const [notifications, setNotifications] = React.useState(initialShell.notifications || []);
+
+  React.useEffect(() => {
+    setAvatarLoadError(false);
+  }, [localUser?.profile?.photoUrl]);
+  const [unreadCount, setUnreadCount] = React.useState(initialShell.unreadCount || 0);
   const [showNotifModal, setShowNotifModal] = React.useState(false);
   const [showProfileModal, setShowProfileModal] = React.useState(false);
   const [profileLoading, setProfileLoading] = React.useState(false);
@@ -125,63 +142,14 @@ const ResponsiveLayout = ({
   const [savingProfile, setSavingProfile] = React.useState(false);
   const [profileFeedback, setProfileFeedback] = React.useState(null);
   const [showMobileMenu, setShowMobileMenu] = React.useState(false);
-  const [activeEmergency, setActiveEmergency] = React.useState(null);
-  const isPollingStoppedRef = React.useRef(false);
-
-  const fetchEmergencyAlerts = async () => {
-    if (isPollingStoppedRef.current) return;
-    // Banner cấp cứu chỉ dành cho nhân viên bệnh viện (BE ALERT_BANNER_ROLES): bệnh nhân, tài khoản nền tảng không gọi
-    try {
-      const { safeStorage } = require('../utils/safeStorage');
-      const r = JSON.parse(safeStorage.getItem('user') || 'null')?.role;
-      if (['patient', 'admin', 'system_admin'].includes(r)) { isPollingStoppedRef.current = true; return; }
-    } catch { /* chưa có thông tin vai trò — gọi như cũ */ }
-    try {
-      const { get } = require('../services/api.service');
-      const res = await get('/api/v1/emergency/alerts?recentHours=24');
-      if (res && res.success && Array.isArray(res.data) && res.data.length > 0) {
-        const first = res.data[0];
-        const pName = first.patientId?.profile?.name || first.patientId?.profile?.fullName || first.patientName || 'Bệnh nhân cấp cứu';
-        const locStr = first.location?.roomNumber ? `[${first.location.roomNumber} - ${first.location.bedNumber}]` : '';
-        const mId = first.patientId?.profile?.patientId || first.isbarHandoff?.hisPatientCode || locStr || 'Cấp cứu';
-        const reasonStr = first.clinicalSeverity?.reasonNotes || first.isbarHandoff?.situation || first.triggerReason || first.reason || 'Cần ưu tiên xử trí khẩn cấp!';
-        setActiveEmergency({
-          ...first,
-          patientName: pName,
-          medicalId: mId,
-          reason: reasonStr
-        });
-      } else {
-        setActiveEmergency(null);
-      }
-    } catch (err) {
-      if (err.message?.includes('401') || err.message?.includes('403') || err.message?.includes('hết hạn') || err.message?.includes('khóa')) {
-        isPollingStoppedRef.current = true;
-      }
-    }
-  };
-
-  const fetchNotifications = async () => {
-    if (isPollingStoppedRef.current) return;
-    try {
-      const { get } = require('../services/api.service');
-      const res = await get('/api/v1/notifications');
-      if (res && res.success) {
-        setNotifications(res.data?.notifications || []);
-        setUnreadCount(res.data?.unreadCount || 0);
-      }
-    } catch (err) {
-      if (err.message?.includes('401') || err.message?.includes('403') || err.message?.includes('hết hạn') || err.message?.includes('khóa')) {
-        isPollingStoppedRef.current = true;
-      }
-    }
-  };
+  const [activeEmergency, setActiveEmergency] = React.useState(initialShell.activeEmergency || null);
+  const [activeAnnouncement, setActiveAnnouncement] = React.useState(null);
 
   const markNotifRead = async (id) => {
     try {
       const { put } = require('../services/api.service');
       await put(`/api/v1/notifications/${id}/read`);
-      fetchNotifications();
+      refreshShellNotifications();
     } catch (err) {
       console.error(err);
     }
@@ -191,9 +159,73 @@ const ResponsiveLayout = ({
     try {
       const { put } = require('../services/api.service');
       await put('/api/v1/notifications/read-all');
-      fetchNotifications();
+      refreshShellNotifications();
     } catch (err) {
       console.error(err);
+    }
+  };
+
+  const resolveNotificationTarget = (notif) => {
+    const type = String(notif?.type || '').trim();
+    const role = localUser?.role || user?.role || '';
+    if (['assignment_new', 'assignment_override', 'deadline_warning'].includes(type)) {
+      return ['doctor', 'radiologist', 'department_head'].includes(role)
+        ? { route: 'MyAssignments' }
+        : { route: 'TaskBoard' };
+    }
+    if (type === 'peer_review_assigned') return { route: 'PeerReview' };
+    if (['emergency_alert', 'emergency_stand_down', 'emergency_slot_override'].includes(type)) {
+      return { route: 'EmergencyHistory' };
+    }
+    if (['low_stock', 'stock_shortage'].includes(type)) {
+      return isFeatureEnabled('pharmacy') ? { route: 'DrugManagement' } : { route: 'TaskBoard' };
+    }
+    if (type === 'prescription_rejected') {
+      return isFeatureEnabled('pharmacy') && role === 'pharmacist'
+        ? { route: 'PharmacyQueue' }
+        : { route: 'DoctorWorkQueue' };
+    }
+    if (['mri_order', 'mri_scheduled', 'slot_rescheduled', 'dicom_uploaded', 'ai_ready', 'ai_failed', 'result_ready'].includes(type)) {
+      if (role === 'patient') {
+        if (type === 'result_ready') {
+          return notif?.relatedId
+            ? { route: 'ImagingResult', params: { resultId: String(notif.relatedId), activeRoute: 'ImagingHistory' } }
+            : { route: 'ImagingHistory' };
+        }
+        if (type === 'ai_ready') return { route: 'ImagingHistory' };
+        return { route: 'MyHealth' };
+      }
+      if (role === 'technician') return { route: 'DoctorWorkQueue', params: { tab: 'mriQueue' } };
+      return { route: 'DoctorWorkQueue' };
+    }
+    if (type === 'new_visit') {
+      if (role === 'nurse') return { route: 'NurseTriage' };
+      if (role === 'receptionist') return { route: 'NurseReception' };
+      return { route: 'DoctorWorkQueue' };
+    }
+    if (['transfer_draft', 'transfer_sent', 'transfer_incoming', 'transfer_accepted'].includes(type)) {
+      return { route: 'EMRDashboard', params: { tab: 'transfers' } };
+    }
+    if (type === 'critical_lab_value') return { route: 'DoctorPatientList' };
+    if (type === 'task_new') return { route: 'TaskBoard' };
+    if (type === 'swap_request') return { route: 'StaffScheduling' };
+    if (type === 'appointment_reminder') {
+      return role === 'patient' ? { route: 'QueueTicket' } : { route: 'DoctorWorkQueue' };
+    }
+    return null;
+  };
+
+  const handleNotificationPress = (notif) => {
+    if (!notif) return;
+    if (!notif.isRead) {
+      markNotifRead(notif._id);
+    }
+    const target = resolveNotificationTarget(notif);
+    setShowNotifModal(false);
+    if (target && typeof navigation?.navigate === 'function') {
+      navigation.navigate(target.route, target.params);
+    } else if (!target) {
+      setActiveAnnouncement(notif);
     }
   };
 
@@ -208,11 +240,8 @@ const ResponsiveLayout = ({
       const { get } = require('../services/api.service');
       const data = await get('/auth/me');
       if (data?.user) {
+        setShellUser(data.user);
         setLocalUser(data.user);
-        try {
-          const { safeStorage } = require('../utils/safeStorage');
-          safeStorage.setItem('user', JSON.stringify(data.user));
-        } catch { /* bỏ qua lỗi storage */ }
       }
     } catch (err) {
       console.error('Failed to refresh user profile:', err);
@@ -250,11 +279,8 @@ const ResponsiveLayout = ({
       const res = await put('/auth/profile', built.payload);
       if (res && res.success) {
         const updatedUser = { ...localUser, ...res.user };
+        setShellUser(updatedUser);
         setLocalUser(updatedUser);
-        try {
-          const { safeStorage } = require('../utils/safeStorage');
-          safeStorage.setItem('user', JSON.stringify(updatedUser));
-        } catch { /* bỏ qua lỗi storage */ }
         setIsEditingProfile(false);
         setProfileFeedback({ type: 'success', text: 'Đã cập nhật thông tin cá nhân.' });
       } else {
@@ -268,32 +294,37 @@ const ResponsiveLayout = ({
   };
 
   React.useEffect(() => {
-    if (user) {
-      setLocalUser(user);
-      return;
-    }
-    
-    const fetchUser = async () => {
-      try {
-        const { get } = require('../services/api.service');
-        const data = await get('/auth/me');
-        setLocalUser(data.user);
-      } catch (err) {
-        console.error('Failed to fetch user in ResponsiveLayout:', err);
+    let active = true;
+    const unsubscribe = subscribeShellStore((snap) => {
+      if (!active) return;
+      setNotifications(snap.notifications || []);
+      setUnreadCount(snap.unreadCount || 0);
+      setActiveEmergency(snap.activeEmergency || null);
+      if (!user && snap.user) {
+        setLocalUser(snap.user);
       }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
     };
-    fetchUser();
   }, [user]);
 
   React.useEffect(() => {
-    fetchNotifications();
-    fetchEmergencyAlerts();
-    const interval = setInterval(() => {
-      fetchNotifications();
-      fetchEmergencyAlerts();
-    }, 15000);
-    return () => clearInterval(interval);
-  }, []);
+    if (user) {
+      setLocalUser(user);
+    }
+    let cancelled = false;
+    const { get } = require('../services/api.service');
+    ensureShellUser(user, () => get('/auth/me')).then((resolvedUser) => {
+      if (!cancelled && resolvedUser && !user) {
+        setLocalUser(resolvedUser);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   const handleDefaultLogout = async () => {
     if (onLogout) {
@@ -340,18 +371,17 @@ const ResponsiveLayout = ({
     switch (role) {
       case 'patient':
         return [
-          { label: 'Tổng quan', route: 'Home', icon: LayoutDashboard },
-          { label: 'Lấy số khám', route: 'QueueTicket', icon: Ticket },
-          { label: 'Phim MRI & CT', route: 'ImagingHistory', icon: Brain },
-          { label: 'Phân tích AI', route: 'AIAnalysis', icon: Activity },
-          { label: 'Lịch sử khám', route: 'PatientRecords', icon: FileText },
-          { label: 'Sức khỏe của tôi', route: 'MyHealth', icon: Heart },
-          { label: 'Hóa đơn viện phí', route: 'MyInvoices', icon: CreditCard },
-          { label: 'Chia sẻ bệnh án', route: 'RecordShare', icon: QrCode },
-          { label: 'Dữ liệu cá nhân của tôi', route: 'PrivacyConsents', icon: FileCheck },
-          { label: 'Bản sao bệnh án', route: 'RecordCopies', icon: FileCheck },
-          { label: 'Hỏi đáp sức khỏe', route: 'HealthChat', icon: MessageCircle },
-          { label: 'Hỗ trợ kỹ thuật', route: 'Support', icon: PhoneCall },
+          { section: 'Khám & Theo dõi', label: 'Tổng quan', route: 'Home', icon: LayoutDashboard },
+          { section: 'Khám & Theo dõi', label: 'Lấy số khám', route: 'QueueTicket', icon: Ticket },
+          { section: 'Khám & Theo dõi', label: 'Sức khỏe của tôi', route: 'MyHealth', icon: Heart },
+          { section: 'Khám & Theo dõi', label: 'Lịch sử khám', route: 'PatientRecords', icon: FileText },
+          { section: 'Khám & Theo dõi', label: 'Phim MRI & CT', route: 'ImagingHistory', icon: Brain },
+          { section: 'Hồ sơ & Viện phí', label: 'Hóa đơn viện phí', route: 'MyInvoices', icon: CreditCard },
+          { section: 'Hồ sơ & Viện phí', label: 'Chia sẻ bệnh án', route: 'RecordShare', icon: QrCode },
+          { section: 'Hồ sơ & Viện phí', label: 'Bản sao bệnh án', route: 'RecordCopies', icon: ClipboardList },
+          { section: 'Hồ sơ & Viện phí', label: 'Quyền riêng tư', route: 'PrivacyConsents', icon: ShieldCheck },
+          { section: 'Hỗ trợ', label: 'Hỏi đáp sức khỏe', route: 'HealthChat', icon: MessageCircle },
+          { section: 'Hỗ trợ', label: 'Hỗ trợ kỹ thuật', route: 'Support', icon: PhoneCall },
         ];
       case 'doctor':
       case 'department_head':
@@ -449,7 +479,7 @@ const ResponsiveLayout = ({
           { label: 'Tổng quan', route: 'ClinicDashboard', icon: LayoutDashboard },
           { label: 'Bệnh án điện tử', route: 'EMRDashboard', params: { tab: 'records' }, group: true, icon: FolderOpen },
           { label: 'Sơ đồ giường bệnh', route: 'EMRDashboard', params: { tab: 'beds' }, icon: Building2 },
-          { label: 'Chuyển viện liên viện', route: 'EMRDashboard', params: { tab: 'transfers' }, icon: ArrowRightLeft },
+          { label: 'Chuyển tuyến ngoại viện', route: 'EMRDashboard', params: { tab: 'transfers' }, icon: ArrowRightLeft },
           { label: 'Quản lý nhân sự', route: 'StaffManagement', icon: Users },
           { label: 'Lịch làm việc', route: 'StaffScheduling', icon: Calendar },
           { label: 'Điều chuyển phân công ca', route: 'AssignmentOverride', icon: Shuffle },
@@ -474,12 +504,11 @@ const ResponsiveLayout = ({
         return [
           { label: 'Tổng quan', route: 'AdminBackoffice', params: { tab: 'metrics' }, icon: LayoutDashboard },
           { label: 'Người dùng', route: 'AdminBackoffice', params: { tab: 'users' }, icon: Users },
-          { label: 'Bệnh viện', route: 'AdminBackoffice', params: { tab: 'hospitals' }, icon: Building2 },
           { label: 'Dataset', route: 'AdminBackoffice', params: { tab: 'datasets' }, icon: Database },
           { label: 'Nhật ký hệ thống', route: 'AdminBackoffice', params: { tab: 'audit-logs' }, icon: ClipboardList },
-          { label: 'SaaS Suite (nâng cao)', route: 'AdminBackoffice', params: { tab: 'saas-suite' }, icon: Sliders },
+          { label: 'Vận hành hệ thống', route: 'AdminBackoffice', params: { tab: 'system-ops' }, icon: Sliders },
           { label: 'Huấn luyện & Chatbot AI', route: 'AdminBackoffice', params: { tab: 'ai-config' }, icon: Brain },
-          // Báo cáo tài chính là số liệu của từng viện: tài khoản nền tảng không gắn viện và không đọc hóa đơn (RELEASE v3.4) → bỏ khỏi menu
+          // Báo cáo tài chính là số liệu vận hành bệnh viện: tài khoản CNTT không đọc hóa đơn/lâm sàng (Separation of Duties)
           { label: 'Yêu cầu hỗ trợ', route: 'SupportTicketsAdmin', icon: MessageCircle },
           { label: 'Tuân thủ và dữ liệu', route: 'ComplianceCenter', icon: FileSearch },
           { label: 'Hỗ trợ kỹ thuật', route: 'Support', icon: PhoneCall },
@@ -582,10 +611,18 @@ const ResponsiveLayout = ({
           <View style={styles.modalContainer}>
             <View style={styles.modalHeader}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
-                <View style={[styles.profileModalAvatar, { backgroundColor: theme.avatar }]}>
-                  <Text style={styles.profileModalAvatarText}>
-                    {localUser ? getInitials(displayName) : 'U'}
-                  </Text>
+                <View style={[styles.profileModalAvatar, { backgroundColor: theme.avatar, overflow: 'hidden' }]}>
+                  {localUser?.profile?.photoUrl && !avatarLoadError ? (
+                    <Image
+                      source={{ uri: assetUrl(localUser.profile.photoUrl, Config.API_URL) }}
+                      style={{ width: '100%', height: '100%' }}
+                      onError={() => setAvatarLoadError(true)}
+                    />
+                  ) : (
+                    <Text style={styles.profileModalAvatarText}>
+                      {localUser ? getInitials(displayName) : 'U'}
+                    </Text>
+                  )}
                 </View>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={styles.modalTitle} numberOfLines={2}>
@@ -723,7 +760,7 @@ const ResponsiveLayout = ({
         {/* Mobile Top Navigation Header */}
         <View style={{
           backgroundColor: theme.dark,
-          paddingTop: 10,
+          paddingTop: Math.max(10, insets.top),
           paddingBottom: 10,
           paddingHorizontal: 14,
           flexDirection: 'row',
@@ -818,8 +855,8 @@ const ResponsiveLayout = ({
               maxWidth: 320,
               backgroundColor: theme.dark,
               height: '100%',
-              paddingTop: 20,
-              paddingBottom: 24,
+              paddingTop: Math.max(20, insets.top),
+              paddingBottom: Math.max(24, insets.bottom),
               paddingHorizontal: 16,
               justifyContent: 'space-between',
             }}>
@@ -836,7 +873,7 @@ const ResponsiveLayout = ({
                       {localUser?.profile?.name || 'Người dùng'} · {roleLabel}
                     </Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={() => setShowMobileMenu(false)} style={{ padding: 6 }}>
+                  <TouchableOpacity accessibilityRole="button" accessibilityLabel="Đóng menu điều hướng" onPress={() => setShowMobileMenu(false)} style={{ padding: 6 }}>
                     <X size={20} color="#94A3B8" />
                   </TouchableOpacity>
                 </View>
@@ -933,7 +970,7 @@ const ResponsiveLayout = ({
                     <Bell size={18} color={theme.accent} strokeWidth={2.3} />
                     <Text style={styles.modalTitle}>Thông báo y khoa nội bộ</Text>
                   </View>
-                  <TouchableOpacity onPress={() => setShowNotifModal(false)} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+                  <TouchableOpacity accessibilityRole="button" accessibilityLabel="Đóng hộp thoại thông báo" onPress={() => setShowNotifModal(false)} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
                     <X size={18} color="#64748B" />
                   </TouchableOpacity>
                 </View>
@@ -957,7 +994,7 @@ const ResponsiveLayout = ({
                       <TouchableOpacity
                         key={n._id}
                         style={[styles.notifItem, !n.isRead && styles.notifItemUnread]}
-                        onPress={() => markNotifRead(n._id)}
+                        onPress={() => handleNotificationPress(n)}
                       >
                         <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                           <Text style={[styles.notifTitle, !n.isRead && styles.textBold]}>
@@ -980,6 +1017,37 @@ const ResponsiveLayout = ({
         )}
 
         {renderProfileModal()}
+        {activeAnnouncement && (
+          <Modal visible={Boolean(activeAnnouncement)} transparent animationType="fade" onRequestClose={() => setActiveAnnouncement(null)}>
+            <View style={styles.modalOverlay}>
+              <View style={styles.modalContainer}>
+                <View style={styles.modalHeader}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                    <Bell size={18} color={theme.accent} strokeWidth={2.3} />
+                    <Text style={styles.modalTitle} numberOfLines={2}>{activeAnnouncement.title || 'Thông báo hệ thống'}</Text>
+                  </View>
+                  <TouchableOpacity accessibilityRole="button" accessibilityLabel="Đóng thông báo hệ thống" onPress={() => setActiveAnnouncement(null)} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+                    <X size={18} color="#64748B" />
+                  </TouchableOpacity>
+                </View>
+                <Text style={{ fontSize: 14, lineHeight: 22, color: '#334155', marginBottom: 14 }}>
+                  {activeAnnouncement.message || 'Bạn có một thông báo mới từ hệ thống.'}
+                </Text>
+                {activeAnnouncement.createdAt ? (
+                  <Text style={styles.notifTime}>
+                    {new Date(activeAnnouncement.createdAt).toLocaleString('vi-VN')}
+                  </Text>
+                ) : null}
+                <TouchableOpacity
+                  onPress={() => setActiveAnnouncement(null)}
+                  style={{ alignSelf: 'flex-end', marginTop: 14, backgroundColor: theme.accent, paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8 }}
+                >
+                  <Text style={{ color: '#FFFFFF', fontWeight: '700', fontSize: 13 }}>Đóng</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </Modal>
+        )}
       </View>
     );
   }
@@ -1022,10 +1090,18 @@ const ResponsiveLayout = ({
               },
             ]}
           >
-            <View style={[styles.avatarCircle, { backgroundColor: theme.avatar, flexShrink: 0 }]}>
-              <Text style={styles.avatarText}>
-                {localUser ? getInitials(localUser.profile?.name) : 'U'}
-              </Text>
+            <View style={[styles.avatarCircle, { backgroundColor: theme.avatar, flexShrink: 0, overflow: 'hidden' }]}>
+              {localUser?.profile?.photoUrl && !avatarLoadError ? (
+                <Image
+                  source={{ uri: assetUrl(localUser.profile.photoUrl, Config.API_URL) }}
+                  style={{ width: '100%', height: '100%' }}
+                  onError={() => setAvatarLoadError(true)}
+                />
+              ) : (
+                <Text style={styles.avatarText}>
+                  {localUser ? getInitials(localUser.profile?.name) : 'U'}
+                </Text>
+              )}
             </View>
             <View style={[styles.userInfo, { flex: 1, minWidth: 0, overflow: 'hidden', marginRight: 6 }]}>
               <Text style={styles.userName} numberOfLines={1} ellipsizeMode="tail">
@@ -1202,7 +1278,7 @@ const ResponsiveLayout = ({
                     <TouchableOpacity
                       key={notif._id}
                       style={[styles.notifItem, !notif.isRead && styles.notifItemUnread]}
-                      onPress={() => markNotifRead(notif._id)}
+                      onPress={() => handleNotificationPress(notif)}
                     >
                       <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                         <Text style={[styles.notifTitle, !notif.isRead && styles.textBold]}>
@@ -1224,6 +1300,37 @@ const ResponsiveLayout = ({
       )}
 
       {renderProfileModal()}
+      {activeAnnouncement && (
+        <Modal visible={Boolean(activeAnnouncement)} transparent animationType="fade" onRequestClose={() => setActiveAnnouncement(null)}>
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalContainer}>
+              <View style={styles.modalHeader}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                  <Bell size={18} color={theme.accent} strokeWidth={2.3} />
+                  <Text style={styles.modalTitle} numberOfLines={2}>{activeAnnouncement.title || 'Thông báo hệ thống'}</Text>
+                </View>
+                <TouchableOpacity onPress={() => setActiveAnnouncement(null)} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+                  <X size={18} color="#64748B" />
+                </TouchableOpacity>
+              </View>
+              <Text style={{ fontSize: 14, lineHeight: 22, color: '#334155', marginBottom: 14 }}>
+                {activeAnnouncement.message || 'Bạn có một thông báo mới từ hệ thống.'}
+              </Text>
+              {activeAnnouncement.createdAt ? (
+                <Text style={styles.notifTime}>
+                  {new Date(activeAnnouncement.createdAt).toLocaleString('vi-VN')}
+                </Text>
+              ) : null}
+              <TouchableOpacity
+                onPress={() => setActiveAnnouncement(null)}
+                style={{ alignSelf: 'flex-end', marginTop: 14, backgroundColor: theme.accent, paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8 }}
+              >
+                <Text style={{ color: '#FFFFFF', fontWeight: '700', fontSize: 13 }}>Đóng</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+      )}
     </View>
   );
 };
@@ -1419,31 +1526,6 @@ const styles = StyleSheet.create({
     flex: 1,
     height: '100%',
     backgroundColor: '#F3F7FC',
-  },
-  bellBtn: {
-    padding: 8,
-    position: 'relative',
-    marginLeft: 'auto',
-  },
-  bellIconText: {
-    fontSize: 18,
-  },
-  bellBadge: {
-    position: 'absolute',
-    top: 2,
-    right: 2,
-    backgroundColor: '#EF4444',
-    borderRadius: 8,
-    minWidth: 16,
-    height: 16,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 3,
-  },
-  bellBadgeText: {
-    color: '#FFFFFF',
-    fontSize: 9,
-    fontWeight: 'bold',
   },
   modalOverlay: {
     flex: 1,

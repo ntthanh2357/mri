@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   StyleSheet,
   View,
@@ -8,15 +8,23 @@ import {
   TextInput,
   ActivityIndicator,
   Alert,
-  SafeAreaView,
   useWindowDimensions,
-  Platform
+  Platform,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { get, post } from '../services/api.service';
+import { markDomainDirty } from '../utils/dataInvalidation';
 import Colors from '../constants/colors';
 
 // Tab hợp lệ — defaultTab lạ (vd. 'emr' từ nút "Bệnh án EMR") trước đây làm trang trống.
 const VALID_TABS = ['lab', 'vitals', 'prescription', 'discharge', 'transfer', 'imaging'];
+const sameLabRange = (a, b) => Boolean(a && b) && a.min === b.min && a.max === b.max;
+const resolveGenderLabRange = (ref, gender) => {
+  if (!ref) return null;
+  if (gender === 'Nam') return ref.male || null;
+  if (gender === 'Nữ') return ref.female || null;
+  return sameLabRange(ref.male, ref.female) ? ref.male : null;
+};
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageHeader from '../components/layout/PageHeader';
 import PageTabs from '../components/layout/PageTabs';
@@ -98,6 +106,8 @@ const PatientDetailScreen = ({ route, navigation }) => {
   const [labInputValues, setLabInputValues] = useState({});
   const [savingManualLab, setSavingManualLab] = useState(false);
   const [isEditingLab, setIsEditingLab] = useState(false);
+  const [labActionBusy, setLabActionBusy] = useState(false);
+  const labActionBusyRef = useRef(false);
 
   // State cho Đơn thuốc (Toa thuốc)
   const [prescriptions, setPrescriptions] = useState([]);
@@ -153,12 +163,28 @@ const PatientDetailScreen = ({ route, navigation }) => {
   const [transferEscort, setTransferEscort] = useState('');
   const [isSavingTransfer, setIsSavingTransfer] = useState(false);
 
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef(null);
+  const safetySeqRef = useRef(0);
+
   // Fetch dữ liệu từ backend
   const fetchData = async () => {
+    const reqSeq = ++loadSeqRef.current;
+    try { loadAbortRef.current?.abort(); } catch {}
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    loadAbortRef.current = controller;
+    const reqOpts = controller ? { signal: controller.signal } : {};
+
     setLoading(true);
     try {
-      // 1. Lấy thông tin tài khoản hiện tại
-      const meData = await get('/auth/me');
+      // 1. Lấy song song thông tin tài khoản hiện tại và hồ sơ bệnh nhân (khi đã có patientId)
+      const [meData, prefetchedPatientRes] = await Promise.all([
+        get('/auth/me', reqOpts),
+        patientId
+          ? get(`/api/patients/${patientId}`, reqOpts).catch((err) => ({ __patientErr: err }))
+          : Promise.resolve(null),
+      ]);
+      if (reqSeq !== loadSeqRef.current || controller?.signal?.aborted) return;
       setCurrentUser(meData.user);
 
       // Xác định ID bệnh nhân cần lấy
@@ -175,78 +201,103 @@ const PatientDetailScreen = ({ route, navigation }) => {
       if (meData.user.role === 'patient' && meData.user._id === targetPatientId) {
         foundPatient = meData.user;
         setPatient(foundPatient);
+      } else if (prefetchedPatientRes && !prefetchedPatientRes.__patientErr) {
+        foundPatient = prefetchedPatientRes.data;
+        setPatient(foundPatient);
+      } else if (prefetchedPatientRes?.__patientErr) {
+        const err = prefetchedPatientRes.__patientErr;
+        if (err?.name === 'AbortError' || reqSeq !== loadSeqRef.current) return;
+        Alert.alert('Lỗi', err.message || 'Không tìm thấy thông tin bệnh nhân trong hệ thống.');
+        navigation.navigate('Home');
+        return;
       } else {
         try {
-          const patientRes = await get(`/api/patients/${targetPatientId}`);
+          const patientRes = await get(`/api/patients/${targetPatientId}`, reqOpts);
+          if (reqSeq !== loadSeqRef.current || controller?.signal?.aborted) return;
           foundPatient = patientRes.data;
           setPatient(foundPatient);
         } catch (err) {
+          if (err?.name === 'AbortError' || reqSeq !== loadSeqRef.current) return;
           Alert.alert('Lỗi', err.message || 'Không tìm thấy thông tin bệnh nhân trong hệ thống.');
           navigation.navigate('Home');
           return;
         }
       }
 
-      // 3. Lấy lịch sử sinh hiệu
-      const vitalsData = await get(`/api/patients/${targetPatientId}/vitals`);
-      setVitals(vitalsData.data || []);
-
-      // 4. Lấy danh sách phiếu xét nghiệm
-      const ordersData = await get(`/api/patients/${targetPatientId}/lab-orders`);
-      setLabOrders(ordersData.data || []);
-      
       const myRole = meData.user.role;
-      // 5. Lấy danh sách phim MRI/CT — thử cả 2 cách: theo medicalId và theo patientId
-      if (canTab(myRole, 'imaging')) try {
-        const medId = foundPatient?.profile?.medicalId;
-        let allImaging = [];
+      const medId = foundPatient?.profile?.medicalId;
 
-        if (medId) {
-          // Query chính: tìm theo medicalId (chuỗi mã y tế)
-          const imagingByMedId = await get(`/api/v1/imaging/patient/${medId}`);
-          if (imagingByMedId?.success) {
-            allImaging = imagingByMedId.data || [];
+      // 3-9. Tải song song sinh hiệu, xét nghiệm, phim MRI/CT, đơn thuốc, giấy ra viện, chuyển tuyến và kho thuốc
+      const [
+        vitalsData,
+        ordersData,
+        imagingSettled,
+        presRes,
+        discRes,
+        transRes,
+        drugsRes,
+      ] = await Promise.all([
+        get(`/api/patients/${targetPatientId}/vitals`, reqOpts),
+        get(`/api/patients/${targetPatientId}/lab-orders`, reqOpts),
+        (async () => {
+          if (canTab(myRole, 'imaging')) try {
+            const [imgMedRes, imgPatRes] = await Promise.all([
+              medId ? get(`/api/v1/imaging/patient/${medId}`, reqOpts).catch(() => null) : Promise.resolve(null),
+              get(`/api/v1/imaging/by-patient/${targetPatientId}`, reqOpts).catch(() => null),
+            ]);
+            let allImaging = imgMedRes?.success ? (imgMedRes.data || []) : [];
+            if (imgPatRes?.success && imgPatRes.data?.length > 0) {
+              const existingIds = new Set(allImaging.map(r => r._id));
+              const extras = imgPatRes.data.filter(r => !existingIds.has(r._id));
+              allImaging = [...allImaging, ...extras];
+            }
+            return allImaging;
+          } catch (err) {
+            console.warn('Lỗi tải phim MRI:', err);
           }
-        }
-
-        // Fallback/bổ sung: tìm theo patientId (ObjectId) — dùng cho KTV tạo phim mà bệnh nhân chưa có medicalId
-        try {
-          const imagingByPatient = await get(`/api/v1/imaging/by-patient/${targetPatientId}`);
-          if (imagingByPatient?.success && imagingByPatient.data?.length > 0) {
-            // Merge: chỉ thêm các bản ghi chưa có trong allImaging
-            const existingIds = new Set(allImaging.map(r => r._id));
-            const extras = imagingByPatient.data.filter(r => !existingIds.has(r._id));
-            allImaging = [...allImaging, ...extras];
+          return null;
+        })(),
+        get(`/api/patients/${targetPatientId}/prescriptions`, reqOpts).catch((err) => {
+          console.warn('Lỗi tải đơn thuốc:', err);
+          return null;
+        }),
+        (async () => {
+          if (canTab(myRole, 'discharge')) try {
+            return await get(`/api/patients/${targetPatientId}/discharge-papers`, reqOpts);
+          } catch (err) {
+            console.warn('Lỗi tải giấy ra viện:', err);
           }
-        } catch (_) { /* endpoint này có thể chưa tồn tại */ }
+          return null;
+        })(),
+        (async () => {
+          if (canTab(myRole, 'transfer')) try {
+            return await get(`/api/patients/${targetPatientId}/transfer-forms`, reqOpts);
+          } catch (err) {
+            console.warn('Lỗi tải phiếu chuyển tuyến:', err);
+          }
+          return null;
+        })(),
+        get('/api/drugs', reqOpts).catch((err) => {
+          console.warn('Lỗi tải danh mục thuốc:', err);
+          return null;
+        }),
+      ]);
 
-        setImagingResults(allImaging);
-      } catch (err) {
-        console.warn('Lỗi tải phim MRI:', err);
+      if (reqSeq !== loadSeqRef.current || controller?.signal?.aborted) return;
+
+      setVitals(vitalsData.data || []);
+      setLabOrders(ordersData.data || []);
+      if (Array.isArray(imagingSettled)) {
+        setImagingResults(imagingSettled);
       }
-
-      // 6. Lấy danh sách đơn thuốc
-      try {
-        const presRes = await get(`/api/patients/${targetPatientId}/prescriptions`);
+      if (presRes) {
         setPrescriptions(presRes.data || []);
-      } catch (err) {
-        console.warn('Lỗi tải đơn thuốc:', err);
       }
-
-      // 7. Lấy danh sách giấy ra viện
-      if (canTab(myRole, 'discharge')) try {
-        const discRes = await get(`/api/patients/${targetPatientId}/discharge-papers`);
+      if (discRes) {
         setDischargePapers(discRes.data || []);
-      } catch (err) {
-        console.warn('Lỗi tải giấy ra viện:', err);
       }
-
-      // 8. Lấy danh sách phiếu chuyển tuyến
-      if (canTab(myRole, 'transfer')) try {
-        const transRes = await get(`/api/patients/${targetPatientId}/transfer-forms`);
+      if (transRes) {
         setTransferForms(transRes.data || []);
-      } catch (err) {
-        console.warn('Lỗi tải phiếu chuyển tuyến:', err);
       }
 
       // Chọn mặc định phiếu đầu tiên để hiển thị chi tiết
@@ -256,26 +307,26 @@ const PatientDetailScreen = ({ route, navigation }) => {
         setSelectedOrder(null);
       }
 
-      // 9. Lấy kho thuốc của bệnh viện
-      try {
-        const drugsRes = await get('/api/drugs');
-        if (drugsRes && drugsRes.success) {
-          setAvailableDrugs(drugsRes.data?.drugs || []);
-        }
-      } catch (err) {
-        console.warn('Lỗi tải danh mục thuốc:', err);
+      if (drugsRes && drugsRes.success) {
+        setAvailableDrugs(drugsRes.data?.drugs || []);
       }
 
     } catch (error) {
+      if (error?.name === 'AbortError' || reqSeq !== loadSeqRef.current) return;
       console.error('Lỗi tải dữ liệu chi tiết bệnh nhân:', error);
       Alert.alert('Lỗi', 'Không thể kết nối đến máy chủ để tải hồ sơ bệnh nhân.');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     fetchData();
+    return () => {
+      try { loadAbortRef.current?.abort(); } catch {}
+    };
   }, [patientId]);
 
   // Fetch danh sách biomarkers khi có phiếu XN được chọn
@@ -332,9 +383,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
       setCustomValidation(null);
       return;
     }
-    const range = selectedOrder.patient_gender === 'Nam'
-      ? biomarker.reference_range.male
-      : biomarker.reference_range.female;
+    const range = resolveGenderLabRange(biomarker.reference_range, selectedOrder.patient_gender);
     if (!range) {
       setCustomValidation(null);
       return;
@@ -350,6 +399,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
 
   // Kiểm tra an toàn thuốc lâm sàng (Real-time Clinical DSS & AI Copilot)
   const checkMedicationSafety = async (drugsList, requestAi = false) => {
+    const reqSeq = ++safetySeqRef.current;
     if (!drugsList || drugsList.length === 0 || !patient) {
       setClinicalWarnings([]);
       setClinicalClassifications([]);
@@ -375,6 +425,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
         diagnosis: prescriptionDiagnosis || patient?.profile?.diagnosis || "U não",
         requestAi
       });
+      if (reqSeq !== safetySeqRef.current) return;
       if (response && response.success && response.data) {
         setClinicalWarnings(response.data.warnings || []);
         setClinicalClassifications(response.data.classifications || []);
@@ -387,6 +438,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
         }
       }
     } catch (e) {
+      if (reqSeq !== safetySeqRef.current) return;
       console.warn('Lỗi kiểm tra dược lâm sàng:', e);
     } finally {
       if (requestAi) setIsConsultingAi(false);
@@ -475,6 +527,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
 
       const res = await post(`/api/patients/${targetPatientId}/prescriptions`, body);
       if (res && res.success) {
+        markDomainDirty('visits', 'prescriptions', 'billing');
         Alert.alert('Thành công', 'Đã thẩm định an toàn và lưu đơn thuốc thành công.');
         
         // Reset form
@@ -497,7 +550,19 @@ const PatientDetailScreen = ({ route, navigation }) => {
       }
     } catch (error) {
       console.error('Lỗi lưu đơn thuốc:', error);
-      Alert.alert('Thất bại', error.message || 'Không thể kê đơn thuốc.');
+      const sc = error?.data?.safetyCheck;
+      if (error?.status === 422 && sc) {
+        setClinicalWarnings(sc.warnings || []);
+        setClinicalClassifications(sc.classifications || []);
+        setClinicalSafetyScore(sc.safetyScore ?? 100);
+        setClinicalSafetyStatus(sc.status || 'CRITICAL');
+        Alert.alert(
+          'Cần giải trình lâm sàng (CDSS)',
+          error.message || 'Đơn thuốc có cảnh báo tương tác hoặc chống chỉ định mức độ cao. Vui lòng xem cảnh báo và nhập lý do ghi đè trước khi lưu.'
+        );
+      } else {
+        Alert.alert('Thất bại', error.message || 'Không thể kê đơn thuốc.');
+      }
     } finally {
       setIsSavingPrescription(false);
     }
@@ -514,6 +579,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
     try {
       const targetPatientId = patient?._id;
       const body = {
+        visitId: visitId || undefined,
         doctor_name: currentUser?.profile?.name || "", // BE ghi tên theo tài khoản đăng nhập
         // số giấy/số bệnh án do phòng KHTH cấp: chưa có thì để trống (giấy in dòng chấm điền tay), không sinh số ngẫu nhiên
         dischargeNo: dischargeNo || '',
@@ -526,6 +592,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
       };
 
       await post(`/api/patients/${targetPatientId}/discharge-papers`, body);
+      markDomainDirty('visits', 'beds');
       Alert.alert('Thành công', 'Đã cấp giấy ra viện thành công.');
       
       // Reset form
@@ -556,8 +623,17 @@ const PatientDetailScreen = ({ route, navigation }) => {
     try {
       const targetPatientId = patient?._id;
       const isSmart = extraData.isSmartPackage !== false; // Mặc định là gói chuyển viện thông minh
+      const rawRecipientEmail = extraData.recipientEmail
+        || patient?.profile?.notificationEmail
+        || patient?.profile?.email
+        || patient?.email
+        || "";
+      const safeRecipientEmail = rawRecipientEmail && !rawRecipientEmail.toLowerCase().endsWith('.neuroscan.local')
+        ? rawRecipientEmail
+        : "";
 
       const body = {
+        visitId: visitId || undefined,
         patient_id: targetPatientId,
         doctor_name: currentUser?.profile?.name || currentUser?.name || "", // BE ghi tên theo tài khoản đăng nhập
         transferNo: transferNo || '',
@@ -580,17 +656,19 @@ const PatientDetailScreen = ({ route, navigation }) => {
         escort: transferEscort,
         // Dành riêng cho gói chuyển viện số (DICOM, AI Report, 3D Mesh)
         imagingResultId: extraData.imagingResultId || undefined,
-        recipientEmail: extraData.recipientEmail || patient?.email || patient?.profile?.email || "",
+        recipientEmail: safeRecipientEmail,
       };
 
       if (isSmart) {
         await post('/api/v1/transfers', body);
+        markDomainDirty('visits', 'imaging', 'beds');
         Alert.alert(
           'Khởi tạo Gói Chuyển Viện Thành Công',
           'Hệ thống đã tự động đóng gói file DICOM nén, Báo cáo AI u não và Mô hình 3D khối u, đồng thời chuyển hồ sơ sang bàn Lễ tân để gửi email điện tử cho bệnh nhân!'
         );
       } else {
         await post(`/api/patients/${targetPatientId}/transfer-forms`, body);
+        markDomainDirty('visits', 'beds');
         Alert.alert('Thành công', 'Đã lập phiếu chuyển tuyến thành công.');
       }
       
@@ -631,6 +709,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
     setIsSubmittingVital(true);
     try {
       const body = {
+        visitId: visitId || undefined,
         pulse: Number(pulseInput),
         blood_pressure: {
           systolic: Number(systolicInput),
@@ -642,6 +721,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
       };
 
       await post(`/api/patients/${targetPatientId}/vitals`, body);
+      markDomainDirty('visits');
       Alert.alert('Thành công', 'Đã ghi nhận chỉ số sinh hiệu mới.');
       
       // Reset form
@@ -692,6 +772,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
         barcode: selectedOrder.barcode,
         results
       });
+      markDomainDirty('visits');
       Alert.alert('Thành công', 'Đã lưu kết quả xét nghiệm.');
       setIsEditingLab(false);
       
@@ -713,21 +794,28 @@ const PatientDetailScreen = ({ route, navigation }) => {
 
   // Vòng đời mẫu xét nghiệm: lấy mẫu, rồi duyệt kết quả sau khi có kết quả
   const advanceLabOrder = async (order, step, successMessage) => {
+    if (!order?._id || labActionBusyRef.current) return;
+    labActionBusyRef.current = true;
+    setLabActionBusy(true);
     try {
       await post(`/api/lis/orders/${order._id}/${step}`, {});
+      markDomainDirty('visits');
       Alert.alert('Thành công', successMessage);
       const ordersData = await get(`/api/patients/${patient?._id}/lab-orders`);
       setLabOrders(ordersData.data || []);
       setSelectedOrder((ordersData.data || []).find((o) => o._id === order._id) || null);
     } catch (error) {
       Alert.alert('Chưa thực hiện được', error.message || 'Vui lòng thử lại.');
+    } finally {
+      labActionBusyRef.current = false;
+      setLabActionBusy(false);
     }
   };
 
   // Tạo chỉ định xét nghiệm mới từ UI
   const handleCreateLabOrder = async (category) => {
     const targetPatientId = patient?._id;
-    if (!targetPatientId) return;
+    if (!targetPatientId || labActionBusyRef.current) return;
 
     // Giới tính quyết định khoảng tham chiếu của kết quả nên phải lấy từ hồ sơ, không được đoán
     const rawGender = String(patient.profile?.gender || '').trim().toLowerCase();
@@ -737,15 +825,19 @@ const PatientDetailScreen = ({ route, navigation }) => {
       return;
     }
 
+    labActionBusyRef.current = true;
+    setLabActionBusy(true);
     try {
       // mã vạch phải duy nhất (máy LIS ghép kết quả theo mã vạch): thời điểm + chuỗi ngẫu nhiên, không chỉ 4 chữ số
       const barcode = `LIS-${category === 'HOA_SINH' ? 'HS' : 'HH'}-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
       
       await post(`/api/patients/${targetPatientId}/lab-orders`, {
+        visitId: visitId || undefined,
         category,
         barcode,
         patient_gender: patientGender
       });
+      markDomainDirty('visits');
 
       Alert.alert('Thành công', `Đã tạo phiếu xét nghiệm mới (${category}) với mã Barcode: ${barcode}`);
       
@@ -758,6 +850,9 @@ const PatientDetailScreen = ({ route, navigation }) => {
     } catch (error) {
       console.error('Lỗi tạo phiếu xét nghiệm:', error);
       Alert.alert('Thất bại', error.message || 'Không thể tạo phiếu xét nghiệm.');
+    } finally {
+      labActionBusyRef.current = false;
+      setLabActionBusy(false);
     }
   };
 
@@ -941,9 +1036,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
 
         <View style={styles.manualLabGrid}>
           {biomarkerList.map((biomarker) => {
-            const range = selectedOrder.patient_gender === 'Nam'
-              ? biomarker.reference_range?.male
-              : biomarker.reference_range?.female;
+            const range = resolveGenderLabRange(biomarker.reference_range, selectedOrder.patient_gender);
 
             let rangeStr = '';
             if (range) {
@@ -952,6 +1045,8 @@ const PatientDetailScreen = ({ route, navigation }) => {
               if (hasMin && hasMax) rangeStr = `${range.min} - ${range.max}`;
               else if (hasMax) rangeStr = `≤ ${range.max}`;
               else if (hasMin) rangeStr = `≥ ${range.min}`;
+            } else if (biomarker.reference_range && selectedOrder.patient_gender !== 'Nam' && selectedOrder.patient_gender !== 'Nữ') {
+              rangeStr = 'Chưa rõ giới tính';
             }
 
             return (
@@ -1045,7 +1140,13 @@ const PatientDetailScreen = ({ route, navigation }) => {
           subtitle={[
             `Mã bệnh nhân ${patient?.profile?.medicalId || `NS-${patient?._id?.substring(18).toUpperCase() || ''}`}`,
             patient?.profile?.gender,
-            patient?.phone ? `Điện thoại ${patient.phone}` : null,
+            (() => {
+              const rawPhone = patient?.profile?.phone || patient?.phone || '';
+              const safePhone = typeof rawPhone === 'string' && /^[a-f0-9]{64}$/i.test(rawPhone.trim())
+                ? (patient?.profile?.phoneLast4 ? `•••• ${patient.profile.phoneLast4}` : '')
+                : rawPhone;
+              return safePhone ? `Điện thoại ${safePhone}` : null;
+            })(),
             patient?.email,
           ].filter(Boolean).join(', ')}
           below={
@@ -1102,6 +1203,7 @@ const PatientDetailScreen = ({ route, navigation }) => {
               currentUser={currentUser}
               handleCreateLabOrder={handleCreateLabOrder}
               advanceLabOrder={advanceLabOrder}
+              labActionBusy={labActionBusy}
               patient={patient}
               isEditingLab={isEditingLab}
               setIsEditingLab={setIsEditingLab}

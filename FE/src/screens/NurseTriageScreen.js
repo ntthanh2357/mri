@@ -60,11 +60,12 @@ const NurseTriageScreen = ({ navigation }) => {
   const [now, setNow] = useState(Date.now());
   const [tab, setTab] = useState('pending');
   // UC-PAT-03: số thứ tự bệnh nhân lấy online — gộp chung với bảng gọi sinh hiệu
+  const isNurse = user?.role === 'nurse';
   const loadVisitsRef = useRef(null);
   const handleQueueSync = useCallback(() => {
     loadVisitsRef.current?.(true);
   }, []);
-  const queueDesk = useQueueDesk({ onSync: handleQueueSync });
+  const queueDesk = useQueueDesk({ onSync: handleQueueSync, enabled: isNurse });
   const [search, setSearch] = useState('');
   const [room, setRoom] = useState(ROOMS[0]);
   const [roomOpen, setRoomOpen] = useState(false);
@@ -81,9 +82,10 @@ const NurseTriageScreen = ({ navigation }) => {
     return () => { alive = false; };
   }, []);
 
-  const isNurse = user?.role === 'nurse';
-
+  const inFlightLoadRef = useRef(false);
   const load = useCallback(async (silent) => {
+    if (inFlightLoadRef.current) return;
+    inFlightLoadRef.current = true;
     if (!silent) setLoading(true);
     try {
       const res = await get('/api/v1/visits/my-queue?today=true');
@@ -92,6 +94,7 @@ const NurseTriageScreen = ({ navigation }) => {
       console.error('Lỗi tải danh sách tiếp nhận:', err);
       setMsg({ ok: false, text: 'Không tải được danh sách bệnh nhân.' });
     } finally {
+      inFlightLoadRef.current = false;
       setLoading(false);
     }
   }, []);
@@ -100,18 +103,22 @@ const NurseTriageScreen = ({ navigation }) => {
   useEffect(() => {
     if (!isNurse) return undefined;
     load();
-    const poll = setInterval(() => load(true), POLL_MS);
     const clock = setInterval(() => setNow(Date.now()), 30000);
     const unsub = navigation?.addListener ? navigation.addListener('focus', () => {
       load(true);
       queueDesk.reload();
     }) : null;
-    return () => { clearInterval(poll); clearInterval(clock); if (unsub) unsub(); };
+    return () => { clearInterval(clock); if (unsub) unsub(); };
   }, [isNurse, load, navigation, queueDesk.reload]);
 
   const data = useMemo(() => {
     const ordered = [...visits].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-    const numberOf = new Map(ordered.map((v, i) => [v._id, pad(i + 1)]));
+    const numberOf = new Map(
+      ordered.map((v, i) => [
+        v._id,
+        v.queueNumber ? `${v.priority === 'khẩn cấp' ? 'CC-' : ''}${pad(v.queueNumber)}` : pad(i + 1),
+      ])
+    );
     // Cấp cứu lên đầu, sau đó theo giờ tiếp đón
     const byPriority = (a, b) =>
       (b.priority === 'khẩn cấp') - (a.priority === 'khẩn cấp') || new Date(a.createdAt) - new Date(b.createdAt);
@@ -127,12 +134,20 @@ const NurseTriageScreen = ({ navigation }) => {
 
   // Một bảng gọi duy nhất: số online (chờ tiếp nhận tại quầy) + lượt khám (chờ đo sinh hiệu)
   const tk = queueDesk.tickets;
+  const cursor = Number(queueDesk.cursor ?? queueDesk.current ?? 0);
   const asV = (v) => ({ kind: 'visit', key: v._id, v, patient: v.patientId });
   const asT = (t) => ({ kind: 'ticket', key: t._id, t, patient: t.patientId });
   const urgentV = data.waiting.filter((v) => v.priority === 'khẩn cấp');
   const otherV = data.waiting.filter((v) => v.priority !== 'khẩn cấp');
+  // Khớp pickNextTicket ở BE: người lỡ lượt đã quay lại (arrived && number <= cursor) ưu tiên trước theo arrivedAt, sau đó tới waiting/arrived (> cursor) theo số thứ tự
+  const lateArrivedT = tk
+    .filter((t) => t.status === 'arrived' && t.number <= cursor)
+    .sort((a, b) => new Date(a.arrivedAt || 0) - new Date(b.arrivedAt || 0) || a.number - b.number);
+  const regularT = tk
+    .filter((t) => ['waiting', 'arrived'].includes(t.status) && t.number > cursor)
+    .sort((a, b) => a.number - b.number);
   const lists = {
-    pending: [...urgentV.map(asV), ...tk.filter((t) => ['waiting', 'arrived'].includes(t.status)).map(asT), ...otherV.map(asV)],
+    pending: [...urgentV.map(asV), ...otherV.map(asV), ...lateArrivedT.map(asT), ...regularT.map(asT)],
     called: [...data.called.map(asV), ...tk.filter((t) => t.status === 'called').map(asT)],
     missed: [...data.missed.map(asV), ...tk.filter((t) => t.status === 'missed').map(asT)],
     measured: data.measured.map(asV),
@@ -271,8 +286,7 @@ const NurseTriageScreen = ({ navigation }) => {
           {st === 'called' ? (
             <>
               <Btn label="Vắng" disabled={busy} onPress={() => runTicket(() => queueDesk.markMissed(t._id))} />
-              <Btn label="Đã tiếp nhận" icon="check" variant="primary" disabled={busy}
-                onPress={() => runTicket(() => queueDesk.markServed(t._id))} />
+              <View style={styles.stage}><Text style={styles.stageText}>Chờ quầy lễ tân lập lượt khám</Text></View>
             </>
           ) : st === 'waiting' || st === 'missed' ? (
             <Btn label="Đã tới" disabled={busy} onPress={() => runTicket(() => queueDesk.markArrived(t._id))} />
@@ -321,7 +335,7 @@ const NurseTriageScreen = ({ navigation }) => {
               ]} />
             )}
           >
-            <Pressable onPress={() => load()} style={({ hovered }) => [styles.bannerBtn, hovered && { opacity: 0.9 }]} accessibilityRole="button">
+            <Pressable onPress={() => { load(); queueDesk.reload(); }} style={({ hovered }) => [styles.bannerBtn, hovered && { opacity: 0.9 }]} accessibilityRole="button">
               <RefreshCw size={15} color="#064E4A" />
               <Text style={styles.bannerBtnText}>Làm mới danh sách</Text>
             </Pressable>

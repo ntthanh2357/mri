@@ -7,6 +7,7 @@ import PageContainer from '../components/layout/PageContainer';
 import Colors from '../constants/colors';
 import { useAppDialog } from '../components/ui/AppDialog';
 import { get, post } from '../services/api.service';
+import { isFeatureEnabled, OUT_OF_SCOPE_NOTICE } from '../constants/featureScope';
 import { WorkButton, WorkCard, WorkField, ChoiceChips, EmptyNote, fmtDateTime, personName, workStyles as w } from '../components/staff/WorkUI';
 
 // Hậu kiểm đơn thuốc phát khẩn và thống kê bác sĩ bỏ qua cảnh báo an toàn thuốc.
@@ -27,6 +28,10 @@ const PharmacyOversightScreen = ({ navigation }) => {
   const [busyId, setBusyId] = useState(null);
 
   const load = useCallback(async () => {
+    if (!isFeatureEnabled('pharmacy')) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const [queueRes, statRes] = await Promise.all([
@@ -43,7 +48,28 @@ const PharmacyOversightScreen = ({ navigation }) => {
     }
   }, [notify]);
 
-  useFocusEffect(useCallback(() => { load(); }, [load]));
+  useFocusEffect(useCallback(() => {
+    if (!isFeatureEnabled('pharmacy')) return;
+    load();
+  }, [load]));
+
+  if (!isFeatureEnabled('pharmacy')) {
+    return (
+      <ResponsiveLayout navigation={navigation} activeRoute="PharmacyOversight">
+        <View style={w.root}>
+          <PageHeader bar title="Hậu kiểm dược" />
+          <PageContainer style={w.page}>
+            <WorkCard>
+              <Text style={w.title}>{OUT_OF_SCOPE_NOTICE}</Text>
+              <View style={w.actions}>
+                <WorkButton label="Về trang chủ" onPress={() => navigation.navigate('Home')} />
+              </View>
+            </WorkCard>
+          </PageContainer>
+        </View>
+      </ResponsiveLayout>
+    );
+  }
 
   const submit = async (prescription) => {
     if (decision === 'FLAGGED_DEVIATION' && note.trim().length < 5) {
@@ -112,7 +138,19 @@ const PharmacyOversightScreen = ({ navigation }) => {
                       {row.alertFlag === 'HIGH_EMERGENCY_OVERRIDE_FREQUENCY' ? <Text style={w.statusAlert}>Tần suất cấp cứu cao</Text> : null}
                     </View>
                     <Text style={w.meta}>
-                      Tổng {row.totalOverrides} lần · Cấp cứu {row.acuteEmergencyCount} ({Math.round(row.acuteEmergencyRate || 0)}%) · Lợi ích lớn hơn nguy cơ {row.benefitExceedsRiskCount} · Đã dung nạp trước đó {row.toleratedPreviouslyCount} · Không có thuốc thay thế {row.alternativeUnavailableCount} · Chờ hậu kiểm {row.pendingPostHocCount}
+                      {[
+                        `Tổng ${row.totalOverrides} lần`,
+                        `Cấp cứu ${row.acuteEmergencyCount || 0} (${Math.round(row.acuteEmergencyRate || 0)}%)`,
+                        `Lợi ích lớn hơn nguy cơ ${row.benefitExceedsRiskCount || 0}`,
+                        `Đã dung nạp trước đó ${row.toleratedPreviouslyCount || 0}`,
+                        `Không có thuốc thay thế ${row.alternativeUnavailableCount || 0}`,
+                        row.specialistConsultedCount ? `Đã hội chẩn chuyên khoa ${row.specialistConsultedCount}` : null,
+                        row.closeMonitoringPlannedCount ? `Theo dõi sát ${row.closeMonitoringPlannedCount}` : null,
+                        row.patientInformedConsentCount ? `BN đồng thuận ${row.patientInformedConsentCount}` : null,
+                        row.clinicalDiscretionCount ? `Quyết định lâm sàng ${row.clinicalDiscretionCount}` : null,
+                        row.otherCount ? `Lý do khác ${row.otherCount}` : null,
+                        `Chờ hậu kiểm ${row.pendingPostHocCount || 0}`,
+                      ].filter(Boolean).join(' · ')}
                     </Text>
                   </WorkCard>
                 ))}

@@ -22,12 +22,12 @@ import {
   StyleSheet,
   View,
   Text,
-  ScrollView,
-  SafeAreaView,
+  FlatList,
   ActivityIndicator,
   RefreshControl,
   TouchableOpacity,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageHeader, { HeaderAction } from '../components/layout/PageHeader';
@@ -68,7 +68,7 @@ const CATEGORIES = [
   { key: 'soft_delete', label: 'Hủy ca khám', icon: Trash2, color: '#B45309', bg: '#FFFBEB', actions: ['SOFT_DELETE_VISIT'] },
   { key: 'emr_edit', label: 'Sửa bệnh án', icon: FilePenLine, color: '#0369A1', bg: '#F0F9FF', actions: ['UPDATE_EMR_RECORD', 'ADDENDUM_CREATED', 'SIGN_EMR_RECORD', 'RECORD_LOCKED'] },
   { key: 'pharmacy', label: 'Dược', icon: Pill, color: '#0F766E', bg: '#F0FDFA', actions: ['PRESCRIPTION_VERIFIED', 'PRESCRIPTION_REJECTED', 'PRESCRIPTION_DISPENSED', 'PRESCRIPTION_POST_HOC_REVIEWED', 'DRUG_CATALOG_CREATED', 'DRUG_CATALOG_UPDATED', 'DRUG_CATALOG_DELETED', 'DRUG_STOCK_ADJUSTED'] },
-  { key: 'refund', label: 'Hoàn tiền', icon: Receipt, color: '#7C3AED', bg: '#F5F3FF', actions: ['REFUND_REQUESTED', 'REFUND_APPROVED'] },
+  { key: 'refund', label: 'Hoàn tiền', icon: Receipt, color: '#7C3AED', bg: '#F5F3FF', actions: ['REFUND_REQUESTED', 'REFUND_APPROVED', 'REFUND_COMPLETED', 'REFUND_REJECTED', 'LARGE_REFUND_REVIEWED'] },
   { key: 'assignment', label: 'Điều chuyển ca', icon: ArrowRightLeft, color: '#047857', bg: '#ECFDF5', actions: ['ASSIGNMENT_OVERRIDDEN'] },
 ];
 
@@ -159,6 +159,7 @@ export default function ClinicalAuditScreen({ navigation }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [expandedId, setExpandedId] = useState(null);
+  const [chainVerified, setChainVerified] = useState(null);
 
   const rangeQuery = useCallback(() => {
     if (days === 'all') return '';
@@ -180,6 +181,18 @@ export default function ClinicalAuditScreen({ navigation }) {
         next[CATEGORIES[i].key] = r && r.success ? r.total || 0 : 0;
       });
       setCounts(next);
+      // Separation of Duties: endpoint /admin/compliance/audit-integrity chỉ dành cho system_admin
+      const meRes = await get('/auth/me').catch(() => null);
+      if (['admin', 'system_admin'].includes(meRes?.user?.role)) {
+        const integrityRes = await get('/admin/compliance/audit-integrity').catch(() => null);
+        if (integrityRes && typeof integrityRes.valid === 'boolean') {
+          setChainVerified(integrityRes.valid);
+        } else {
+          setChainVerified(null);
+        }
+      } else {
+        setChainVerified(null);
+      }
     } catch (err) {
       console.warn('Không tải được thống kê nhóm kiểm toán:', err?.message);
     }
@@ -235,7 +248,9 @@ export default function ClinicalAuditScreen({ navigation }) {
   };
 
   const sensitiveTotal = CATEGORIES.filter((c) => c.key !== 'all').reduce((s, c) => s + (counts[c.key] || 0), 0);
-  const chainIntact = logs.every((l) => l.tamperVerified !== false);
+  const hasTamperedRow = logs.some((l) => l.tamperVerified === false);
+  const chainIntact = chainVerified === true && !hasTamperedRow;
+  const chainBroken = chainVerified === false || hasTamperedRow;
   const catTabs = CATEGORIES.map((c) => ({ key: c.key, label: c.label, count: counts[c.key] }));
 
   // ── Thẻ tổng quan ──────────────────────────────────────────────────────────
@@ -254,9 +269,9 @@ export default function ClinicalAuditScreen({ navigation }) {
         sub: 'Break-Glass · hủy ca · sửa bệnh án · hoàn tiền · chuyển ca',
       },
       {
-        icon: chainIntact ? <CheckCircle2 size={18} color={Colors.successText} /> : <ShieldAlert size={18} color={Colors.errorText} />,
+        icon: chainIntact ? <CheckCircle2 size={18} color={Colors.successText} /> : <ShieldAlert size={18} color={chainBroken ? Colors.errorText : '#B45309'} />,
         label: 'Chuỗi băm kiểm toán',
-        value: chainIntact ? 'Nguyên vẹn' : 'Phát hiện bất thường',
+        value: chainIntact ? 'Nguyên vẹn' : chainBroken ? 'Phát hiện bất thường' : 'Chưa xác minh',
         sub: 'SHA-256 liên kết từng bản ghi (HIPAA §164.312(b))',
       },
     ];
@@ -335,81 +350,92 @@ export default function ClinicalAuditScreen({ navigation }) {
     );
   };
 
+  const listHeader = (
+    <PageContainer>
+      <View style={{ marginBottom: 18 }}>
+        <StaffBanner
+          compact
+          image={RECEPTION_IMAGES.doctorDesk}
+          tone="plum"
+          eyebrow="Kiểm toán lâm sàng"
+          title="Nhật ký Kiểm toán Lâm sàng"
+          subtitle="Truy vết thao tác nhạy cảm: truy cập bệnh án Break-Glass, hủy ca khám, sửa kết luận chẩn đoán, hoàn tiền viện phí và điều chuyển ca (UC-HADM-13)."
+        >
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 18, marginBottom: 30 }}>{!loading ? (
+            <HeaderAction icon="refresh-cw" label="Làm mới" onPress={refreshAll} />
+          ) : null}</View>
+        </StaffBanner>
+        <PillTabs tabs={RANGE_TABS} value={days} onChange={changeRange} />
+      </View>
+      {error ? (
+        <View style={styles.errorBox}>
+          <ShieldAlert size={18} color={Colors.errorText} />
+          <Text style={styles.errorText}>{error}</Text>
+        </View>
+      ) : null}
+      {renderStatCards()}
+      <View style={{ marginTop: 14, marginBottom: 14 }}>
+        <PageTabs tabs={catTabs} value={category} onChange={changeCategory} />
+      </View>
+    </PageContainer>
+  );
+
+  const listEmpty = (
+    <PageContainer>
+      {loading ? (
+        <View style={styles.emptyBox}>
+          <ActivityIndicator size="large" color={Colors.brandGreen} />
+          <Text style={styles.emptyText}>Đang tải nhật ký kiểm toán…</Text>
+        </View>
+      ) : !error ? (
+        <View style={styles.emptyBox}>
+          <FileSearch size={26} color={Colors.brandGreen} />
+          <Text style={styles.emptyTitle}>Không có bản ghi nào trong mục này</Text>
+          <Text style={styles.emptyText}>
+            Thử mở rộng khoảng thời gian tra cứu hoặc chuyển sang nhóm thao tác khác.
+          </Text>
+        </View>
+      ) : null}
+    </PageContainer>
+  );
+
+  const listFooter = logs.length > 0 && page < totalPages ? (
+    <PageContainer>
+      <TouchableOpacity style={styles.loadMoreBtn} onPress={loadMore} disabled={loadingMore} accessibilityRole="button">
+        {loadingMore ? (
+          <ActivityIndicator size="small" color={Colors.brandGreen} />
+        ) : (
+          <>
+            <ChevronDown size={14} color={Colors.brandGreen} />
+            <Text style={styles.loadMoreText}>Tải thêm ({logs.length}/{total.toLocaleString('vi-VN')})</Text>
+          </>
+        )}
+      </TouchableOpacity>
+    </PageContainer>
+  ) : null;
+
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="ClinicalAudit">
       <SafeAreaView style={styles.container}>
-        <ScrollView
+        <FlatList
+          data={loading ? [] : logs}
+          keyExtractor={(item, idx) => String(item._id || item.id || idx)}
+          renderItem={({ item }) => (
+            <PageContainer>
+              <View style={{ marginBottom: 12 }}>{renderLogCard(item)}</View>
+            </PageContainer>
+          )}
+          ListHeaderComponent={listHeader}
+          ListEmptyComponent={listEmpty}
+          ListFooterComponent={listFooter}
           contentContainerStyle={styles.scroll}
+          initialNumToRender={12}
+          maxToRenderPerBatch={12}
+          windowSize={7}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={refreshAll} tintColor={Colors.brandGreen} />
           }
-        >
-          <PageContainer>
-            <View style={{ marginBottom: 18 }}>
-              <StaffBanner
-                compact
-                image={RECEPTION_IMAGES.doctorDesk}
-                tone="plum"
-                eyebrow="Kiểm toán lâm sàng"
-                title="Nhật ký Kiểm toán Lâm sàng"
-                subtitle="Truy vết thao tác nhạy cảm: truy cập bệnh án Break-Glass, hủy ca khám, sửa kết luận chẩn đoán, hoàn tiền viện phí và điều chuyển ca (UC-HADM-13)."
-              >
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 18, marginBottom: 30 }}>{!loading ? (
-            <HeaderAction icon="refresh-cw" label="Làm mới" onPress={refreshAll} />
-          ) : null}</View>
-              </StaffBanner>
-              <PillTabs
-              tabs={RANGE_TABS}
-              value={days}
-              onChange={changeRange}
-            />
-            </View>
-            {error ? (
-              <View style={styles.errorBox}>
-                <ShieldAlert size={18} color={Colors.errorText} />
-                <Text style={styles.errorText}>{error}</Text>
-              </View>
-            ) : null}
-
-            {renderStatCards()}
-
-            <View style={{ marginTop: 14 }}>
-              <PageTabs tabs={catTabs} value={category} onChange={changeCategory} />
-            </View>
-
-            {loading ? (
-              <View style={styles.emptyBox}>
-                <ActivityIndicator size="large" color={Colors.brandGreen} />
-                <Text style={styles.emptyText}>Đang tải nhật ký kiểm toán…</Text>
-              </View>
-            ) : logs.length === 0 && !error ? (
-              <View style={styles.emptyBox}>
-                <FileSearch size={26} color={Colors.brandGreen} />
-                <Text style={styles.emptyTitle}>Không có bản ghi nào trong mục này</Text>
-                <Text style={styles.emptyText}>
-                  Thử mở rộng khoảng thời gian tra cứu hoặc chuyển sang nhóm thao tác khác.
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.logList}>
-                {logs.map(renderLogCard)}
-              </View>
-            )}
-
-            {logs.length > 0 && page < totalPages ? (
-              <TouchableOpacity style={styles.loadMoreBtn} onPress={loadMore} disabled={loadingMore}>
-                {loadingMore ? (
-                  <ActivityIndicator size="small" color={Colors.brandGreen} />
-                ) : (
-                  <>
-                    <ChevronDown size={14} color={Colors.brandGreen} />
-                    <Text style={styles.loadMoreText}>Tải thêm ({logs.length}/{total.toLocaleString('vi-VN')})</Text>
-                  </>
-                )}
-              </TouchableOpacity>
-            ) : null}
-          </PageContainer>
-        </ScrollView>
+        />
       </SafeAreaView>
     </ResponsiveLayout>
   );

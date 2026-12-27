@@ -5,6 +5,7 @@ import {
   BadgeCheck, Stethoscope, Siren, Users,
 } from 'lucide-react';
 import { get } from '../../services/api.service';
+import { useRefreshOnFocus } from '../../utils/dataInvalidation';
 import { Reveal, CountUp } from '../ui/Motion';
 import { StaffBanner, RECEPTION_IMAGES, LiveClock, Avatar, EmptyState, personName } from '../reception/ReceptionUI';
 import { isFeatureEnabled } from '../../constants/featureScope';
@@ -52,6 +53,7 @@ const NurseHome = ({ user, navigation, onEditProfile }) => {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  useRefreshOnFocus(navigation, load, { domains: ['visits', 'beds'] });
   useEffect(() => { navigation.setOptions?.({ headerShown: false }); }, [navigation]);
 
   const stats = useMemo(() => {
@@ -88,7 +90,9 @@ const NurseHome = ({ user, navigation, onEditProfile }) => {
         tone="teal"
         eyebrow={`${greetingOf(new Date())},`}
         title={name}
-        subtitle="Bàn làm việc Điều dưỡng — gọi đo sinh hiệu, chăm sóc nội trú và theo dõi giường bệnh."
+        subtitle={isFeatureEnabled('beds')
+          ? 'Bàn làm việc Điều dưỡng — gọi đo sinh hiệu, chăm sóc nội trú và theo dõi giường bệnh.'
+          : 'Bàn làm việc Điều dưỡng — gọi đo sinh hiệu, tiếp nhận khám và chăm sóc nội trú.'}
         right={<LiveClock label="Đang trong ca" shift={shift} />}
       >
         <View style={s.bannerBtns}>
@@ -108,8 +112,9 @@ const NurseHome = ({ user, navigation, onEditProfile }) => {
       <View style={s.kpiRow}>
         {kpis.map((k, i) => {
           const Icon = k.icon;
+          const kpiW = isWide ? (kpis.length === 3 ? '32.2%' : kpis.length === 2 ? '49%' : '23.6%') : '48.5%';
           return (
-            <Reveal key={k.label} delay={i * 90} style={[s.kpi, { width: isWide ? '23.6%' : '48.5%' }]} dataSet={{ hover: 'lift' }}>
+            <Reveal key={k.label} delay={i * 90} style={[s.kpi, { width: kpiW }]} dataSet={{ hover: 'lift' }}>
               <View style={[s.kpiIcon, { backgroundColor: k.bg }]}><Icon size={20} color={k.color} /></View>
               <CountUp value={k.value} style={[s.kpiValue, { color: k.color }]} />
               <Text style={s.kpiLabel}>{k.label}</Text>
@@ -124,8 +129,9 @@ const NurseHome = ({ user, navigation, onEditProfile }) => {
       <View style={s.actionRow}>
         {actions.map((a, i) => {
           const Icon = a.icon;
+          const actW = isWide ? (actions.length === 3 ? '32.2%' : actions.length === 2 ? '49%' : '23.9%') : '100%';
           return (
-            <Reveal key={a.title} delay={i * 100} style={{ width: isWide ? '23.9%' : '48.5%' }}>
+            <Reveal key={a.title} delay={i * 100} style={{ width: actW }}>
               <TouchableOpacity style={[s.action, { backgroundColor: a.bg }]} onPress={a.go} dataSet={{ hover: 'lift' }}>
                 <View style={[s.actionBlob, { backgroundColor: a.shade }]} />
                 <View style={s.actionIcon}><Icon size={24} color="#FFFFFF" /></View>

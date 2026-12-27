@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../utils/apiClient';
+import { buildAuditLogsCsv, formatAuditDate } from '../hooks/admin/useAdminAuditLogs';
 
 // No props needed — component self-fetches
 export default function AdminAuditLogsView() {
@@ -30,34 +31,12 @@ export default function AdminAuditLogsView() {
   const [entityFilter, setEntityFilter] = useState('all');
   const [selectedLog, setSelectedLog] = useState(null);
 
-  const [hospitals, setHospitals] = useState([]);
-  const [hospitalFilter, setHospitalFilter] = useState('all');
-  const [isAdmin, setIsAdmin] = useState(false);
-
-  // Fetch current user and hospitals list
-  useEffect(() => {
-    apiRequest('/auth/me')
-      .then((data) => {
-        if (data && data.user) {
-          const isUserAdmin = data.user.role === 'admin';
-          setIsAdmin(isUserAdmin);
-          if (isUserAdmin) {
-            apiRequest('/admin/hospitals')
-              .then((res) => setHospitals(res.hospitals ?? []))
-              .catch(err => console.error('Failed to load hospitals:', err));
-          }
-        }
-      })
-      .catch(err => console.error('Failed to load profile:', err));
-  }, []);
-
-  // ─── Fetch logs ────────────────────────────────────────────────────────────
+  // Single-Hospital v3.5: nhật ký kiểm toán thuộc cơ sở bệnh viện duy nhất (bỏ bộ lọc đa bệnh viện /admin/hospitals)
   const fetchLogs = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const url = hospitalFilter !== 'all' ? `/admin/audit-logs?hospitalId=${hospitalFilter}` : '/admin/audit-logs';
-      const data = await apiRequest(url);
+      const data = await apiRequest('/admin/audit-logs');
       setLogs(data.logs ?? []);
     } catch (err) {
       setError(err.message || 'Đã xảy ra lỗi khi tải audit logs');
@@ -65,11 +44,20 @@ export default function AdminAuditLogsView() {
     } finally {
       setLoading(false);
     }
-  }, [hospitalFilter]);
+  }, []);
 
   useEffect(() => {
     fetchLogs();
   }, [fetchLogs]);
+
+  useEffect(() => {
+    if (!selectedLog || typeof window === 'undefined') return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setSelectedLog(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedLog]);
 
   // ─── Anonymize ─────────────────────────────────────────────────────────────
   const handleAnonymize = () => {
@@ -137,13 +125,7 @@ export default function AdminAuditLogsView() {
     }
   };
 
-  const formatDate = (value) => {
-    try {
-      return new Date(value).toLocaleString('vi-VN');
-    } catch {
-      return String(value);
-    }
-  };
+  const formatDate = formatAuditDate;
 
   // [FIX 0022] Nút "Xuất CSV" trước đây KHÔNG có onClick — nút chết.
   // Xuất đúng danh sách đang lọc (search + entity + bệnh viện) ra file CSV UTF-8 BOM.
@@ -152,21 +134,7 @@ export default function AdminAuditLogsView() {
       Alert.alert('Không có dữ liệu', 'Không có bản ghi nào phù hợp bộ lọc hiện tại để xuất CSV.');
       return;
     }
-    const escapeCsv = (val) => {
-      const s = String(val ?? '');
-      return /[",\n;]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-    };
-    const header = ['Thời gian', 'Người thực hiện', 'Email', 'Bệnh viện', 'Entity', 'Hành động', 'Chi tiết'];
-    const rows = filteredLogs.map((log) => [
-      formatDate(log.createdAt),
-      log.performedByName || log.performedBy || '',
-      log.performedByEmail || '',
-      log.hospitalName || 'Hệ thống',
-      log.entity || '',
-      log.action || '',
-      log.details || '',
-    ]);
-    const csv = [header, ...rows].map((r) => r.map(escapeCsv).join(',')).join('\n');
+    const csv = buildAuditLogsCsv(filteredLogs);
     try {
       const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
@@ -230,22 +198,22 @@ export default function AdminAuditLogsView() {
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
-              <span className="text-[10px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
+              <span className="text-[11px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
                 Ẩn Họ Tên
               </span>
-              <span className="text-[10px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
+              <span className="text-[11px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
                 Masking SĐT
               </span>
-              <span className="text-[10px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
+              <span className="text-[11px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
                 Redact Email
               </span>
-              <span className="text-[10px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
+              <span className="text-[11px] px-2 py-1 rounded-lg bg-slate-700/50 text-slate-200 border border-slate-600/60">
                 Giấu địa chỉ
               </span>
             </div>
           </div>
           <div className="text-right space-y-1">
-            <p className="text-[10px] text-slate-400 uppercase tracking-wider font-medium">
+            <p className="text-[11px] text-slate-300 uppercase tracking-wider font-medium">
               Trạng thái
             </p>
             <div className="flex items-center justify-end gap-1.5">
@@ -259,31 +227,17 @@ export default function AdminAuditLogsView() {
       {/* Filters */}
       <div className="bg-white rounded-2xl border border-[#e8edf5] shadow-3xs p-4 flex flex-col lg:flex-row gap-3">
         <div className="relative flex-1">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 w-3.5 h-3.5" />
+          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-600 w-3.5 h-3.5" />
           <input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Tìm kiếm log theo hành động, entity, người thực hiện..."
-            className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-1 focus:ring-slate-500 placeholder:text-slate-400 font-medium"
+            className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-1 focus:ring-slate-500 placeholder:text-slate-600 font-medium"
           />
         </div>
         <div className="flex flex-wrap gap-3">
-          {isAdmin && (
-            <select
-              value={hospitalFilter}
-              onChange={(e) => setHospitalFilter(e.target.value)}
-              className="bg-white border border-[#e8edf5] px-3 py-2 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-slate-500"
-            >
-              <option value="all">Tất cả bệnh viện</option>
-              {hospitals.map((h) => (
-                <option key={h._id} value={h._id}>
-                  {h.name}
-                </option>
-              ))}
-            </select>
-          )}
-
           <select
+            aria-label="Lọc theo loại thực thể"
             value={entityFilter}
             onChange={(e) => setEntityFilter(e.target.value)}
             className="bg-white border border-[#e8edf5] px-3 py-2 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-slate-500"
@@ -312,7 +266,7 @@ export default function AdminAuditLogsView() {
       <div className="bg-white rounded-2xl border border-[#e8edf5] shadow-3xs overflow-hidden">
         {/* Loading state */}
         {loading && (
-          <div className="flex items-center justify-center gap-2 py-16 text-slate-400 text-xs">
+          <div className="flex items-center justify-center gap-2 py-16 text-slate-600 text-xs">
             <Loader2 className="w-5 h-5 animate-spin" />
             Đang tải audit logs...
           </div>
@@ -323,7 +277,7 @@ export default function AdminAuditLogsView() {
           <div className="flex flex-col items-center justify-center gap-2 py-16">
             <AlertCircle className="w-8 h-8 text-rose-400" />
             <p className="text-sm font-semibold text-slate-700">Không thể tải logs</p>
-            <p className="text-xs text-slate-400">{error}</p>
+            <p className="text-xs text-slate-600">{error}</p>
             <button
               onClick={fetchLogs}
               className="mt-2 px-4 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 transition-colors"
@@ -341,7 +295,6 @@ export default function AdminAuditLogsView() {
                 <tr className="text-[11px] text-slate-500 uppercase tracking-wider">
                   <th className="text-left px-5 py-3 font-semibold">Thời gian</th>
                   <th className="text-left px-4 py-3 font-semibold">Người thực hiện</th>
-                  {isAdmin && <th className="text-left px-4 py-3 font-semibold">Bệnh viện</th>}
                   <th className="text-left px-4 py-3 font-semibold">Entity</th>
                   <th className="text-left px-4 py-3 font-semibold">Hành động</th>
                   <th className="text-left px-4 py-3 font-semibold">Chi tiết</th>
@@ -351,10 +304,12 @@ export default function AdminAuditLogsView() {
                 {filteredLogs.map((log) => (
                   <tr
                     key={log._id}
+                    tabIndex={0}
                     onClick={() => setSelectedLog(log)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedLog(log); } }}
                     className="hover:bg-[#f8fafc]/60 transition-colors cursor-pointer"
                   >
-                    <td className="px-5 py-4 text-[10.5px] text-slate-400 font-mono whitespace-nowrap">
+                    <td className="px-5 py-4 text-[11px] text-slate-600 font-mono whitespace-nowrap">
                       {formatDate(log.createdAt)}
                     </td>
 
@@ -364,23 +319,15 @@ export default function AdminAuditLogsView() {
                           {log.performedByName || log.performedBy}
                         </span>
                         {log.performedByEmail && (
-                          <span className="text-[10px] text-slate-400 font-mono">
+                          <span className="text-[11px] text-slate-600 font-mono">
                             {log.performedByEmail}
                           </span>
                         )}
                       </div>
                     </td>
 
-                    {isAdmin && (
-                      <td className="px-4 py-4">
-                        <span className="text-xs font-semibold text-slate-700">
-                          {log.hospitalName || "Hệ thống"}
-                        </span>
-                      </td>
-                    )}
-
                     <td className="px-4 py-4">
-                      <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-50 text-slate-700 text-[10.5px] font-bold">
+                      <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-50 text-slate-700 text-[11px] font-bold">
                         {getEntityIcon(log.entity)}
                         {log.entity}
                       </span>
@@ -391,15 +338,15 @@ export default function AdminAuditLogsView() {
                     </td>
 
                     <td className="px-4 py-4 max-w-xs">
-                      <p className="text-[10px] text-slate-400 truncate">{log.details}</p>
+                      <p className="text-[11px] text-slate-600 truncate">{log.details}</p>
                     </td>
                   </tr>
                 ))}
 
                 {filteredLogs.length === 0 && (
                   <tr>
-                    <td colSpan={isAdmin ? 6 : 5} className="px-5 py-16 text-center">
-                      <div className="flex flex-col items-center gap-2 text-slate-400">
+                    <td colSpan={5} className="px-5 py-16 text-center">
+                      <div className="flex flex-col items-center gap-2 text-slate-600">
                         <ClipboardList className="w-8 h-8 opacity-40" />
                         <p className="text-xs font-medium">
                           {searchQuery || entityFilter !== 'all'
@@ -418,20 +365,27 @@ export default function AdminAuditLogsView() {
 
       {/* Log Detail Modal */}
       {selectedLog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Chi tiết nhật ký kiểm toán"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm p-4"
+        >
           <div className="bg-white rounded-2xl shadow-xl border border-slate-150 max-w-md w-full p-6 animate-in fade-in zoom-in-95 duration-200">
             <div className="flex justify-between items-start mb-4">
               <div>
                 <h3 className="text-base font-bold text-slate-900 font-mono text-sm">
                   {selectedLog._id}
                 </h3>
-                <p className="text-xs text-slate-400 font-medium">
+                <p className="text-xs text-slate-600 font-medium">
                   {formatDate(selectedLog.createdAt)}
                 </p>
               </div>
               <button
+                type="button"
+                aria-label="Đóng hộp thoại chi tiết nhật ký"
                 onClick={() => setSelectedLog(null)}
-                className="text-slate-400 hover:text-slate-600"
+                className="text-slate-600 hover:text-slate-900 p-1 rounded-lg cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -440,7 +394,7 @@ export default function AdminAuditLogsView() {
             <div className="space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <span className="text-slate-400 text-[10px] uppercase tracking-wider block mb-1">
+                  <span className="text-slate-600 text-[11px] uppercase tracking-wider block mb-1">
                     Người thực hiện
                   </span>
                   <p className="text-slate-800 font-bold font-mono break-all">
@@ -448,7 +402,7 @@ export default function AdminAuditLogsView() {
                   </p>
                 </div>
                 <div>
-                  <span className="text-slate-400 text-[10px] uppercase tracking-wider block mb-1">
+                  <span className="text-slate-600 text-[11px] uppercase tracking-wider block mb-1">
                     Entity ID
                   </span>
                   <p className="text-slate-800 font-bold font-mono break-all">
@@ -458,7 +412,7 @@ export default function AdminAuditLogsView() {
               </div>
 
               <div>
-                <span className="text-slate-400 text-[10px] uppercase tracking-wider block mb-1">
+                <span className="text-slate-600 text-[11px] uppercase tracking-wider block mb-1">
                   Entity
                 </span>
                 <div className="flex items-center gap-1.5 text-slate-800 font-bold">
@@ -468,14 +422,14 @@ export default function AdminAuditLogsView() {
               </div>
 
               <div>
-                <span className="text-slate-400 text-[10px] uppercase tracking-wider block mb-1">
+                <span className="text-slate-600 text-[11px] uppercase tracking-wider block mb-1">
                   Hành động
                 </span>
                 <p className="text-slate-800 font-medium">{selectedLog.action}</p>
               </div>
 
               <div>
-                <span className="text-slate-400 text-[10px] uppercase tracking-wider block mb-1">
+                <span className="text-slate-600 text-[11px] uppercase tracking-wider block mb-1">
                   Chi tiết
                 </span>
                 <p className="text-slate-700 bg-slate-50 p-3 rounded-xl border border-slate-100">

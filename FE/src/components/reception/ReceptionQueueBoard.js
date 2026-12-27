@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, ActivityIndicator, useWindowDimensions, Platform } from 'react-native';
 import { RefreshCw, UserPlus, Megaphone, Hourglass, Stethoscope, Siren, Volume2, Inbox, Timer, ScanLine, CalendarClock } from 'lucide-react';
 import { get, post } from '../../services/api.service';
+import { subscribeQueueSync } from '../../utils/queueSync';
 import { can } from '../../constants/clinicalPermissions';
 import { useAppDialog } from '../ui/AppDialog';
 import ClinicalStatusBadge from '../ClinicalStatusBadge';
@@ -36,8 +37,9 @@ const ReceptionQueueBoard = ({ navigation, role = 'receptionist' }) => {
   const [scheduling, setScheduling] = useState(null);
   const { dialog, confirm, notify } = useAppDialog();
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
+    if (!isSilent) setLoading(true);
     try {
       const [vRes, sRes] = await Promise.all([
         get('/api/v1/visits/my-queue').catch(() => null),
@@ -46,11 +48,14 @@ const ReceptionQueueBoard = ({ navigation, role = 'receptionist' }) => {
       setVisits(vRes?.visits || []);
       setDoctors(sRes?.doctors || []);
     } finally {
-      setLoading(false);
+      if (!isSilent) setLoading(false);
     }
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+    return subscribeQueueSync({ pollMs: 8000, onSync: () => load(true) });
+  }, [load]);
   // Cập nhật thời gian chờ mỗi 30 giây
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30000);
@@ -156,7 +161,7 @@ const ReceptionQueueBoard = ({ navigation, role = 'receptionist' }) => {
             {isNurse ? <Megaphone size={16} color="#082F49" /> : <UserPlus size={16} color="#082F49" />}
             <Text style={s.bannerBtnText}>{isNurse ? 'Gọi bệnh nhân đo sinh hiệu' : 'Tiếp nhận bệnh nhân'}</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={s.bannerGhost} onPress={load}>
+          <TouchableOpacity style={s.bannerGhost} onPress={() => load(false)}>
             <RefreshCw size={15} color="#FFFFFF" />
             <Text style={s.bannerGhostText}>Làm mới</Text>
           </TouchableOpacity>
@@ -261,8 +266,8 @@ const ReceptionQueueBoard = ({ navigation, role = 'receptionist' }) => {
                 tint="#0369A1"
                 title="Không có bệnh nhân nào đang chờ"
                 text="Bệnh nhân vừa được tiếp nhận sẽ xuất hiện ở đây kèm số thứ tự."
-                actionLabel="Tiếp nhận bệnh nhân"
-                onAction={() => navigation.navigate('NurseReception', { tab: 'createVisit' })}
+                actionLabel={isNurse ? 'Gọi đo sinh hiệu' : 'Tiếp nhận bệnh nhân'}
+                onAction={() => (isNurse ? navigation.navigate('NurseTriage') : navigation.navigate('NurseReception', { tab: 'createVisit' }))}
               />
             ) : data.waiting.map((v, idx) => {
               const wait = minutesSince(v.createdAt, now);

@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
   ScrollView,
+  FlatList,
   TouchableOpacity,
-  SafeAreaView,
   TextInput,
   ActivityIndicator,
   Pressable,
@@ -42,11 +42,17 @@ const calculateAge = (dob, birthYear) => {
   return 'N/A';
 };
 
+const PAGE_LIMIT = 20;
+
 const DoctorPatientListScreen = ({ navigation }) => {
   const { width } = useWindowDimensions();
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [activeFilter, setActiveFilter] = useState('ALL');
   const [patients, setPatients] = useState([]);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalPatients, setTotalPatients] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [user, setUser] = useState(null);
@@ -56,11 +62,21 @@ const DoctorPatientListScreen = ({ navigation }) => {
     get('/auth/me').then(r => setUser(r.user)).catch(() => {});
   }, []);
 
-  const fetchPatients = async () => {
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setPage(1);
+      setDebouncedSearch(search.trim());
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const fetchPatients = async (targetPage = page, searchText = debouncedSearch) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await get('/api/patients');
+      const qs = new URLSearchParams({ page: String(targetPage), limit: String(PAGE_LIMIT) });
+      if (searchText) qs.set('search', searchText);
+      const res = await get(`/api/patients?${qs.toString()}`);
       if (res && res.success && res.data) {
         const dbList = res.data.map(p => {
           const stats = p.stats || {};
@@ -103,6 +119,9 @@ const DoctorPatientListScreen = ({ navigation }) => {
           };
         });
         setPatients(dbList);
+        const pag = res.pagination || {};
+        setTotalPages(Math.max(1, Number(pag.totalPages) || 1));
+        setTotalPatients(Number(pag.total) ?? dbList.length);
       } else {
         setError(res?.message || 'Không thể tải danh sách bệnh nhân.');
       }
@@ -115,22 +134,18 @@ const DoctorPatientListScreen = ({ navigation }) => {
   };
 
   useEffect(() => {
-    fetchPatients();
-  }, []);
+    fetchPatients(page, debouncedSearch);
+  }, [page, debouncedSearch]);
 
-  const filtered = patients.filter(p => {
-    const matchesSearch = p.name.toLowerCase().includes(search.toLowerCase()) ||
-      p.id.toLowerCase().includes(search.toLowerCase());
-    
-    if (!matchesSearch) return false;
+  const filtered = useMemo(() => patients.filter(p => {
     if (activeFilter === 'XN') return p.statusCode === 'XN';
     if (activeFilter === 'TRACKING') return p.statusCode === 'TRACKING';
     return true;
-  });
+  }), [patients, activeFilter]);
 
-  const totalCount = patients.length;
-  const xnCount = patients.filter(p => p.statusCode === 'XN').length;
-  const trackingCount = patients.filter(p => p.statusCode === 'TRACKING').length;
+  const totalCount = totalPatients || patients.length;
+  const xnCount = useMemo(() => patients.filter(p => p.statusCode === 'XN').length, [patients]);
+  const trackingCount = useMemo(() => patients.filter(p => p.statusCode === 'TRACKING').length, [patients]);
 
   // Phim: chỉ vai trò BE cho đọc/nhập (KTV xét nghiệm, dược sĩ không có quyền phim — trước đây bấm vào bị 403)
   const canReadFilms = can(user?.role, 'imagingStaffRead');
@@ -141,8 +156,8 @@ const DoctorPatientListScreen = ({ navigation }) => {
 
   return (
     <ResponsiveLayout navigation={navigation} user={user} activeRoute="DoctorPatientList">
-      <SafeAreaView style={styles.container}>
-        <ScrollView>
+      <View style={styles.container}>
+        <ScrollView contentInsetAdjustmentBehavior="automatic">
           <PageContainer style={styles.page}>
             <View style={styles.bannerBlock}>
               <StaffBanner
@@ -160,7 +175,7 @@ const DoctorPatientListScreen = ({ navigation }) => {
                 )}
               >
                 <View style={styles.bannerBtns}>
-                  <TouchableOpacity style={styles.bannerGhost} onPress={fetchPatients}>
+                  <TouchableOpacity style={styles.bannerGhost} onPress={() => fetchPatients(page, debouncedSearch)}>
                     <BtnRefresh size={15} color="#FFFFFF" />
                     <Text style={styles.bannerGhostText}>Làm mới</Text>
                   </TouchableOpacity>
@@ -195,7 +210,7 @@ const DoctorPatientListScreen = ({ navigation }) => {
             ) : error ? (
               <View style={styles.stateBox}>
                 <Text style={styles.stateError}>{error}</Text>
-                <TouchableOpacity style={styles.retryBtn} onPress={fetchPatients} accessibilityRole="button">
+                <TouchableOpacity style={styles.retryBtn} onPress={() => fetchPatients(page, debouncedSearch)} accessibilityRole="button">
                   <Text style={styles.retryBtnText}>Tải lại</Text>
                 </TouchableOpacity>
               </View>
@@ -215,49 +230,63 @@ const DoctorPatientListScreen = ({ navigation }) => {
                   <Text style={[styles.th, styles.cStatus]}>Tình trạng</Text>
                   <Text style={[styles.th, styles.cActions, styles.thRight]}>Thao tác</Text>
                 </View>
-                {filtered.map(patient => (
-                  <Pressable
-                    key={patient.id}
-                    onPress={() => openDetail(patient)}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Mở hồ sơ ${patient.name}`}
-                    style={({ hovered }) => [styles.tr, styles.trBody, hovered && styles.trHover]}
-                  >
-                    <View style={[styles.cName, styles.nameCell]}>
-                      <View style={styles.avatar}><Text style={styles.avatarText}>{initialsOf(patient.name)}</Text></View>
-                      <View style={styles.grow}>
-                        <Text style={styles.patientName} numberOfLines={2}>{patient.name}</Text>
-                        <Text style={styles.cellSub}>{patient.id}</Text>
+                <FlatList
+                  data={filtered}
+                  keyExtractor={(item) => String(item.id)}
+                  scrollEnabled={false}
+                  initialNumToRender={12}
+                  maxToRenderPerBatch={12}
+                  windowSize={7}
+                  renderItem={({ item: patient }) => (
+                    <Pressable
+                      onPress={() => openDetail(patient)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Mở hồ sơ ${patient.name}`}
+                      style={({ hovered }) => [styles.tr, styles.trBody, hovered && styles.trHover]}
+                    >
+                      <View style={[styles.cName, styles.nameCell]}>
+                        <View style={styles.avatar}><Text style={styles.avatarText}>{initialsOf(patient.name)}</Text></View>
+                        <View style={styles.grow}>
+                          <Text style={styles.patientName} numberOfLines={2}>{patient.name}</Text>
+                          <Text style={styles.cellSub}>{patient.id}</Text>
+                        </View>
                       </View>
-                    </View>
-                    <Text style={[styles.cellText, styles.cInfo]}>{patient.genderAge || '—'}</Text>
-                    <Text style={[styles.cellNum, styles.cPhone]}>{patient.phone || '—'}</Text>
-                    <Text style={[styles.cellText, styles.cLab]}>{patient.labText}</Text>
-                    <Text style={[styles.cellNum, styles.cVital]}>{patient.vitalText}</Text>
-                    <View style={styles.cStatus}>
-                      <View style={[styles.statusBadge, { backgroundColor: patient.badgeColor }]}>
-                        <Text style={[styles.statusText, { color: patient.textColor }]}>{patient.status}</Text>
+                      <Text style={[styles.cellText, styles.cInfo]}>{patient.genderAge || '—'}</Text>
+                      <Text style={[styles.cellNum, styles.cPhone]}>{patient.phone || '—'}</Text>
+                      <Text style={[styles.cellText, styles.cLab]}>{patient.labText}</Text>
+                      <Text style={[styles.cellNum, styles.cVital]}>{patient.vitalText}</Text>
+                      <View style={styles.cStatus}>
+                        <View style={[styles.statusBadge, { backgroundColor: patient.badgeColor }]}>
+                          <Text style={[styles.statusText, { color: patient.textColor }]}>{patient.status}</Text>
+                        </View>
                       </View>
-                    </View>
-                    <View style={[styles.cActions, styles.rowActions]}>
-                      {canReadFilms ? (
-                        <TouchableOpacity style={[styles.btn, styles.btnSecondary]} onPress={() => openFilms(patient)} accessibilityRole="button">
-                          <Text style={styles.btnSecondaryText}>Phim MRI/CT</Text>
-                        </TouchableOpacity>
-                      ) : null}
-                      {canCreateFilm ? (
-                        <TouchableOpacity style={[styles.btn, styles.btnGhost]} onPress={() => newFilm(patient)} accessibilityRole="button">
-                          <Text style={styles.btnGhostText}>Nhập phim</Text>
-                        </TouchableOpacity>
-                      ) : null}
-                    </View>
-                  </Pressable>
-                ))}
+                      <View style={[styles.cActions, styles.rowActions]}>
+                        {canReadFilms ? (
+                          <TouchableOpacity style={[styles.btn, styles.btnSecondary]} onPress={() => openFilms(patient)} accessibilityRole="button">
+                            <Text style={styles.btnSecondaryText}>Phim MRI/CT</Text>
+                          </TouchableOpacity>
+                        ) : null}
+                        {canCreateFilm ? (
+                          <TouchableOpacity style={[styles.btn, styles.btnGhost]} onPress={() => newFilm(patient)} accessibilityRole="button">
+                            <Text style={styles.btnGhostText}>Nhập phim</Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  )}
+                />
               </View>
             ) : (
-              <View style={styles.list}>
-                {filtered.map(patient => (
-                  <View key={patient.id} style={styles.card}>
+              <FlatList
+                data={filtered}
+                keyExtractor={(item) => String(item.id)}
+                scrollEnabled={false}
+                initialNumToRender={12}
+                maxToRenderPerBatch={12}
+                windowSize={7}
+                contentContainerStyle={styles.list}
+                renderItem={({ item: patient }) => (
+                  <View style={styles.card}>
                     <Pressable onPress={() => openDetail(patient)} accessibilityRole="button" style={styles.cardTop}>
                       <View style={styles.avatar}><Text style={styles.avatarText}>{initialsOf(patient.name)}</Text></View>
                       <View style={styles.grow}>
@@ -285,12 +314,35 @@ const DoctorPatientListScreen = ({ navigation }) => {
                       ) : null}
                     </View>
                   </View>
-                ))}
-              </View>
+                )}
+              />
             )}
+            {!loading && !error && totalPages > 1 ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 14, paddingVertical: 10, paddingHorizontal: 14, backgroundColor: '#FFFFFF', borderRadius: 10, borderWidth: 1, borderColor: '#E2E8F0' }}>
+                <TouchableOpacity
+                  style={[styles.btn, styles.btnGhost, page <= 1 && { opacity: 0.45 }]}
+                  disabled={page <= 1}
+                  onPress={() => setPage((p) => Math.max(1, p - 1))}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.btnGhostText}>← Trang trước</Text>
+                </TouchableOpacity>
+                <Text style={{ fontSize: 13, fontWeight: '600', color: Colors.slateMuted }}>
+                  Trang {page} / {totalPages} (Tổng {totalCount} bệnh nhân)
+                </Text>
+                <TouchableOpacity
+                  style={[styles.btn, styles.btnGhost, page >= totalPages && { opacity: 0.45 }]}
+                  disabled={page >= totalPages}
+                  onPress={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.btnGhostText}>Trang sau →</Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
           </PageContainer>
         </ScrollView>
-      </SafeAreaView>
+      </View>
     </ResponsiveLayout>
   );
 };

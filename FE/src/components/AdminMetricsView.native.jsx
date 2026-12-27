@@ -5,19 +5,19 @@ import { apiRequest } from '../utils/apiClient';
 
 export default function AdminMetricsView({ onSelectTab }) {
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
   const [totalUsers, setTotalUsers] = useState(null);
   const [totalDoctors, setTotalDoctors] = useState(null);
   const [pendingDoctors, setPendingDoctors] = useState(null);
   const [totalAiScans, setTotalAiScans] = useState(null);
-  const [totalRevenue, setTotalRevenue] = useState(null);
   const [userDistribution, setUserDistribution] = useState(null);
   const [monthlyScans, setMonthlyScans] = useState([]);
   const [recentActivities, setRecentActivities] = useState([]);
   const [userGrowth, setUserGrowth] = useState(0);
   const [scanGrowth, setScanGrowth] = useState(0);
-  const [revenueGrowth, setRevenueGrowth] = useState(0);
   const [totalAuditLogs, setTotalAuditLogs] = useState(0);
   const [aiAccuracy, setAiAccuracy] = useState(94.7);
+  const [aiConfidenceDistribution, setAiConfidenceDistribution] = useState(null);
 
   useEffect(() => {
     Promise.all([
@@ -30,14 +30,13 @@ export default function AdminMetricsView({ onSelectTab }) {
         setTotalDoctors(statsObj.totalDoctors);
         setPendingDoctors(statsObj.pendingDoctors);
         setTotalAiScans(statsObj.totalAiScans);
-        setTotalRevenue(statsObj.totalRevenue);
         setUserDistribution(statsObj.userDistribution);
         setMonthlyScans(statsObj.monthlyScans || []);
         setRecentActivities(statsObj.recentActivities || []);
         setUserGrowth(statsObj.userGrowth || 0);
         setScanGrowth(statsObj.scanGrowth || 0);
-        setRevenueGrowth(statsObj.revenueGrowth || 0);
         setTotalAuditLogs(statsObj.totalAuditLogs || 0);
+        setAiConfidenceDistribution(statsObj.aiConfidenceDistribution || null);
 
         if (aiStatsData && aiStatsData.stats && aiStatsData.stats.total > 0) {
           setAiAccuracy(aiStatsData.stats.accuracy);
@@ -46,7 +45,8 @@ export default function AdminMetricsView({ onSelectTab }) {
         }
         setLoading(false);
       })
-      .catch(() => {
+      .catch((err) => {
+        setError(err?.message || 'Không thể tải số liệu tổng quan hệ thống.');
         setLoading(false);
       });
   }, []);
@@ -66,18 +66,20 @@ export default function AdminMetricsView({ onSelectTab }) {
 
   const maxScanValue = Math.max(...monthlyScans.map((m) => m.value || 0), 10);
 
-  const totalDist = userDistribution ? userDistribution.total : 0;
-  const patientPct = totalDist > 0 ? Math.round((userDistribution.patient / totalDist) * 100) : 0;
-  const doctorPct = totalDist > 0 ? Math.round((userDistribution.doctor / totalDist) * 100) : 0;
-  const staffPct = totalDist > 0 ? Math.round((userDistribution.staff / totalDist) * 100) : 0;
+  const totalDist = userDistribution ? (userDistribution.total ?? ((userDistribution.patient || 0) + (userDistribution.doctor || 0) + (userDistribution.staff || 0))) : 0;
+  const patientPct = totalDist > 0 ? Math.round(((userDistribution.patient || 0) / totalDist) * 100) : 0;
+  const doctorPct = totalDist > 0 ? Math.round(((userDistribution.doctor || 0) / totalDist) * 100) : 0;
+  const staffPct = totalDist > 0
+    ? ((userDistribution.staff || 0) > 0 ? Math.max(0, 100 - patientPct - doctorPct) : 0)
+    : 0;
 
-  const totalScansVal = totalAiScans || 0;
+  const confDist = aiConfidenceDistribution || null;
   const confidenceBars = [
-    { label: '90-100%', value: Math.round(totalScansVal * 0.72) },
-    { label: '80-90%', value: Math.round(totalScansVal * 0.17) },
-    { label: '70-80%', value: Math.round(totalScansVal * 0.08) },
-    { label: '60-70%', value: Math.round(totalScansVal * 0.02) },
-    { label: '<60%', value: Math.round(totalScansVal * 0.01) },
+    { label: '90-100%', value: Number(confDist?.bucket90 ?? 0) },
+    { label: '80-90%', value: Number(confDist?.bucket80 ?? 0) },
+    { label: '70-80%', value: Number(confDist?.bucket70 ?? 0) },
+    { label: '60-70%', value: Number(confDist?.bucket60 ?? 0) },
+    { label: '<60%', value: Number(confDist?.under60 ?? 0) },
   ];
   const maxScore = Math.max(...confidenceBars.map((b) => b.value), 1);
 
@@ -103,7 +105,7 @@ export default function AdminMetricsView({ onSelectTab }) {
       color: '#0ea5e9',
     },
     {
-      label: 'Bác sĩ & Phòng khám',
+      label: 'Bác sĩ & Nhân sự Y tế',
       value: loading ? '...' : totalDoctors !== null ? totalDoctors.toLocaleString('vi-VN') : '0',
       badge: pendingDoctors > 0 ? `${pendingDoctors} chờ duyệt` : null,
       icon: '🩺',
@@ -117,23 +119,31 @@ export default function AdminMetricsView({ onSelectTab }) {
       color: Colors.brandNavy,
     },
     {
-      label: 'Doanh thu tích lũy',
-      value: loading ? '...' : formatRevenue(totalRevenue),
-      growth: revenueGrowth,
-      icon: '💰',
+      label: 'Nhật ký kiểm toán',
+      value: loading ? '...' : Number(totalAuditLogs || 0).toLocaleString('vi-VN'),
+      badge: 'Hash Chain',
+      badgeTone: 'success',
+      icon: '🛡️',
       color: Colors.success,
     },
   ];
 
   const quickActions = [
-    { key: 'users', icon: '🩺', label: 'Duyệt CCHN', sub: `${pendingDoctors ?? 0} chờ duyệt`, color: '#06b6d4' },
+    { key: 'users', roleFilter: 'doctor', icon: '🩺', label: 'Duyệt CCHN', sub: `${pendingDoctors ?? 0} chờ duyệt`, color: '#06b6d4' },
     { key: 'datasets', icon: '🗄️', label: 'Thêm Dataset', sub: 'Tạo dataset mới', color: '#10b981' },
     { key: 'audit-logs', icon: '📋', label: 'Audit Logs', sub: `${totalAuditLogs ?? 0} log hôm nay`, color: '#334155' },
-    { key: 'users', icon: '👥', label: 'Quản lý User', sub: 'Khóa/mở khóa TK', color: '#3b82f6' },
+    { key: 'users', roleFilter: 'all', icon: '👥', label: 'Quản lý User', sub: 'Khóa/mở khóa TK', color: '#3b82f6' },
   ];
 
   return (
     <View style={styles.wrap}>
+      {error ? (
+        <View style={{ backgroundColor: '#FEF2F2', borderColor: '#FECACA', borderWidth: 1, borderRadius: 12, padding: 12, marginBottom: 12 }}>
+          <Text style={{ color: '#B91C1C', fontSize: 13, fontWeight: '600' }}>
+            Không thể tải số liệu tổng quan: {error}
+          </Text>
+        </View>
+      ) : null}
       {/* KPI cards */}
       <View style={styles.kpiGrid}>
         {kpiCards.map((c, idx) => (
@@ -156,8 +166,8 @@ export default function AdminMetricsView({ onSelectTab }) {
                 </View>
               )}
               {c.badge && (
-                <View style={[styles.growthBadge, { backgroundColor: '#fef2f2' }]}>
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#e11d48' }}>{c.badge}</Text>
+                <View style={[styles.growthBadge, { backgroundColor: c.badgeTone === 'success' ? '#ecfdf5' : '#fef2f2' }]}>
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: c.badgeTone === 'success' ? '#047857' : '#e11d48' }}>{c.badge}</Text>
                 </View>
               )}
             </View>
@@ -281,7 +291,7 @@ export default function AdminMetricsView({ onSelectTab }) {
         <Text style={styles.cardTitle}>Thao tác nhanh</Text>
         <View style={styles.quickGrid}>
           {quickActions.map((a, idx) => (
-            <TouchableOpacity key={idx} style={styles.quickTile} onPress={() => onSelectTab?.(a.key)}>
+            <TouchableOpacity key={idx} style={styles.quickTile} onPress={() => onSelectTab?.(a.key, a.roleFilter !== undefined ? { roleFilter: a.roleFilter } : undefined)}>
               <View style={[styles.quickIconBadge, { backgroundColor: a.color }]}>
                 <Text style={{ fontSize: 14, color: '#fff' }}>{a.icon}</Text>
               </View>

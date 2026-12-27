@@ -18,7 +18,7 @@
 import { Platform } from 'react-native';
 import Config from '../constants/config.js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { setAuthToken, getRefreshToken } from '../api/client.js';
+import { setAuthToken, getRefreshToken, getToken, clientPlatformHeaders } from '../api/client.js';
 
 /**
  * Chốt chặn gọi trùng: RN Web có thể kích hoạt onPress nhiều lần từ một chuỗi
@@ -37,12 +37,16 @@ export const performLogout = () => {
   }
   lastLogoutAt = now;
   lastLogoutPromise = (async () => {
-    // 1) Best-effort: hủy phiên phía server (xóa cookie HttpOnly).
+    // 1) Best-effort: hủy phiên phía server (xóa cookie HttpOnly + thu hồi Bearer phiên hiện tại).
     try {
-      const refreshToken = await getRefreshToken();
+      const [refreshToken, accessToken] = await Promise.all([getRefreshToken(), getToken()]);
       await fetch(`${Config.API_URL}/auth/logout`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...clientPlatformHeaders(),
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
         credentials: 'include',
         body: JSON.stringify(refreshToken ? { refreshToken } : {}),
       });

@@ -10,6 +10,7 @@ import {
   Platform,
 } from 'react-native';
 import Colors from '../../constants/colors';
+import { can } from '../../constants/clinicalPermissions';
 import { Pill, PenTool, Plus, ShieldAlert, ShieldCheck, AlertTriangle, Info, Save, Printer, Sparkles, CheckCircle2, AlertOctagon, HelpCircle } from 'lucide-react';
 
 const PrescriptionTab = ({
@@ -60,8 +61,8 @@ const PrescriptionTab = ({
 
   return (
     <View style={isDesktop ? styles.desktopRow : styles.mobileColumn}>
-      {/* Cột trái: Form kê đơn thuốc mới (Chỉ dành cho Bác sĩ) */}
-      {currentUser?.role !== 'patient' && (
+      {/* Cột trái: Form kê đơn thuốc mới (Chỉ dành cho Bác sĩ / vai trò có quyền kê đơn) */}
+      {can(currentUser?.role, 'prescriptionCreate') && (
         <View style={isDesktop ? styles.sideCol : styles.fullWidth}>
           <View style={styles.card}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 2 }}>
@@ -524,6 +525,9 @@ const PrescriptionTab = ({
                             }}
                           >
                             <option value="BENEFIT_EXCEEDS_RISK">Lợi ích điều trị vượt trội nguy cơ lâm sàng</option>
+                            <option value="ACUTE_EMERGENCY">Cấp cứu tối khẩn cấp (Chống phù não / Cắt cơn co giật)</option>
+                            <option value="TOLERATED_PREVIOUSLY">Bệnh nhân đã dung nạp tốt thuốc này ở đợt điều trị trước</option>
+                            <option value="ALTERNATIVE_UNAVAILABLE">Không có thuốc thay thế tương đương tại cơ sở</option>
                             <option value="SPECIALIST_CONSULTED">Đã hội chẩn chuyên khoa Thần kinh / Dược lâm sàng</option>
                             <option value="CLOSE_MONITORING_PLANNED">Đã lập kế hoạch theo dõi sát (xét nghiệm lại sau 48h)</option>
                             <option value="PATIENT_INFORMED_CONSENT">Bệnh nhân và gia đình đã ký cam kết đồng ý</option>
@@ -533,8 +537,13 @@ const PrescriptionTab = ({
                           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
                             {[
                               { id: 'BENEFIT_EXCEEDS_RISK', label: 'Lợi ích > Nguy cơ' },
+                              { id: 'ACUTE_EMERGENCY', label: 'Cấp cứu tối khẩn' },
+                              { id: 'TOLERATED_PREVIOUSLY', label: 'Đã dung nạp trước đó' },
+                              { id: 'ALTERNATIVE_UNAVAILABLE', label: 'Không có thuốc thay thế' },
                               { id: 'SPECIALIST_CONSULTED', label: 'Đã hội chẩn' },
-                              { id: 'CLOSE_MONITORING_PLANNED', label: 'Theo dõi sát' }
+                              { id: 'CLOSE_MONITORING_PLANNED', label: 'Theo dõi sát' },
+                              { id: 'PATIENT_INFORMED_CONSENT', label: 'BN/Gia đình cam kết' },
+                              { id: 'OTHER', label: 'Lý do khác' }
                             ].map(cat => (
                               <TouchableOpacity
                                 key={cat.id}
@@ -673,7 +682,7 @@ const PrescriptionTab = ({
                   <Text style={{ fontSize: 9, color: '#64748B', fontStyle: 'italic' }}>Hotline: 1900 571 563 - ĐT Cấp cứu: 0236 3615 115</Text>
                 </View>
                 <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={{ fontSize: 10, color: '#475569', fontWeight: '500' }}>Mã y tế: <Text style={{ fontWeight: 'bold' }}>PT-003</Text></Text>
+                  <Text style={{ fontSize: 10, color: '#475569', fontWeight: '500' }}>Mã y tế: <Text style={{ fontWeight: 'bold' }}>{orDash(patient?.profile?.medicalId)}</Text></Text>
                   <Text style={{ fontSize: 10, color: '#475569', fontWeight: '500' }}>Số hồ sơ: <Text style={{ fontWeight: 'bold' }}>NS-{patient?._id?.substring(18).toUpperCase()}</Text></Text>
                 </View>
               </View>

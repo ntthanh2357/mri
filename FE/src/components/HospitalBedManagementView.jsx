@@ -17,6 +17,7 @@ import {
   Info,
 } from 'lucide-react';
 import { get, post, put } from '../services/api.service';
+import { markDomainDirty } from '../utils/dataInvalidation';
 import InpatientEmergencyModal from './InpatientEmergencyModal';
 import EdHandoffModal from './EdHandoffModal';
 import Portal from './ui/Portal';
@@ -145,9 +146,22 @@ export default function HospitalBedManagementView({ currentUser }) {
     fetchPatients();
   }, [fetchBedData]);
 
+  const role = currentUser?.role;
+  const canCreateBed = ['hospital_admin', 'department_head'].includes(role);
+  const canReserveBed = ['doctor', 'department_head', 'nurse', 'hospital_admin', 'receptionist'].includes(role);
+  const canOccupyOrReleaseBed = ['doctor', 'department_head', 'nurse', 'hospital_admin'].includes(role);
+  const canTransferBed = ['doctor', 'department_head', 'nurse', 'hospital_admin'].includes(role);
+  const canCompleteCleaning = ['doctor', 'department_head', 'nurse', 'hospital_admin', 'cleaner'].includes(role);
+  const canTriggerEmergency = ['doctor', 'department_head', 'nurse', 'hospital_admin'].includes(role);
+  const canOpenEdHandoff = ['doctor', 'department_head', 'nurse', 'technician', 'radiologist', 'hospital_admin'].includes(role);
+  const canOperateBedModal = canCreateBed || canReserveBed || canOccupyOrReleaseBed || canTransferBed;
+
   // Open action modal
   const handleOpenModal = (type, bed) => {
-    if (isDoctor) return;
+    if (type === 'create' && !canCreateBed) return;
+    if (type === 'reserve' && !canReserveBed) return;
+    if ((type === 'occupy' || type === 'release') && !canOccupyOrReleaseBed) return;
+    if (type === 'transfer' && !canTransferBed) return;
     setSelectedBed(bed);
     setActiveModal(type);
     setFormPatientId(bed?.reservedForPatientId?._id || bed?.currentPatientId?._id || '');
@@ -170,12 +184,16 @@ export default function HospitalBedManagementView({ currentUser }) {
     }
     setActionLoading(true);
     try {
+      const holdHoursNum = Number(formHoldHours) || 4;
       const res = await post(`/api/v1/hospital-beds/${selectedBed._id}/reserve`, {
         patientId: formPatientId,
-        holdHours: Number(formHoldHours) || 4,
+        holdHours: holdHoursNum,
+        reserveReason: holdHoursNum > 24 ? 'scheduled_craniotomy' : 'emergency',
         reason: formReason || 'Chờ tiếp nhận nhập viện',
+        notes: formReason || 'Chờ tiếp nhận nhập viện',
       });
       if (res && res.success) {
+        markDomainDirty('beds', 'visits');
         alert(res.message || 'Giữ chỗ giường bệnh thành công!');
         handleCloseModal();
         fetchBedData();
@@ -202,6 +220,7 @@ export default function HospitalBedManagementView({ currentUser }) {
         diagnosis: formDiagnosis || 'Điều trị nội trú',
       });
       if (res && res.success) {
+        markDomainDirty('beds', 'visits');
         alert(res.message || 'Bệnh nhân đã nhập giường điều trị thành công!');
         handleCloseModal();
         fetchBedData();
@@ -215,15 +234,22 @@ export default function HospitalBedManagementView({ currentUser }) {
     }
   };
 
-  // 3. Giải phóng giường khi xuất viện
+  // 3. Giải phóng giường khi xuất viện (hoặc hủy giữ chỗ → về available)
   const handleRelease = async () => {
     setActionLoading(true);
     try {
+      const isCancellingReserve = selectedBed?.status === 'reserved';
+      const noteText = formReason || (isCancellingReserve ? 'Hủy giữ chỗ giường bệnh' : 'Bệnh nhân xuất viện / chuyển khoa');
       const res = await put(`/api/v1/hospital-beds/${selectedBed._id}/release`, {
-        dischargeNotes: formReason || 'Bệnh nhân xuất viện / chuyển khoa',
+        toCleaning: !isCancellingReserve,
+        notes: noteText,
+        dischargeNotes: noteText,
       });
       if (res && res.success) {
-        alert('Đã giải phóng giường. Giường bệnh được chuyển sang trạng thái "Đang khử khuẩn".');
+        markDomainDirty('beds', 'visits');
+        alert(isCancellingReserve
+          ? 'Đã hủy giữ chỗ. Giường bệnh chuyển về trạng thái Trống.'
+          : 'Đã giải phóng giường. Giường bệnh được chuyển sang trạng thái "Đang khử khuẩn".');
         handleCloseModal();
         fetchBedData();
       } else {
@@ -238,10 +264,11 @@ export default function HospitalBedManagementView({ currentUser }) {
 
   // 4. Hoàn tất khử khuẩn
   const handleCompleteCleaning = async (bedId) => {
-    if (isDoctor) return;
+    if (!canCompleteCleaning) return;
     try {
       const res = await put(`/api/v1/hospital-beds/${bedId}/cleaning-complete`, {});
       if (res && res.success) {
+        markDomainDirty('beds');
         alert('Đã hoàn tất khử khuẩn. Giường sẵn sàng đón bệnh nhân mới!');
         fetchBedData();
       } else {
@@ -268,6 +295,7 @@ export default function HospitalBedManagementView({ currentUser }) {
         diagnosis: formDiagnosis || 'Theo dõi chuyên khoa',
       });
       if (res && res.success) {
+        markDomainDirty('beds', 'visits');
         alert('Điều chuyển giường nội bộ thành công!');
         handleCloseModal();
         fetchBedData();
@@ -343,9 +371,6 @@ export default function HospitalBedManagementView({ currentUser }) {
     return dept.departmentId === selectedDepartment;
   });
 
-  const isDoctor = currentUser?.role === 'doctor';
-  const isHospitalAdmin = currentUser?.role === 'admin' || currentUser?.role === 'hospital_admin';
-
   return (
     <div className="flex-1 bg-[#F8FAFC] p-4 md:p-6 overflow-y-auto space-y-6">
       {dialog}
@@ -382,7 +407,7 @@ export default function HospitalBedManagementView({ currentUser }) {
         </div>
 
         <div className="flex items-center gap-2">
-          {!isDoctor && (
+          {canOpenEdHandoff && (
             <button
               onClick={() => setEdHandoffModalOpen(true)}
               className="flex items-center gap-1.5 px-3.5 py-2 bg-linear-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white text-xs md:text-sm font-semibold rounded-xl shadow-xs transition-all"
@@ -391,7 +416,7 @@ export default function HospitalBedManagementView({ currentUser }) {
               Tiếp Nhận Từ Cấp Cứu (ISBAR)
             </button>
           )}
-          {isHospitalAdmin && (
+          {canCreateBed && (
             <button
               onClick={() => handleOpenModal('create', null)}
               className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs md:text-sm font-semibold rounded-xl shadow-sm transition-all"
@@ -647,26 +672,30 @@ export default function HospitalBedManagementView({ currentUser }) {
                               </div>
 
                               {/* Clinical Action Buttons */}
-                              {!isDoctor && (
+                              {(canReserveBed || canOccupyOrReleaseBed || canTransferBed || canCompleteCleaning || canTriggerEmergency) && (
                                 <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
                                 {bed.status === 'available' && (
                                   <>
-                                    <button
-                                      onClick={() => handleOpenModal('reserve', bed)}
-                                      className="flex-1 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-lg text-xs font-bold transition-all border border-amber-200"
-                                    >
-                                      Giữ chỗ 4h
-                                    </button>
-                                    <button
-                                      onClick={() => handleOpenModal('occupy', bed)}
-                                      className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-2xs"
-                                    >
-                                      Nhập giường
-                                    </button>
+                                    {canReserveBed && (
+                                      <button
+                                        onClick={() => handleOpenModal('reserve', bed)}
+                                        className="flex-1 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-lg text-xs font-bold transition-all border border-amber-200"
+                                      >
+                                        Giữ chỗ 4h
+                                      </button>
+                                    )}
+                                    {canOccupyOrReleaseBed && (
+                                      <button
+                                        onClick={() => handleOpenModal('occupy', bed)}
+                                        className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-2xs"
+                                      >
+                                        Nhập giường
+                                      </button>
+                                    )}
                                   </>
                                 )}
 
-                                {bed.status === 'reserved' && (
+                                {bed.status === 'reserved' && canOccupyOrReleaseBed && (
                                   <>
                                     <button
                                       onClick={() => handleOpenModal('occupy', bed)}
@@ -685,31 +714,37 @@ export default function HospitalBedManagementView({ currentUser }) {
 
                                 {bed.status === 'occupied' && (
                                   <>
-                                    <button
-                                      onClick={() => {
-                                        setSelectedEmergencyBed(bed);
-                                        setInpatientEmergencyModalOpen(true);
-                                      }}
-                                      className="w-full py-1.5 mb-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 transition-all"
-                                    >
-                                      <AlertTriangle className="w-3.5 h-3.5" /> Báo Động Cấp Cứu Tại Giường
-                                    </button>
-                                    <button
-                                      onClick={() => handleOpenModal('transfer', bed)}
-                                      className="flex-1 py-1.5 bg-cyan-50 hover:bg-cyan-100 text-cyan-800 rounded-lg text-xs font-bold border border-cyan-200 flex items-center justify-center gap-1"
-                                    >
-                                      <ArrowRightLeft className="w-3 h-3" /> Chuyển
-                                    </button>
-                                    <button
-                                      onClick={() => handleOpenModal('release', bed)}
-                                      className="flex-1 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg text-xs font-bold border border-rose-200"
-                                    >
-                                      Trả giường
-                                    </button>
+                                    {canTriggerEmergency && (
+                                      <button
+                                        onClick={() => {
+                                          setSelectedEmergencyBed(bed);
+                                          setInpatientEmergencyModalOpen(true);
+                                        }}
+                                        className="w-full py-1.5 mb-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-1.5 transition-all"
+                                      >
+                                        <AlertTriangle className="w-3.5 h-3.5" /> Báo Động Cấp Cứu Tại Giường
+                                      </button>
+                                    )}
+                                    {canTransferBed && (
+                                      <button
+                                        onClick={() => handleOpenModal('transfer', bed)}
+                                        className="flex-1 py-1.5 bg-cyan-50 hover:bg-cyan-100 text-cyan-800 rounded-lg text-xs font-bold border border-cyan-200 flex items-center justify-center gap-1"
+                                      >
+                                        <ArrowRightLeft className="w-3 h-3" /> Chuyển
+                                      </button>
+                                    )}
+                                    {canOccupyOrReleaseBed && (
+                                      <button
+                                        onClick={() => handleOpenModal('release', bed)}
+                                        className="flex-1 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg text-xs font-bold border border-rose-200"
+                                      >
+                                        Trả giường
+                                      </button>
+                                    )}
                                   </>
                                 )}
 
-                                {bed.status === 'cleaning' && (
+                                {bed.status === 'cleaning' && canCompleteCleaning && (
                                   <button
                                     onClick={() => handleCompleteCleaning(bed._id)}
                                     className="w-full py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1 shadow-2xs"
@@ -733,7 +768,7 @@ export default function HospitalBedManagementView({ currentUser }) {
       </div>
 
       {/* ── MODALS FOR ACTIONS ─────────────────────────────────────────── */}
-      {!isDoctor && activeModal && (
+      {canOperateBedModal && activeModal && (
         <Portal>
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
             <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -1076,7 +1111,7 @@ export default function HospitalBedManagementView({ currentUser }) {
       )}
 
       {/* Modal Cấp Cứu Nội Viện 1-Chạm */}
-      {!isDoctor && (
+      {canTriggerEmergency && (
         <InpatientEmergencyModal
           isOpen={inpatientEmergencyModalOpen}
           onClose={() => {
@@ -1090,9 +1125,10 @@ export default function HospitalBedManagementView({ currentUser }) {
       )}
 
       {/* Modal Bàn Giao ISBAR từ Khoa Cấp Cứu */}
-      {!isDoctor && (
+      {canOpenEdHandoff && (
         <EdHandoffModal
           isOpen={edHandoffModalOpen}
+          currentUser={currentUser}
           onClose={() => setEdHandoffModalOpen(false)}
           onSuccess={() => fetchBedData()}
         />

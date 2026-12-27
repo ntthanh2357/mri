@@ -360,7 +360,8 @@ const DicomViewerScreen = ({ route, navigation }) => {
       const rawFiles = Array.from(e.target.files || []);
       if (!rawFiles.length) return;
 
-      const candidateFiles = rawFiles
+      const MAX_LOCAL_FILE_BYTES = 100 * 1024 * 1024; // 100 MB/tệp chống tràn RAM trình duyệt trước arrayBuffer()
+      const matchedFiles = rawFiles
         .filter((f) => {
           const n = (f.name || '').toLowerCase();
           const rel = (f.webkitRelativePath || '').toLowerCase();
@@ -369,14 +370,25 @@ const DicomViewerScreen = ({ route, navigation }) => {
         })
         .slice(0, 300);
 
+      const oversizedFiles = matchedFiles.filter((f) => Number(f.size || 0) > MAX_LOCAL_FILE_BYTES);
+      const candidateFiles = matchedFiles.filter((f) => Number(f.size || 0) <= MAX_LOCAL_FILE_BYTES);
+
       if (!candidateFiles.length) {
-        setLocalError('Không tìm thấy tệp .dcm hoặc ảnh MRI (.jpg/.png) hợp lệ trong lựa chọn.');
+        if (oversizedFiles.length > 0) {
+          setLocalError(`Tất cả ${oversizedFiles.length} tệp đã chọn vượt giới hạn 100 MB/tệp và đã bị chặn để tránh tràn bộ nhớ.`);
+        } else {
+          setLocalError('Không tìm thấy tệp .dcm hoặc ảnh MRI (.jpg/.png) hợp lệ trong lựa chọn.');
+        }
         return;
       }
 
       revokeLocalObjectUrls();
       setLocalLoading(true);
-      setLocalError('');
+      setLocalError(
+        oversizedFiles.length > 0
+          ? `Đã bỏ qua ${oversizedFiles.length} tệp vượt giới hạn 100 MB/tệp để đảm bảo an toàn bộ nhớ.`
+          : ''
+      );
       setLocalProgress(`Đang đọc 0 / ${candidateFiles.length} tệp DICOM...`);
       setSourceMode('local');
 
@@ -428,8 +440,8 @@ const DicomViewerScreen = ({ route, navigation }) => {
     <ResponsiveLayout navigation={navigation} activeRoute="DicomViewer" user={user}>
       <ScrollView contentContainerStyle={styles.pageWrap}>
         {/* Header Trạm DICOM */}
-        <View style={styles.heroCard}>
-          <View style={{ flex: 1, minWidth: 260 }}>
+        <View style={[styles.heroCard, !isDesktop && styles.heroCardMobile]}>
+          <View style={{ flex: 1, minWidth: isDesktop ? 260 : 0 }}>
             <View style={styles.heroBadge}>
               <Monitor size={13} color="#A5F3FC" />
               <Text style={styles.heroBadgeText}>MINI-PACS WORKSTATION • KỸ THUẬT VIÊN CĐHA</Text>
@@ -440,22 +452,24 @@ const DicomViewerScreen = ({ route, navigation }) => {
             </Text>
           </View>
 
-          <View style={styles.modeSwitchRow}>
+          <View style={[styles.modeSwitchRow, !isDesktop && styles.modeSwitchRowMobile]}>
             <TouchableOpacity
+              accessibilityRole="button"
               onPress={() => setSourceMode('pacs')}
               style={[styles.modeBtn, sourceMode === 'pacs' && styles.modeBtnActive]}
             >
               <HardDrive size={15} color={sourceMode === 'pacs' ? '#0F172A' : '#CBD5E1'} />
-              <Text style={[styles.modeBtnText, sourceMode === 'pacs' && styles.modeBtnTextActive]}>
+              <Text style={[styles.modeBtnText, sourceMode === 'pacs' && styles.modeBtnTextActive]} numberOfLines={1}>
                 PACS Bệnh viện ({catalog.length})
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
+              accessibilityRole="button"
               onPress={() => setSourceMode('local')}
               style={[styles.modeBtn, sourceMode === 'local' && styles.modeBtnActive]}
             >
               <FolderOpen size={15} color={sourceMode === 'local' ? '#0F172A' : '#CBD5E1'} />
-              <Text style={[styles.modeBtnText, sourceMode === 'local' && styles.modeBtnTextActive]}>
+              <Text style={[styles.modeBtnText, sourceMode === 'local' && styles.modeBtnTextActive]} numberOfLines={1}>
                 Mở tệp .dcm từ máy
               </Text>
             </TouchableOpacity>
@@ -665,7 +679,9 @@ const DicomViewerScreen = ({ route, navigation }) => {
                                 ]}
                               >
                                 AI: {aiCls.toUpperCase()}
-                                {item.aiConfidence ? ` (${Math.round(item.aiConfidence)}%)` : ''}
+                                {item.aiConfidence != null && Number(item.aiConfidence) > 0
+                                  ? ` (${Number(item.aiConfidence) <= 1 ? Math.round(Number(item.aiConfidence) * 100) : Math.round(Number(item.aiConfidence))}%)`
+                                  : ''}
                               </Text>
                             </View>
                           ) : (
@@ -675,11 +691,11 @@ const DicomViewerScreen = ({ route, navigation }) => {
                               </Text>
                             </View>
                           )}
-                          {item.studyId && (
+                          {Boolean(item.studyId) ? (
                             <View style={[styles.aiMiniBadge, { backgroundColor: '#E0F2FE' }]}>
                               <Text style={[styles.aiMiniText, { color: '#0369A1' }]}>DICOM Study</Text>
                             </View>
-                          )}
+                          ) : null}
                         </View>
                       </TouchableOpacity>
                     );
@@ -705,7 +721,7 @@ const DicomViewerScreen = ({ route, navigation }) => {
                       </Text>
                     </View>
                     <View style={styles.qaActions}>
-                      {selectedPacsItem.studyId && (
+                      {Boolean(selectedPacsItem.studyId) ? (
                         <TouchableOpacity
                           onPress={handleValidateStudy}
                           disabled={validating}
@@ -716,8 +732,8 @@ const DicomViewerScreen = ({ route, navigation }) => {
                             {validating ? 'Đang kiểm chuẩn...' : 'Kiểm chuẩn DICOM'}
                           </Text>
                         </TouchableOpacity>
-                      )}
-                      {selectedPacsItem.imagingResultId && (
+                      ) : null}
+                      {Boolean(selectedPacsItem.imagingResultId) ? (
                         <TouchableOpacity
                           onPress={() =>
                             navigation.navigate('ImagingResult', {
@@ -730,14 +746,17 @@ const DicomViewerScreen = ({ route, navigation }) => {
                           <Eye size={14} color="#fff" />
                           <Text style={styles.btnPrimaryText}>Xem chi tiết & AI</Text>
                         </TouchableOpacity>
-                      )}
+                      ) : null}
                       {!selectedPacsItem.hasImages && (
                         <TouchableOpacity
                           onPress={() =>
                             navigation.navigate('CreateImagingResult', {
+                              visit: selectedPacsItem.visitId ? { _id: selectedPacsItem.visitId } : undefined,
                               visitId: selectedPacsItem.visitId || undefined,
-                              patientName: selectedPacsItem.patientName,
-                              medicalId: selectedPacsItem.medicalId,
+                              patientInfo: {
+                                id: selectedPacsItem.medicalId || '',
+                                name: selectedPacsItem.patientName || '',
+                              },
                             })
                           }
                           style={styles.btnOutline}
@@ -821,6 +840,12 @@ const styles = StyleSheet.create({
     gap: 14,
     borderWidth: 1,
     borderColor: '#1E293B',
+    overflow: 'hidden',
+  },
+  heroCardMobile: {
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    padding: 16,
   },
   heroBadge: {
     flexDirection: 'row',
@@ -836,17 +861,20 @@ const styles = StyleSheet.create({
   heroBadgeText: { color: '#A5F3FC', fontSize: 11, fontWeight: '800', letterSpacing: 0.4 },
   heroTitle: { color: '#F8FAFC', fontSize: 21, fontWeight: '800' },
   heroSub: { color: '#94A3B8', fontSize: 13, marginTop: 4, lineHeight: 19, maxWidth: 760 },
-  modeSwitchRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  modeSwitchRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, maxWidth: '100%', flexShrink: 1 },
+  modeSwitchRowMobile: { width: '100%' },
   modeBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: 10,
     backgroundColor: '#1E293B',
     borderWidth: 1,
     borderColor: '#334155',
+    maxWidth: '100%',
+    flexShrink: 1,
   },
   modeBtnActive: { backgroundColor: '#22D3EE', borderColor: '#22D3EE' },
   modeBtnText: { color: '#E2E8F0', fontSize: 13, fontWeight: '700' },

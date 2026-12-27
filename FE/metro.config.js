@@ -15,4 +15,17 @@ const blocked = blockedDirs.map((d) => toBlockRe(d));
 
 config.resolver.blockList = (config.resolver.blockList || []).concat(blocked);
 
+// Tự động ánh xạ lucide-react (Web DOM SVG) sang lucide-react-native trên iOS/Android
+// để tránh lỗi runtime Invariant Violation khi chạy build native.
+const originalResolveRequest = config.resolver.resolveRequest;
+config.resolver.resolveRequest = (context, moduleName, platform) => {
+  if (platform && platform !== 'web' && moduleName === 'lucide-react') {
+    return context.resolveRequest(context, 'lucide-react-native', platform);
+  }
+  if (originalResolveRequest) {
+    return originalResolveRequest(context, moduleName, platform);
+  }
+  return context.resolveRequest(context, moduleName, platform);
+};
+
 module.exports = config;

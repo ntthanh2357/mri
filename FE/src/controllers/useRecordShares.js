@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { get, post, del } from '../services/api.service';
 import Config from '../constants/config';
 import { buildShareUrl, shareOrigin } from '../utils/recordShare';
 
 const POLL_MS = 10000; // chưa có WebSocket: tải lại để thấy ai vừa quét mã
+
+const isHiddenOrBackground = () => {
+  if (typeof document !== 'undefined' && document.hidden) return true;
+  if (Platform.OS !== 'web' && AppState.currentState && AppState.currentState !== 'active') return true;
+  return false;
+};
 
 // Địa chỉ trang web công khai để đưa vào QR (người quét mở bằng trình duyệt)
 const webOrigin = () => shareOrigin({
@@ -31,8 +37,27 @@ export function useRecordShares() {
 
   useEffect(() => {
     load();
-    const timer = setInterval(load, POLL_MS);
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      if (!isHiddenOrBackground()) load();
+    }, POLL_MS);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) load();
+    };
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+    const appSub = Platform.OS !== 'web' && typeof AppState?.addEventListener === 'function'
+      ? AppState.addEventListener('change', (nextState) => {
+          if (nextState === 'active') load();
+        })
+      : null;
+    return () => {
+      clearInterval(timer);
+      if (Platform.OS === 'web' && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+      if (appSub && typeof appSub.remove === 'function') appSub.remove();
+    };
   }, [load]);
 
   /** `payload` { sections, items }: nhóm được chia sẻ và các mục chọn riêng trong từng nhóm (utils/shareCatalog: sharePayload). */

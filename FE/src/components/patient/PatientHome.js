@@ -1,10 +1,13 @@
-import React from 'react';
-import { View, Text, Image, StyleSheet, Animated, Pressable } from 'react-native';
+import React, { useState } from 'react';
+import { View, Text, Image, StyleSheet, Animated, Pressable, Modal, TextInput, TouchableOpacity, ScrollView, ActivityIndicator } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import Colors from '../../constants/colors';
 import Config from '../../constants/config';
+import { get, post } from '../../services/api.service';
+import { assetUrl } from '../../utils/recordShare';
 import PressableScale from '../PressableScale';
 import { usePatientHome } from '../../controllers/usePatientHome';
+import { useRefreshOnFocus } from '../../utils/dataInvalidation';
 import { useVisitProgress } from '../../controllers/useVisitProgress';
 import { useLocalReminderSync } from '../../controllers/useLocalReminderSync';
 import VisitProgress from './VisitProgress';
@@ -26,9 +29,9 @@ const formatDate = (iso) =>
   iso ? new Date(iso).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '';
 
 const imageSource = (result) => {
-  const first = result?.images?.[0];
+  const first = result?.images?.[0] || result?.representativeSliceUrl;
   if (!first) return require('../../../assets/nero3.png');
-  return { uri: first.startsWith('http') ? first : `${Config.API_URL}${first}` };
+  return { uri: assetUrl(first, Config.API_URL) };
 };
 
 const HeroStat = ({ value, label, suffix }) => {
@@ -63,8 +66,16 @@ const QuickLink = ({ icon, title, sub, onPress }) => (
   </PressableScale>
 );
 
+const isValidYmd = (str) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const [y, m, d] = str.split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > new Date(y, m, 0).getDate()) return false;
+  return true;
+};
+
 const PatientHome = ({ user, isDesktop, navigation, onEditProfile }) => {
-  const { imaging, visitCount, reminders, doneCount, markReminderDone, consentsToDo } = usePatientHome();
+  const { imaging, visitCount, reminders, doneCount, markReminderDone, skipReminder, consentsToDo, reload } = usePatientHome();
+  useRefreshOnFocus(navigation, reload, { domains: ['imaging', 'prescriptions', 'visits'] });
   const { progress } = useVisitProgress();
   useLocalReminderSync(reminders.items, !reminders.loading); // điện thoại: hẹn sẵn thông báo nhắc uống thuốc / lịch khám
   const sections = useStaggeredEntrance(5);
@@ -74,6 +85,74 @@ const PatientHome = ({ user, isDesktop, navigation, onEditProfile }) => {
   const totalMeds = reminders.items.length;
   const progressWidth = useProgress(totalMeds ? doneCount / totalMeds : 0);
   const latest = imaging.latest;
+
+  const [followUpModal, setFollowUpModal] = useState(false);
+  const [followUpReason, setFollowUpReason] = useState('');
+  const [followUpDate, setFollowUpDate] = useState('');
+  const [followUpHospitalId, setFollowUpHospitalId] = useState('');
+  const [followUpHospitals, setFollowUpHospitals] = useState([]);
+  const [recentVisits, setRecentVisits] = useState([]);
+  const [followUpLoading, setFollowUpLoading] = useState(false);
+  const [followUpBusy, setFollowUpBusy] = useState(false);
+  const [followUpFeedback, setFollowUpFeedback] = useState(null);
+
+  const openFollowUpModal = async () => {
+    setFollowUpModal(true);
+    setFollowUpFeedback(null);
+    setFollowUpLoading(true);
+    try {
+      const [visitsRes, hospitalsRes] = await Promise.all([
+        get('/api/v1/patient-b2c/my-visits?limit=5').catch(() => null),
+        !user?.hospitalId ? get('/api/v1/queue-tickets/hospitals').catch(() => null) : Promise.resolve(null),
+      ]);
+      setRecentVisits(visitsRes?.data?.visits || []);
+      const hList = hospitalsRes?.data?.hospitals || [];
+      setFollowUpHospitals(hList);
+      if (!user?.hospitalId && !followUpHospitalId && hList.length > 0) {
+        setFollowUpHospitalId(hList[0]._id);
+      }
+    } finally {
+      setFollowUpLoading(false);
+    }
+  };
+
+  const submitFollowUp = async () => {
+    const cleanReason = followUpReason.trim();
+    const cleanDate = followUpDate.trim();
+    if (!cleanReason) {
+      setFollowUpFeedback({ type: 'error', text: 'Vui lòng nhập lý do tái khám.' });
+      return;
+    }
+    if (cleanDate && !isValidYmd(cleanDate)) {
+      setFollowUpFeedback({ type: 'error', text: 'Ngày dự kiến cần đúng định dạng YYYY-MM-DD (ví dụ 2026-12-01).' });
+      return;
+    }
+    if (!user?.hospitalId && !followUpHospitalId) {
+      setFollowUpFeedback({ type: 'error', text: 'Vui lòng chọn cơ sở y tế muốn đăng ký tái khám.' });
+      return;
+    }
+    setFollowUpBusy(true);
+    setFollowUpFeedback(null);
+    try {
+      const res = await post('/api/v1/patient-b2c/book-followup', {
+        reason: cleanReason,
+        preferredDate: cleanDate || undefined,
+        hospitalId: user?.hospitalId ? undefined : followUpHospitalId,
+      });
+      setFollowUpFeedback({
+        type: 'success',
+        text: res?.message || 'Đã ghi nhận lịch tái khám. Bệnh viện sẽ xác nhận sớm.',
+      });
+      setFollowUpReason('');
+      setFollowUpDate('');
+      const refreshed = await get('/api/v1/patient-b2c/my-visits?limit=5').catch(() => null);
+      if (refreshed?.data?.visits) setRecentVisits(refreshed.data.visits);
+    } catch (err) {
+      setFollowUpFeedback({ type: 'error', text: err?.message || 'Không đặt được lịch tái khám.' });
+    } finally {
+      setFollowUpBusy(false);
+    }
+  };
 
   const openLatest = () => navigation.navigate('ImagingResult', { resultId: latest._id, activeRoute: 'ImagingHistory' });
 
@@ -212,6 +291,7 @@ const PatientHome = ({ user, isDesktop, navigation, onEditProfile }) => {
           <Animated.View style={[styles.quickLinks, isDesktop && styles.quickLinksDesktop, enterStyle(sections[2])]}>
             <QuickLink icon="file-text" title="Lịch sử khám" sub={`${visitCount} lượt khám đã lưu`} onPress={() => navigation.navigate('PatientRecords')} />
             <QuickLink icon="film" title="Phim MRI & CT" sub="Xem phim và kết quả" onPress={() => navigation.navigate('ImagingHistory')} />
+            <QuickLink icon="calendar" title="Đặt lịch tái khám" sub="Đăng ký lịch hẹn trực tuyến" onPress={openFollowUpModal} />
           </Animated.View>
         </View>
 
@@ -263,14 +343,24 @@ const PatientHome = ({ user, isDesktop, navigation, onEditProfile }) => {
                     ) : skipped ? (
                       <Text style={styles.mutedText}>Đã bỏ qua</Text>
                     ) : (
-                      <PressableScale
-                        style={styles.medBtn}
-                        hoverStyle={styles.medBtnHover}
-                        onPress={() => markReminderDone(item._id)}
-                        accessibilityLabel={`Đánh dấu đã uống ${item.drugName} lúc ${item.time}`}
-                      >
-                        <Text style={styles.medBtnText}>Đã uống</Text>
-                      </PressableScale>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <PressableScale
+                          style={styles.medBtn}
+                          hoverStyle={styles.medBtnHover}
+                          onPress={() => markReminderDone(item._id)}
+                          accessibilityLabel={`Đánh dấu đã uống ${item.drugName} lúc ${item.time}`}
+                        >
+                          <Text style={styles.medBtnText}>Đã uống</Text>
+                        </PressableScale>
+                        <PressableScale
+                          style={[styles.medBtn, { borderColor: Colors.borderStrong }]}
+                          hoverStyle={{ backgroundColor: Colors.background }}
+                          onPress={() => skipReminder(item._id)}
+                          accessibilityLabel={`Bỏ qua liều ${item.drugName} lúc ${item.time}`}
+                        >
+                          <Text style={[styles.medBtnText, { color: Colors.slateMuted }]}>Bỏ qua</Text>
+                        </PressableScale>
+                      </View>
                     )}
                   </View>
                 );
@@ -290,6 +380,99 @@ const PatientHome = ({ user, isDesktop, navigation, onEditProfile }) => {
           </Animated.View>
         </View>
       </View>
+
+      <Modal visible={followUpModal} transparent animationType="fade" onRequestClose={() => setFollowUpModal(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.55)', justifyContent: 'center', alignItems: 'center', padding: 20 }}>
+          <View style={{ width: '100%', maxWidth: 520, maxHeight: '88%', backgroundColor: '#FFFFFF', borderRadius: 18, padding: 20, borderWidth: 1, borderColor: Colors.border }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <Text style={{ fontSize: 18, fontWeight: '800', color: Colors.brandNavy }}>Đặt lịch tái khám</Text>
+              <TouchableOpacity onPress={() => setFollowUpModal(false)} accessibilityLabel="Đóng">
+                <Feather name="x" size={20} color={Colors.secondary} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {!user?.hospitalId && followUpHospitals.length > 0 && (
+                <View style={{ marginBottom: 12 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.slateDark, marginBottom: 6 }}>Chọn cơ sở y tế *</Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {followUpHospitals.map((h) => {
+                      const active = followUpHospitalId === h._id;
+                      return (
+                        <TouchableOpacity
+                          key={h._id}
+                          onPress={() => setFollowUpHospitalId(h._id)}
+                          style={{
+                            paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1,
+                            borderColor: active ? Colors.brandGreen : Colors.border,
+                            backgroundColor: active ? Colors.brandGreenSoft : '#FFFFFF',
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '600', color: active ? Colors.brandGreenPressed : Colors.slateDark }}>{h.name}</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </View>
+              )}
+
+              <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.slateDark, marginBottom: 4 }}>Ngày tái khám dự kiến (YYYY-MM-DD)</Text>
+              <TextInput
+                value={followUpDate}
+                onChangeText={setFollowUpDate}
+                placeholder="VD: 2026-12-01 (có thể để trống)"
+                placeholderTextColor={Colors.secondary}
+                style={{ borderWidth: 1, borderColor: Colors.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, fontSize: 14, color: Colors.slateDark, marginBottom: 12 }}
+              />
+
+              <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.slateDark, marginBottom: 4 }}>Lý do / Triệu chứng cần tái khám *</Text>
+              <TextInput
+                value={followUpReason}
+                onChangeText={setFollowUpReason}
+                placeholder="VD: Tái khám sau chụp MRI, kiểm tra kết quả điều trị..."
+                placeholderTextColor={Colors.secondary}
+                multiline
+                style={{ borderWidth: 1, borderColor: Colors.border, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9, fontSize: 14, minHeight: 72, textAlignVertical: 'top', color: Colors.slateDark, marginBottom: 12 }}
+              />
+
+              {followUpFeedback && (
+                <View style={{ padding: 10, borderRadius: 10, marginBottom: 12, backgroundColor: followUpFeedback.type === 'success' ? Colors.brandGreenSoft : '#FEF2F2', borderWidth: 1, borderColor: followUpFeedback.type === 'success' ? '#86EFAC' : '#FECACA' }}>
+                  <Text style={{ fontSize: 13, fontWeight: '600', color: followUpFeedback.type === 'success' ? Colors.brandGreenPressed : '#B91C1C' }}>
+                    {followUpFeedback.text}
+                  </Text>
+                </View>
+              )}
+
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginBottom: 16 }}>
+                <TouchableOpacity onPress={() => setFollowUpModal(false)} style={{ paddingVertical: 10, paddingHorizontal: 16, borderRadius: 10, borderWidth: 1, borderColor: Colors.border }}>
+                  <Text style={{ fontSize: 14, fontWeight: '600', color: Colors.slateMuted }}>Đóng</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={submitFollowUp} disabled={followUpBusy} style={{ paddingVertical: 10, paddingHorizontal: 18, borderRadius: 10, backgroundColor: Colors.brandGreen, opacity: followUpBusy ? 0.6 : 1 }}>
+                  <Text style={{ fontSize: 14, fontWeight: '700', color: '#FFFFFF' }}>{followUpBusy ? 'Đang gửi...' : 'Xác nhận đặt lịch'}</Text>
+                </TouchableOpacity>
+              </View>
+
+              <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.brandNavy, marginBottom: 6 }}>Lượt khám & lịch hẹn gần đây</Text>
+              {followUpLoading ? (
+                <ActivityIndicator size="small" color={Colors.brandGreen} />
+              ) : recentVisits.length === 0 ? (
+                <Text style={{ fontSize: 13, color: Colors.secondary }}>Chưa có lịch hẹn nào.</Text>
+              ) : (
+                recentVisits.map((v) => (
+                  <View key={v._id} style={{ paddingVertical: 8, borderTopWidth: 1, borderTopColor: '#F1F5F9' }}>
+                    <Text style={{ fontSize: 13, fontWeight: '600', color: Colors.slateDark }}>
+                      {v.reason || 'Khám chuyên khoa'} · <Text style={{ color: Colors.brandGreen }}>{v.status}</Text>
+                    </Text>
+                    <Text style={{ fontSize: 12, color: Colors.secondary }}>
+                      {formatDate(v.date || v.createdAt)}
+                      {v.visitType === 'follow_up' ? ' · Lịch tái khám' : ''}
+                    </Text>
+                  </View>
+                ))
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };

@@ -35,7 +35,12 @@ export const buildStaffTasks = (role, { visits = [], emr = [], invoices = [], pr
       task('tumor_board', 'Ca chờ Hội chẩn Tumor Board', 'Ca RANO tiến triển (PD) hoặc u phức tạp chờ hội chẩn', countStatus(visits, ['chờ hội chẩn']), 'DoctorWorkQueue', { tab: 'all' }),
       task('scan', 'Ca chụp MRI đang thực hiện', 'Theo dõi tiến độ phòng chụp PACS', countStatus(visits, SCAN_STATUSES), 'DoctorWorkQueue', { tab: 'mriQueue' }),
     ];
-  } else if (role === 'technician' || role === 'lab_technician') {
+  } else if (role === 'lab_technician') {
+    list = [
+      task('lab_pending', 'Bệnh nhân cần xét nghiệm (LIS)', 'Tiếp nhận mẫu & nhập kết quả xét nghiệm', countStatus(visits, ['đang chờ', 'đang khám', 'chờ bác sĩ đọc']), 'DoctorPatientList'),
+      task('lab_emr', 'Hồ sơ bệnh án cần tra cứu', 'Tra cứu bệnh án & chỉ số eGFR/sinh hóa', emr.length, 'EMRDashboard', { tab: 'records' }),
+    ];
+  } else if (role === 'technician') {
     list = [
       task('scan', 'Ca chờ chụp MRI', 'Kiểm tra an toàn rồi đưa vào buồng chụp', countStatus(visits, SCAN_STATUSES.filter(x => x !== 'đang chụp')), 'DoctorWorkQueue', { tab: 'mriQueue' }),
       task('upload', 'Đang chụp, chưa nộp phim', 'Tải ảnh phim lên để AI phân tích', countStatus(visits, ['đang chụp']), 'DoctorWorkQueue', { tab: 'mriQueue' }),
@@ -66,7 +71,7 @@ const NEXT_STATUSES = {
   doctor: ['đang chờ', 'chờ khám bệnh', 'đang khám', 'chờ bác sĩ đọc', 'chờ kết quả AI', 'chờ hội chẩn', ...SCAN_STATUSES],
   department_head: ['đang chờ', 'chờ khám bệnh', 'đang khám', 'chờ bác sĩ đọc', 'chờ kết quả AI', 'chờ hội chẩn', 'chờ nhập viện', ...SCAN_STATUSES],
   radiologist: ['chờ bác sĩ đọc', 'chờ kết quả AI', 'chờ hội chẩn', 'đang chụp'],
-  lab_technician: SCAN_STATUSES,
+  lab_technician: ['đang khám', 'đang chờ', 'chờ bác sĩ đọc'],
   technician: SCAN_STATUSES,
   nurse: ['đang chờ'],
 };

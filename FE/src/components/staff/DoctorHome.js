@@ -6,6 +6,7 @@ import {
   ShieldAlert, PackageCheck, Pill, Package, CalendarX,
 } from 'lucide-react';
 import useStaffHome from '../../controllers/useStaffHome';
+import { useRefreshOnFocus } from '../../utils/dataInvalidation';
 import { isFeatureEnabled, OUT_OF_SCOPE_NOTICE } from '../../constants/featureScope';
 import ClinicalStatusBadge from '../ClinicalStatusBadge';
 import { Reveal, CountUp } from '../ui/Motion';
@@ -35,6 +36,8 @@ const TASK_TONE = {
   verify: { icon: ShieldAlert, color: '#DC2626', bg: '#FEE2E2' },
   ready: { icon: PackageCheck, color: '#0F9D6B', bg: '#E3F7EF' },
   dispense: { icon: Pill, color: '#D97706', bg: '#FEF3C7' },
+  lab_pending: { icon: Activity, color: '#0369A1', bg: '#E0F2FE' },
+  lab_emr: { icon: FileSignature, color: '#0F766E', bg: '#E3F7EF' },
 };
 
 // Cấu hình theo vai trò: bác sĩ (tông chàm) / kỹ thuật viên MRI (tông xanh biển)
@@ -51,7 +54,7 @@ const VARIANTS = {
     image: 'tabletScan', tone: 'teal', label: 'Dược sĩ', kpis: [],
     primary: { icon: CalendarDays, label: 'Lịch làm việc', route: 'StaffScheduling' },
   },
-  lab_technician: { image: 'tabletScan', tone: 'ocean', label: 'KTV Xét nghiệm (LIS)', kpis: ['scan', 'upload'], primary: { icon: Activity, label: 'Danh sách Bệnh nhân (LIS)', route: 'DoctorPatientList' } },
+  lab_technician: { image: 'tabletScan', tone: 'ocean', label: 'KTV Xét nghiệm (LIS)', kpis: ['lab_pending', 'lab_emr'], primary: { icon: Activity, label: 'Danh sách Bệnh nhân (LIS)', route: 'DoctorPatientList' } },
   technician: {
     image: 'mriFilms', tone: 'ocean', label: 'Kỹ thuật viên MRI', kpis: ['scan', 'upload'],
     primary: { icon: UploadCloud, label: 'Nhập kết quả chụp', route: 'CreateImagingResult' },
@@ -67,6 +70,7 @@ const DoctorHome = ({ user, navigation, onEditProfile, variant = 'doctor' }) => 
   const isWide = width > 1100;
   const { loading, schedule, tasks, nextUp, reload } = useStaffHome(user);
 
+  useRefreshOnFocus(navigation, reload, { domains: ['visits', 'prescriptions', 'imaging'] });
   useEffect(() => { navigation.setOptions?.({ headerShown: false }); }, [navigation]);
 
   const byKey = Object.fromEntries(tasks.map((t) => [t.key, t]));
@@ -76,7 +80,7 @@ const DoctorHome = ({ user, navigation, onEditProfile, variant = 'doctor' }) => 
   const kpis = cfg.kpis.map((k) => ({ key: k, ...TASK_TONE[k], label: byKey[k]?.label || '', value: byKey[k]?.count || 0, task: byKey[k] }));
 
   const actions = isPharm && !isFeatureEnabled('pharmacy') ? [
-    { icon: CalendarDays, title: 'Lịch làm việc', desc: OUT_OF_SCOPE_NOTICE, bg: '#4F46E5', shade: '#3730A3', go: () => navigation.navigate('StaffScheduling') },
+    { icon: CalendarDays, title: 'Lịch làm việc', desc: schedule ? 'Xem ca trực hôm nay' : 'Đăng ký & theo dõi ca trực', bg: '#4F46E5', shade: '#3730A3', go: () => navigation.navigate('StaffScheduling') },
   ] : isPharm ? [
     { icon: Package, title: 'Hàng đợi Khoa Dược', desc: `${(byKey.verify?.count || 0) + (byKey.ready?.count || 0) + (byKey.dispense?.count || 0)} đơn cần xử lý`, bg: '#0F766E', shade: '#115E59', go: () => navigation.navigate('PharmacyQueue') },
     { icon: Pill, title: 'Danh mục thuốc', desc: 'Tồn kho theo lô (FEFO)', bg: '#0369A1', shade: '#075985', go: () => navigation.navigate('DrugManagement', { tab: 'list' }) },
@@ -96,7 +100,13 @@ const DoctorHome = ({ user, navigation, onEditProfile, variant = 'doctor' }) => 
     { icon: ClipboardCheck, title: 'Phân công của tôi', desc: byKey.assign?.count ? `${byKey.assign.count} ca chờ xác nhận` : 'Không có ca chờ xác nhận', bg: '#0B2A5B', shade: '#071E3D', go: () => navigation.navigate('MyAssignments') },
   ];
 
-  const openVisit = (v) => isPharm ? (isFeatureEnabled('pharmacy') ? navigation.navigate('PharmacyQueue') : null) : navigation.navigate('DoctorWorkQueue', { tab: isTech || MRI_STATUSES.includes(v.status) ? 'mriQueue' : 'examQueue' });
+  const openVisit = (v) => (
+    isPharm
+      ? (isFeatureEnabled('pharmacy') ? navigation.navigate('PharmacyQueue') : null)
+      : isLabTech
+        ? navigation.navigate('PatientDetail', { patientId: v.patientId?._id || v.patientId, visitId: v._id, defaultTab: 'lab' })
+        : navigation.navigate('DoctorWorkQueue', { tab: isTech || MRI_STATUSES.includes(v.status) ? 'mriQueue' : 'examQueue' })
+  );
 
   return (
     <ScrollView style={s.page} contentContainerStyle={s.pageContent}>

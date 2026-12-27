@@ -6,7 +6,6 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
   Alert,
   TextInput,
   Modal,
@@ -14,8 +13,10 @@ import {
   Platform,
   ActivityIndicator,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
+import TumorTreatmentGuidelineCard from '../components/TumorTreatmentGuidelineCard';
 import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../components/reception/ReceptionUI';
 import {
   HeartPulse as TabVitals, FolderOpen as TabRecords, NotebookPen as TabCare, Users as TabConsult, FileSignature as TabConsent,
@@ -70,8 +71,8 @@ import {
 import { evaluateVitalSigns } from '../utils/vitalSignsSafety.js';
 import { get, put, post } from '../services/api.service';
 import safeStorage from '../utils/safeStorage.js';
-import HospitalBedManagementView from '../components/HospitalBedManagementView.jsx';
-import InterHospitalTransferView from '../components/InterHospitalTransferView.jsx';
+import HospitalBedManagementView from '../components/HospitalBedManagementView';
+import InterHospitalTransferView from '../components/InterHospitalTransferView';
 import { isFeatureEnabled } from '../constants/featureScope';
 import { buildCareAssessment } from '../utils/careSheetPayload';
 import { can, isPlatformAdminRole, PLATFORM_ADMIN_NOTICE } from '../constants/clinicalPermissions';
@@ -105,8 +106,7 @@ const EMRDashboardScreen = ({ navigation, route }) => {
     }
   }, [route?.params?.tab]);
 
-  const handleSignRecord = async (record) => {
-    if (!confirm(`Xác nhận ký hồ sơ bệnh án của bệnh nhân ${record.patientName}? Sau khi ký, hồ sơ bị khóa, chỉ bổ sung bằng phụ lục. Hệ thống ghi mã băm toàn vẹn SHA-256, chưa dùng chứng thư số của tổ chức chứng thực (CA).`)) return;
+  const executeSignRecord = async (record) => {
     try {
       const res = await apiRequest(`/emr/records/${record._id}/sign`, {
         method: 'PUT',
@@ -120,6 +120,19 @@ const EMRDashboardScreen = ({ navigation, route }) => {
       }
     } catch (err) {
       Alert.alert('Lỗi', err.message || 'Ký số thất bại.');
+    }
+  };
+
+  const handleSignRecord = async (record) => {
+    const confirmText = `Xác nhận ký hồ sơ bệnh án của bệnh nhân ${record.patientName}? Sau khi ký, hồ sơ bị khóa, chỉ bổ sung bằng phụ lục. Hệ thống ghi mã băm toàn vẹn SHA-256, chưa dùng chứng thư số của tổ chức chứng thực (CA).`;
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      if (!window.confirm(confirmText)) return;
+      await executeSignRecord(record);
+    } else {
+      Alert.alert('Xác nhận ký hồ sơ bệnh án', confirmText, [
+        { text: 'Hủy', style: 'cancel' },
+        { text: 'Ký khóa bệnh án', style: 'destructive', onPress: () => executeSignRecord(record) },
+      ]);
     }
   };
 
@@ -211,10 +224,22 @@ const EMRDashboardScreen = ({ navigation, route }) => {
   
   // Fetch imaging
   useEffect(() => {
-    if (selectedRecord && selectedRecord.patientId && can(localUser?.role, 'imagingStaffRead')) {
-      get(`/api/v1/imaging/patient/${selectedRecord.patientId}`)
-        .then(res => {
-          if (res && res.success) setImagingResults(res.data || []);
+    if (selectedRecord && (selectedRecord.patientId || selectedRecord.userId) && can(localUser?.role, 'imagingStaffRead')) {
+      const pid = String(selectedRecord.patientId || '');
+      const uid = String(selectedRecord.userId || (/^[a-f\d]{24}$/i.test(pid) ? pid : ''));
+      const primaryPath = /^[a-f\d]{24}$/i.test(pid)
+        ? `/api/v1/imaging/by-patient/${pid}`
+        : `/api/v1/imaging/patient/${pid}`;
+      get(primaryPath)
+        .then(async (res) => {
+          if (res && res.success && Array.isArray(res.data) && res.data.length > 0) {
+            setImagingResults(res.data);
+          } else if (uid && primaryPath !== `/api/v1/imaging/by-patient/${uid}`) {
+            const fb = await get(`/api/v1/imaging/by-patient/${uid}`).catch(() => null);
+            setImagingResults(fb && fb.success ? (fb.data || []) : []);
+          } else {
+            setImagingResults(res?.data || []);
+          }
         })
         .catch(err => console.log('Error fetching imaging:', err));
     }
@@ -277,7 +302,7 @@ const EMRDashboardScreen = ({ navigation, route }) => {
   // Số liệu banner (hồ sơ / nội trú / chưa ký) — tải nhẹ 1 lần, không ảnh hưởng nội dung tab đang mở
   const [bannerRecords, setBannerRecords] = useState([]);
   useEffect(() => {
-    if (!localUser || isPlatformAdmin(localUser)) return;
+    if (!localUser || isPlatformAdmin(localUser) || activeTab === 'records') return;
     get('/emr/records').then((res) => { if (Array.isArray(res?.data)) setBannerRecords(res.data); }).catch(() => {});
   }, [localUser?.role]);
 
@@ -364,11 +389,11 @@ const EMRDashboardScreen = ({ navigation, route }) => {
     }
   };
 
-  // Create new prescription
+  // Create new prescription (supports HTTP 422 requiresOverride clinical override flow)
   const handleCreatePrescription = async (formData) => {
     if (!selectedRecord) {
       Alert.alert('Lỗi', 'Vui lòng chọn một hồ sơ bệnh án trước!');
-      return;
+      return { ok: false };
     }
     try {
       const data = await post(`/api/patients/${selectedRecord.patientId}/prescriptions`, {
@@ -379,11 +404,22 @@ const EMRDashboardScreen = ({ navigation, route }) => {
         setPrescriptions(prev => [data.data, ...prev]);
         setIsModalVisible(false);
         Alert.alert('Thành công', 'Đã tạo đơn thuốc mới!');
-      } else {
-        Alert.alert('Lỗi', data.message || 'Không thể tạo đơn thuốc.');
+        return { ok: true };
       }
+      Alert.alert('Lỗi', data?.message || 'Không thể tạo đơn thuốc.');
+      return { ok: false };
     } catch (error) {
+      const errData = error?.data || {};
+      if (error?.status === 422 && errData?.requiresOverride) {
+        return {
+          ok: false,
+          requiresOverride: true,
+          message: errData.message || error.message,
+          safetyCheck: errData.safetyCheck || null,
+        };
+      }
       Alert.alert('Lỗi', error.message || 'Lỗi kết nối khi tạo đơn thuốc.');
+      return { ok: false };
     }
   };
 
@@ -425,6 +461,7 @@ const EMRDashboardScreen = ({ navigation, route }) => {
     isFeatureEnabled('beds') && { key: 'beds', label: 'Giường bệnh' },
     can(role, 'transfersRead') && { key: 'transfers', label: 'Chuyển viện' },
   ].filter(Boolean);
+  const allowedTabKeySet = new Set(emrTabs.map((t) => t.key));
   const allowedTabKeys = emrTabs.map((t) => t.key).join(',');
   useEffect(() => {
     // mở bằng đường dẫn tới tab vai trò không được dùng → chuyển về tab đầu tiên được phép
@@ -509,6 +546,11 @@ const EMRDashboardScreen = ({ navigation, route }) => {
                       setModalType('newRecord');
                       setIsModalVisible(true);
                     }}
+                    onOpenMedicalRecordForm={() => {
+                      navigation.navigate('MedicalRecordForm', {
+                        patientId: selectedRecord?.patientId || undefined,
+                      });
+                    }}
                     onViewRecord={(record) => {
                       setSelectedRecord(record);
                       fetchRecordDetails(record._id, record.patientId);
@@ -536,6 +578,10 @@ const EMRDashboardScreen = ({ navigation, route }) => {
                     selectedRecord={selectedRecord}
                     canCreate={can(localUser?.role, 'careCreate')}
                     onNewCare={() => {
+                      if (!selectedRecord) {
+                        Alert.alert('Chưa chọn bệnh án', 'Chọn một hồ sơ ở tab "Hồ sơ bệnh án" trước khi tạo phiếu chăm sóc.');
+                        return;
+                      }
                       setModalType('newCareSheet');
                       setIsModalVisible(true);
                     }}
@@ -544,10 +590,15 @@ const EMRDashboardScreen = ({ navigation, route }) => {
 
                 {activeTab === 'consult' && (
                   <ConsultationTab
-                    canApproveTumorBoard={['department_head', 'hospital_admin'].includes(localUser?.role)}
+                    currentUser={localUser}
+                    canApproveTumorBoard={localUser?.role === 'department_head'}
                     consultations={consultations}
                     selectedRecord={selectedRecord}
                     onNewConsult={() => {
+                      if (!selectedRecord) {
+                        Alert.alert('Chưa chọn bệnh án', 'Chọn một hồ sơ ở tab "Hồ sơ bệnh án" trước khi tạo hội chẩn.');
+                        return;
+                      }
                       setModalType('newConsultation');
                       setIsModalVisible(true);
                     }}
@@ -558,9 +609,13 @@ const EMRDashboardScreen = ({ navigation, route }) => {
                   <ConsentTab
                     consents={consents}
                     selectedRecord={selectedRecord}
-                    canSignAsDoctor={['doctor', 'department_head', 'hospital_admin'].includes(localUser?.role)}
+                    canSignAsDoctor={['doctor', 'department_head'].includes(localUser?.role)}
                     onSignConsent={handleSignConsent}
                     onNewConsent={() => {
+                      if (!selectedRecord) {
+                        Alert.alert('Chưa chọn bệnh án', 'Chọn một hồ sơ ở tab "Hồ sơ bệnh án" trước khi tạo giấy cam đoan.');
+                        return;
+                      }
                       setModalType('newConsent');
                       setIsModalVisible(true);
                     }}
@@ -814,36 +869,46 @@ const EMRDashboardScreen = ({ navigation, route }) => {
                           Chuyển nhanh dữ liệu liên quan của hồ sơ này:
                         </Text>
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                          <TouchableOpacity
-                            style={{ backgroundColor: '#EEF2FF', borderWidth: 1, borderColor: '#C7D2FE', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
-                            onPress={() => goToTab('imaging')}
-                          >
-                            <Text style={{ color: '#3730A3', fontSize: 12.5, fontWeight: '700' }}>Phim MRI & CT</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
-                            onPress={() => goToTab('care')}
-                          >
-                            <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Phiếu chăm sóc ({careSheets.length})</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
-                            onPress={() => goToTab('consult')}
-                          >
-                            <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Hội chẩn ({consultations.length})</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
-                            onPress={() => goToTab('prescriptions')}
-                          >
-                            <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Đơn thuốc ({prescriptions.length})</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
-                            onPress={() => goToTab('versions')}
-                          >
-                            <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Lịch sử ({versions.length})</Text>
-                          </TouchableOpacity>
+                          {allowedTabKeySet.has('imaging') && (
+                            <TouchableOpacity
+                              style={{ backgroundColor: '#EEF2FF', borderWidth: 1, borderColor: '#C7D2FE', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
+                              onPress={() => goToTab('imaging')}
+                            >
+                              <Text style={{ color: '#3730A3', fontSize: 12.5, fontWeight: '700' }}>Phim MRI & CT</Text>
+                            </TouchableOpacity>
+                          )}
+                          {allowedTabKeySet.has('care') && (
+                            <TouchableOpacity
+                              style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
+                              onPress={() => goToTab('care')}
+                            >
+                              <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Phiếu chăm sóc ({careSheets.length})</Text>
+                            </TouchableOpacity>
+                          )}
+                          {allowedTabKeySet.has('consult') && (
+                            <TouchableOpacity
+                              style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
+                              onPress={() => goToTab('consult')}
+                            >
+                              <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Hội chẩn ({consultations.length})</Text>
+                            </TouchableOpacity>
+                          )}
+                          {allowedTabKeySet.has('prescriptions') && (
+                            <TouchableOpacity
+                              style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
+                              onPress={() => goToTab('prescriptions')}
+                            >
+                              <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Đơn thuốc ({prescriptions.length})</Text>
+                            </TouchableOpacity>
+                          )}
+                          {allowedTabKeySet.has('versions') && (
+                            <TouchableOpacity
+                              style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#CBD5E1', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
+                              onPress={() => goToTab('versions')}
+                            >
+                              <Text style={{ color: '#334155', fontSize: 12.5, fontWeight: '700' }}>Lịch sử ({versions.length})</Text>
+                            </TouchableOpacity>
+                          )}
                           {detailRecord.userId && (
                             <TouchableOpacity
                               style={{ backgroundColor: '#ECFDF5', borderWidth: 1, borderColor: '#A7F3D0', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
@@ -854,6 +919,18 @@ const EMRDashboardScreen = ({ navigation, route }) => {
                               }}
                             >
                               <Text style={{ color: '#065F46', fontSize: 12.5, fontWeight: '700' }}>Mở trang Bệnh nhân</Text>
+                            </TouchableOpacity>
+                          )}
+                          {can(localUser?.role, 'emrCreate') && (
+                            <TouchableOpacity
+                              style={{ backgroundColor: '#F0FDFA', borderWidth: 1, borderColor: '#99F6E4', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 }}
+                              onPress={() => {
+                                const pid = detailRecord.patientId;
+                                setDetailRecord(null);
+                                navigation.navigate('MedicalRecordForm', { patientId: pid });
+                              }}
+                            >
+                              <Text style={{ color: '#0F766E', fontSize: 12.5, fontWeight: '700' }}>Biểu mẫu Bệnh án U Não</Text>
                             </TouchableOpacity>
                           )}
                         </View>
@@ -990,7 +1067,7 @@ const NurseQueueTab = ({ navigation }) => {
 
     setUpdating(true);
     try {
-      await put(`/api/v1/visits/${selectedVisit._id}/vitals`, {
+      const res = await put(`/api/v1/visits/${selectedVisit._id}/vitals`, {
         vitals: {
           pulse: pulseValue,
           bloodPressure: `${systolicValue}/${diastolicValue}`,
@@ -999,11 +1076,14 @@ const NurseQueueTab = ({ navigation }) => {
           respiratoryRate: respiratoryRateValue,
         }
       });
+      const actualStatus = res?.visit?.status || selectedVisit.status;
       Alert.alert(
         vitalAlerts.length ? "Đã lưu sinh hiệu có cảnh báo" : "Thành công",
         vitalAlerts.length
           ? `Đã lưu sinh hiệu. Báo bác sĩ phụ trách để đánh giá:\n${vitalAlerts.map((item) => `• ${item.message}`).join('\n')}`
-          : "Đã cập nhật sinh hiệu. Lượt khám chuyển sang Đang khám."
+          : actualStatus === 'đang khám'
+            ? "Đã cập nhật sinh hiệu. Lượt khám chuyển sang Đang khám."
+            : `Đã cập nhật sinh hiệu (trạng thái hiện tại: ${actualStatus}).`
       );
       setVitalsModal(false);
       fetchQueue();
@@ -1013,6 +1093,9 @@ const NurseQueueTab = ({ navigation }) => {
       setUpdating(false);
     }
   };
+
+  const TERMINAL_NURSE_STATUSES = ['hoàn tất', 'đã đóng', 'đã hủy', 'no_show'];
+  const activeVisits = visits.filter((v) => !TERMINAL_NURSE_STATUSES.includes(v.status));
 
   return (
     <View style={styles.tabContainer}>
@@ -1030,13 +1113,15 @@ const NurseQueueTab = ({ navigation }) => {
         <ActivityIndicator size="large" color={Colors.brandGreen} style={{ marginTop: 40 }} />
       ) : (
         <View style={{ gap: 12 }}>
-          {visits.length === 0 ? (
+          {activeVisits.length === 0 ? (
             <View style={styles.emptyState}>
               <Stethoscope size={36} color={Colors.secondary} style={{ marginBottom: 8 }} />
               <Text style={styles.emptyText}>Không có ca khám nào đang chờ đo sinh hiệu.</Text>
             </View>
           ) : (
-            visits.map(v => (
+            activeVisits.map(v => {
+              const isWaitingVitals = v.status === 'đang chờ';
+              return (
               <View key={v._id} style={[styles.card, { padding: 20, marginBottom: 12 }]}>
                 <View style={styles.cardHeader}>
                   <View style={{ flex: 1 }}>
@@ -1047,8 +1132,10 @@ const NurseQueueTab = ({ navigation }) => {
                       Mã y tế: {v.patientId?.profile?.medicalId || 'N/A'} • Lý do: {v.reason}
                     </Text>
                   </View>
-                  <View style={[styles.statusBadge, { backgroundColor: '#FEF3C7' }]}>
-                    <Text style={[styles.statusBadgeText, { color: '#D97706' }]}>CHỜ ĐO SINH HIỆU</Text>
+                  <View style={[styles.statusBadge, { backgroundColor: isWaitingVitals ? '#FEF3C7' : '#DBEAFE' }]}>
+                    <Text style={[styles.statusBadgeText, { color: isWaitingVitals ? '#D97706' : '#1D4ED8' }]}>
+                      {isWaitingVitals ? 'CHỜ ĐO SINH HIỆU' : String(v.status || 'ĐANG XỬ LÝ').toUpperCase()}
+                    </Text>
                   </View>
                 </View>
                 <View style={{ marginTop: 8, gap: 4 }}>
@@ -1059,10 +1146,11 @@ const NurseQueueTab = ({ navigation }) => {
                   style={[styles.primaryButton, { marginTop: 12, paddingVertical: 10, maxWidth: 160 }]} 
                   onPress={() => openVitalsModal(v)}
                 >
-                  <Text style={styles.primaryButtonText}>Nhập sinh hiệu</Text>
+                  <Text style={styles.primaryButtonText}>{isWaitingVitals ? 'Nhập sinh hiệu' : 'Cập nhật sinh hiệu'}</Text>
                 </TouchableOpacity>
               </View>
-            ))
+              );
+            })
           )}
         </View>
       )}
@@ -1204,12 +1292,9 @@ const NursePatientDetailTab = ({ patient, localUser, onBack }) => {
   const [orderPriority, setOrderPriority] = useState('Thường');
   const [orderDiagnosis, setOrderDiagnosis] = useState('');
 
-  // ── Phiếu thu viện phí (Fee Items) ──
-  const [feeItems, setFeeItems] = useState([
-    { name: 'Khám bệnh', amount: '150000' },
-  ]);
-  const [feeNewName, setFeeNewName] = useState('');
-  const [feeNewAmount, setFeeNewAmount] = useState('');
+  // ── Phiếu thu viện phí (Fee Items do máy chủ tính từ phiếu chỉ định & bảng giá) ──
+  const canCreatePendingInvoice = ['nurse', 'receptionist', 'hospital_admin'].includes(localUser?.role);
+  const [feeItems, setFeeItems] = useState([]);
   const [feeNote, setFeeNote] = useState('');
 
   const patientName = patient?.patientName || patient?.profile?.name || 'Bệnh nhân';
@@ -1243,43 +1328,44 @@ const NursePatientDetailTab = ({ patient, localUser, onBack }) => {
     setOrderServices(prev => prev.filter((_, i) => i !== idx));
   };
 
-  const addFeeItem = () => {
-    const n = feeNewName.trim();
-    const a = feeNewAmount.trim();
-    if (!n || !a) return;
-    setFeeItems(prev => [...prev, { name: n, amount: a }]);
-    setFeeNewName('');
-    setFeeNewAmount('');
-  };
-
-  const removeFeeItem = (idx) => {
-    setFeeItems(prev => prev.filter((_, i) => i !== idx));
-  };
-
   const handleConfirmFee = async () => {
-    if (feeItems.length === 0) {
-      Alert.alert('Thông báo', 'Vui lòng thêm ít nhất một dịch vụ.');
+    if (!canCreatePendingInvoice) {
+      Alert.alert('Không có quyền', 'Chỉ điều dưỡng, lễ tân hoặc quản trị viện mới được lập phiếu thu chờ thanh toán.');
+      return;
+    }
+    const vid = patient?.visitId?._id || patient?.visitId;
+    if (!vid) {
+      Alert.alert('Thiếu lượt khám', 'Phiếu thu phải gắn với một lượt khám. Vui lòng mở bệnh nhân từ Hàng chờ / Lượt khám hôm nay.');
       return;
     }
     setSubmitting(true);
     try {
-      const items = feeItems.map(i => ({ description: i.name, amount: parseFloat(i.amount) || 0 }));
-      // Use patient._id (MongoDB ObjectId) if available, else patientId
-      const pid = patient?._id || patient?.patientId;
-      const vid = patient?.visitId || undefined;
+      if (orderServices.length > 0) {
+        const orderRes = await put(`/api/v1/visits/${vid}/service-order`, {
+          services: orderServices,
+          diagnosis: orderDiagnosis || examDiagnosis || 'Chỉ định dịch vụ',
+          priority: orderPriority,
+        });
+        if (Array.isArray(orderRes?.feeItems)) {
+          setFeeItems(orderRes.feeItems.map(i => ({ name: i.description, amount: String(i.amount) })));
+        }
+      }
 
-      await post('/api/v1/invoices/pending', {
-        patientId: pid,
+      const res = await post('/api/v1/invoices/pending', {
         visitId: vid,
-        items,
-        totalAmount: totalFee,
         notes: feeNote,
       });
+
+      const inv = res?.invoice;
+      if (Array.isArray(inv?.items)) {
+        setFeeItems(inv.items.map(i => ({ name: i.description, amount: String(i.amount) })));
+      }
+      const serverTotal = inv?.totalAmount ?? 0;
 
       setInvoiceCreated(true);
       Alert.alert(
         'Xác nhận thành công',
-        `Phiếu thu viện phí của ${patientName} đã được gửi sang hàng đợi Thu Ngân.\nTổng tiền: ${totalFee.toLocaleString('vi-VN')} VNĐ`,
+        `Phiếu thu viện phí của ${patientName} đã được gửi sang hàng đợi Thu Ngân.\nTổng tiền (bảng giá bệnh viện): ${serverTotal.toLocaleString('vi-VN')} VNĐ`,
         [{ text: 'OK', onPress: () => onBack() }]
       );
     } catch (err) {
@@ -1294,7 +1380,7 @@ const NursePatientDetailTab = ({ patient, localUser, onBack }) => {
     { key: 'exam',  label: 'Khám bệnh' },
     { key: 'order', label: 'Chỉ định' },
     { key: 'fee',   label: 'Viện phí' },
-  ];
+  ].filter(t => t.key !== 'fee' || canCreatePendingInvoice);
 
   return (
     <View style={{ minHeight: 400 }}>
@@ -1537,7 +1623,7 @@ const NursePatientDetailTab = ({ patient, localUser, onBack }) => {
         )}
 
         {/* ── FEE TAB (Phiếu thu viện phí) ── */}
-        {activeForm === 'fee' && (
+        {activeForm === 'fee' && canCreatePendingInvoice && (
           <View style={{ gap: 14 }}>
             <View style={{ backgroundColor: '#fff', borderRadius: 12, padding: 16, borderWidth: 1, borderColor: '#E2E8F0' }}>
               <Text style={{ fontSize: 15, fontWeight: '700', color: Colors.brandNavy, marginBottom: 4 }}>
@@ -1552,51 +1638,30 @@ const NursePatientDetailTab = ({ patient, localUser, onBack }) => {
                 <Text style={{ color: '#374151', fontSize: 13 }}>Giới tính: {gender || 'N/A'}  •  Đối tượng: Thu phí</Text>
               </View>
 
-              <Text style={{ fontWeight: '600', color: '#374151', marginBottom: 8 }}>Danh sách dịch vụ:</Text>
+              <Text style={{ fontWeight: '600', color: '#374151', marginBottom: 8 }}>Danh sách dịch vụ theo bảng giá bệnh viện:</Text>
 
               {/* Fee items table */}
               <View style={{ borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8, overflow: 'hidden', marginBottom: 10 }}>
                 <View style={{ flexDirection: 'row', backgroundColor: '#F1F5F9', padding: 10 }}>
                   <Text style={{ flex: 3, fontWeight: '600', color: '#374151', fontSize: 13 }}>Tên dịch vụ</Text>
                   <Text style={{ flex: 2, fontWeight: '600', color: '#374151', fontSize: 13, textAlign: 'right' }}>Thành tiền (VNĐ)</Text>
-                  <Text style={{ width: 30 }}></Text>
                 </View>
-                {feeItems.map((item, idx) => (
+                {feeItems.length > 0 ? feeItems.map((item, idx) => (
                   <View key={idx} style={{ flexDirection: 'row', alignItems: 'center', padding: 10, borderTopWidth: 1, borderColor: '#F1F5F9', backgroundColor: idx % 2 === 0 ? '#fff' : '#FAFAFA' }}>
                     <Text style={{ flex: 3, color: '#374151', fontSize: 13 }}>{item.name}</Text>
                     <Text style={{ flex: 2, color: Colors.brandNavy, fontSize: 13, fontWeight: '500', textAlign: 'right' }}>
                       {parseFloat(item.amount).toLocaleString('vi-VN')}
                     </Text>
-                    <TouchableOpacity onPress={() => removeFeeItem(idx)} style={{ width: 30, alignItems: 'center' }}>
-                      <X size={16} color="#B91C1C" />
-                    </TouchableOpacity>
                   </View>
-                ))}
-              </View>
-
-              {/* Add service row */}
-              <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
-                <TextInput
-                  style={[styles.textInput, { flex: 2 }]}
-                  placeholder="Tên dịch vụ"
-                  placeholderTextColor={Colors.secondary}
-                  value={feeNewName}
-                  onChangeText={setFeeNewName}
-                />
-                <TextInput
-                  style={[styles.textInput, { flex: 1 }]}
-                  placeholder="Số tiền"
-                  placeholderTextColor={Colors.secondary}
-                  keyboardType="numeric"
-                  value={feeNewAmount}
-                  onChangeText={setFeeNewAmount}
-                />
-                <TouchableOpacity
-                  onPress={addFeeItem}
-                  style={{ backgroundColor: '#047857', borderRadius: 8, paddingHorizontal: 12, justifyContent: 'center' }}
-                >
-                  <Text style={{ color: '#fff', fontWeight: '700', fontSize: 16 }}>+</Text>
-                </TouchableOpacity>
+                )) : (
+                  <View style={{ padding: 12, borderTopWidth: 1, borderColor: '#F1F5F9' }}>
+                    <Text style={{ color: '#64748B', fontSize: 12 }}>
+                      {orderServices.length > 0
+                        ? `Sẽ tính tự động từ ${orderServices.length} dịch vụ ở tab Chỉ định khi gửi sang Thu Ngân.`
+                        : 'Hoàn tất tab Chỉ định hoặc gửi phiếu thu để máy chủ áp bảng giá bệnh viện.'}
+                    </Text>
+                  </View>
+                )}
               </View>
 
               <View style={{ marginBottom: 12 }}>
@@ -1665,7 +1730,7 @@ const NursePatientDetailTab = ({ patient, localUser, onBack }) => {
 };
 
 // Tab Components
-const RecordsTab = ({ records, searchQuery, onSearch, onNewRecord, onViewRecord, onRefresh, onSign, onAddendum, canCreate, canSign, canAddendum }) => {
+const RecordsTab = ({ records, searchQuery, onSearch, onNewRecord, onOpenMedicalRecordForm, onViewRecord, onRefresh, onSign, onAddendum, canCreate, canSign, canAddendum }) => {
 
   return (
     <View style={styles.tabContainer}>
@@ -1678,6 +1743,14 @@ const RecordsTab = ({ records, searchQuery, onSearch, onNewRecord, onViewRecord,
           <TouchableOpacity style={styles.refreshButton} onPress={onRefresh}>
             <RefreshCw size={14} color="#64748B" />
           </TouchableOpacity>
+          {canCreate && onOpenMedicalRecordForm && (
+            <TouchableOpacity
+              style={[styles.refreshButton, { paddingHorizontal: 12, borderColor: '#99F6E4', backgroundColor: '#F0FDFA' }]}
+              onPress={onOpenMedicalRecordForm}
+            >
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#0F766E' }}>Mẫu Bệnh án U Não</Text>
+            </TouchableOpacity>
+          )}
           {canCreate && (
             <TouchableOpacity style={styles.actionButton} onPress={onNewRecord}>
               <Text style={styles.actionButtonText}>+ Thêm mới</Text>
@@ -1796,7 +1869,7 @@ const CareTab = ({ careSheets, selectedRecord, onNewCare, canCreate }) => (
         <FileText size={18} color={Colors.brandGreen} />
         <Text style={styles.tabTitle}>Phiếu chăm sóc Điều dưỡng</Text>
       </View>
-      {canCreate && (
+      {canCreate && selectedRecord && (
         <TouchableOpacity style={styles.actionButton} onPress={onNewCare}>
           <Text style={styles.actionButtonText}>+ Thêm phiếu</Text>
         </TouchableOpacity>
@@ -1876,7 +1949,7 @@ const CareTab = ({ careSheets, selectedRecord, onNewCare, canCreate }) => (
                 )}
 
                 {/* Pupil Reflex */}
-                {cs.pupils && (cs.pupils.leftSize || cs.pupils.rightSize) && (
+                {Boolean(cs.pupils && (cs.pupils.leftSize || cs.pupils.rightSize)) ? (
                   <View style={{ backgroundColor: '#F8FAFC', borderRadius: 8, padding: 8, marginBottom: 8 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
                       <Eye size={13} color='#6366F1' />
@@ -1886,12 +1959,12 @@ const CareTab = ({ careSheets, selectedRecord, onNewCare, canCreate }) => (
                       <Text style={{ fontSize: 11, color: '#475569' }}>Trái: {cs.pupils.leftSize}mm ({cs.pupils.leftLightReflex})</Text>
                       <Text style={{ fontSize: 11, color: '#475569' }}>Phải: {cs.pupils.rightSize}mm ({cs.pupils.rightLightReflex})</Text>
                     </View>
-                    {cs.pupils.shape && <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>Hình dạng: {cs.pupils.shape}</Text>}
+                    {Boolean(cs.pupils.shape) ? <Text style={{ fontSize: 11, color: '#64748B', marginTop: 2 }}>Hình dạng: {cs.pupils.shape}</Text> : null}
                   </View>
-                )}
+                ) : null}
 
                 {/* Surgical Drainage */}
-                {cs.surgicalDrainage && cs.surgicalDrainage.site && (
+                {Boolean(cs.surgicalDrainage && cs.surgicalDrainage.site) ? (
                   <View style={{ backgroundColor: '#FFFBEB', borderRadius: 8, padding: 8, marginBottom: 8 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
                       <Droplets size={13} color='#D97706' />
@@ -1899,9 +1972,9 @@ const CareTab = ({ careSheets, selectedRecord, onNewCare, canCreate }) => (
                     </View>
                     <Text style={{ fontSize: 11, color: '#78350F' }}>Vị trí: {cs.surgicalDrainage.site}</Text>
                     <Text style={{ fontSize: 11, color: '#78350F' }}>Thể tích: {cs.surgicalDrainage.volume} ml • Màu: {cs.surgicalDrainage.color}</Text>
-                    {cs.surgicalDrainage.condition && <Text style={{ fontSize: 11, color: '#78350F' }}>Chân dẫn lưu: {cs.surgicalDrainage.condition}</Text>}
+                    {Boolean(cs.surgicalDrainage.condition) ? <Text style={{ fontSize: 11, color: '#78350F' }}>Chân dẫn lưu: {cs.surgicalDrainage.condition}</Text> : null}
                   </View>
-                )}
+                ) : null}
 
                 {/* Fluid Infusions */}
                 {cs.fluidInfusions && cs.fluidInfusions.length > 0 && (
@@ -1928,9 +2001,71 @@ const CareTab = ({ careSheets, selectedRecord, onNewCare, canCreate }) => (
   </View>
 );
 
-const ConsultationTab = ({ canApproveTumorBoard, consultations, selectedRecord, onNewConsult }) => {
+const MDT_ROLE_BADGE = {
+  department_head: { label: 'Trưởng khoa (Chủ tọa)', color: '#7C3AED', bg: '#F3E8FF' },
+  radiologist: { label: 'Bác sĩ CĐHA (MRI/CT)', color: '#0F766E', bg: '#CCFBF1' },
+  doctor: { label: 'Bác sĩ Lâm sàng', color: '#0369A1', bg: '#E0F2FE' },
+};
+
+const MDT_STANCE_OPTIONS = [
+  { key: 'agree', label: 'Đồng ý', color: '#166534', bg: '#DCFCE7' },
+  { key: 'suggest_change', label: 'Đề xuất chỉnh', color: '#92400E', bg: '#FEF3C7' },
+  { key: 'disagree', label: 'Phản biện', color: '#991B1B', bg: '#FEE2E2' },
+  { key: 'note', label: 'Ghi chú chuyên môn', color: '#334155', bg: '#F1F5F9' },
+];
+
+const ConsultationTab = ({ currentUser, canApproveTumorBoard, consultations, selectedRecord, onNewConsult }) => {
   const [approvingId, setApprovingId] = useState(null);
   const [approvedMap, setApprovedMap] = useState({});
+  const [consultOverrides, setConsultOverrides] = useState({});
+  const [draftMessages, setDraftMessages] = useState({});
+  const [draftStance, setDraftStance] = useState({});
+  const [sendingId, setSendingId] = useState(null);
+  const [votingId, setVotingId] = useState(null);
+
+  const canParticipateMdt = ['doctor', 'radiologist', 'department_head'].includes(currentUser?.role);
+  const myUserId = String(currentUser?._id || currentUser?.id || '');
+  const myRoleMeta = MDT_ROLE_BADGE[currentUser?.role] || MDT_ROLE_BADGE.doctor;
+
+  const handleSendDiscussion = async (cId) => {
+    const message = String(draftMessages[cId] || '').trim();
+    if (message.length < 2) {
+      if (Platform.OS === 'web') alert('Vui lòng nhập nội dung thảo luận (tối thiểu 2 ký tự).');
+      else Alert.alert('Thiếu nội dung', 'Vui lòng nhập nội dung thảo luận (tối thiểu 2 ký tự).');
+      return;
+    }
+    setSendingId(cId);
+    try {
+      const res = await post(`/emr/consultations/${cId}/discussions`, {
+        message,
+        stance: draftStance[cId] || 'note',
+      });
+      if (res?.data) {
+        setConsultOverrides((prev) => ({ ...prev, [cId]: res.data }));
+        setDraftMessages((prev) => ({ ...prev, [cId]: '' }));
+      }
+    } catch (err) {
+      if (Platform.OS === 'web') alert(err?.message || 'Không thể gửi ý kiến thảo luận.');
+      else Alert.alert('Lỗi', err?.message || 'Không thể gửi ý kiến thảo luận.');
+    } finally {
+      setSendingId(null);
+    }
+  };
+
+  const handleVote = async (cId, decision) => {
+    setVotingId(`${cId}:${decision}`);
+    try {
+      const res = await post(`/emr/consultations/${cId}/vote`, { decision });
+      if (res?.data) {
+        setConsultOverrides((prev) => ({ ...prev, [cId]: res.data }));
+      }
+    } catch (err) {
+      if (Platform.OS === 'web') alert(err?.message || 'Không thể ghi nhận phiếu biểu quyết.');
+      else Alert.alert('Lỗi', err?.message || 'Không thể ghi nhận phiếu biểu quyết.');
+    } finally {
+      setVotingId(null);
+    }
+  };
 
   const handleApproveTumorBoard = async (consult) => {
     const cId = consult._id || consult.id;
@@ -1943,6 +2078,7 @@ const ConsultationTab = ({ canApproveTumorBoard, consultations, selectedRecord, 
       });
       if (res?.data) {
         setApprovedMap((prev) => ({ ...prev, [cId]: res.data.tumorBoardDetails }));
+        setConsultOverrides((prev) => ({ ...prev, [cId]: res.data }));
         if (Platform.OS === 'web') {
           alert(res.message || 'Trưởng khoa đã phê duyệt phác đồ Hội đồng U não & kích hoạt lịch chụp MRI hậu phẫu <= 72h.');
         } else {
@@ -1964,9 +2100,11 @@ const ConsultationTab = ({ canApproveTumorBoard, consultations, selectedRecord, 
           <Brain size={18} color={Colors.brandGreen} />
           <Text style={styles.tabTitle}>Hội chẩn Đa chuyên khoa Ung thư Não (Tumor Board — MTB)</Text>
         </View>
-        <TouchableOpacity style={styles.actionButton} onPress={onNewConsult}>
-          <Text style={styles.actionButtonText}>+ Tạo hội chẩn</Text>
-        </TouchableOpacity>
+        {selectedRecord && (
+          <TouchableOpacity style={styles.actionButton} onPress={onNewConsult}>
+            <Text style={styles.actionButtonText}>+ Tạo hội chẩn</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       {!selectedRecord ? (
@@ -1976,23 +2114,40 @@ const ConsultationTab = ({ canApproveTumorBoard, consultations, selectedRecord, 
         </View>
       ) : (
         <View style={styles.listContainer}>
+          {/* CDSS Tham khảo phác đồ điều trị chuẩn NCCN / EANO ngay tại phòng Hội chẩn */}
+          <TumorTreatmentGuidelineCard
+            detectedTumor={consultations?.[0]?.diagnosis || selectedRecord?.diagnosis || selectedRecord?.primaryDiagnosis}
+            patientContext={{
+              age: selectedRecord?.age || selectedRecord?.patientAge,
+              allergies: selectedRecord?.allergies || selectedRecord?.allergyHistory,
+            }}
+          />
           {consultations.length === 0 ? (
             <View style={styles.emptyState}>
               <Inbox size={32} color={Colors.secondary} style={{ marginBottom: 8 }} />
               <Text style={styles.emptyText}>Chưa có biên bản hội chẩn nào</Text>
             </View>
           ) : (
-            consultations.map(c => {
-              const cId = c._id || c.id;
+            consultations.map(rawC => {
+              const cId = rawC._id || rawC.id;
+              const c = consultOverrides[cId] || rawC;
               const tb = approvedMap[cId] || c.tumorBoardDetails || {};
               const isApproved = Boolean(tb.isLocked || tb.chairApprovedAt);
+              const discussions = Array.isArray(c.discussions) ? c.discussions : [];
+              const votes = Array.isArray(c.votes) ? c.votes : [];
+              const approveCount = votes.filter((v) => v.decision === 'approve').length;
+              const modifyCount = votes.filter((v) => v.decision === 'modify').length;
+              const rejectCount = votes.filter((v) => v.decision === 'reject').length;
+              const myVote = votes.find((v) => String(v.doctorId) === myUserId)?.decision || null;
+              const curStance = draftStance[cId] || 'note';
+
               return (
                 <View key={cId} style={styles.itemCard}>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                     <Text style={styles.itemTitle}>{`Hội chẩn ${new Date(c.meetingDate).toLocaleDateString('vi-VN')}`}</Text>
                     <View style={{ backgroundColor: isApproved ? '#DCFCE7' : '#FEF3C7', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 }}>
                       <Text style={{ fontSize: 11, fontWeight: '800', color: isApproved ? '#166534' : '#92400E' }}>
-                        {isApproved ? `✓ Đã duyệt bởi Chủ tọa (${tb.chairApprovedByName || 'Trưởng khoa'})` : '⏳ Chờ Trưởng khoa (MTB Chair) phê duyệt'}
+                        {isApproved ? `Đã duyệt bởi Chủ tọa (${tb.chairApprovedByName || 'Trưởng khoa'})` : 'Đang thảo luận — Chờ Trưởng khoa duyệt'}
                       </Text>
                     </View>
                   </View>
@@ -2002,12 +2157,156 @@ const ConsultationTab = ({ canApproveTumorBoard, consultations, selectedRecord, 
                       {new Date(c.meetingDate).toLocaleDateString('vi-VN')}
                     </Text>
                   </View>
-                  <Text style={styles.itemDescription}>Tham gia: {c.participants?.join(', ')}</Text>
-                  <Text style={styles.itemDescription}>Kết luận: {c.treatmentConclusion}</Text>
+                  <Text style={styles.itemDescription}>Thành viên hội đồng: {c.participants?.join(', ')}</Text>
+                  <Text style={styles.itemDescription}>Chẩn đoán: {c.diagnosis}</Text>
+                  <Text style={styles.itemDescription}>Kết luận đề xuất: {c.treatmentConclusion}</Text>
+
+                  {/* Biểu quyết đồng thuận Hội đồng Đa chuyên khoa */}
+                  <View style={{ marginTop: 12, padding: 10, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8 }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A' }}>
+                        Biểu quyết đồng thuận Hội đồng ({votes.length} phiếu)
+                      </Text>
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }}>
+                        Đồng thuận: {approveCount} • Đề xuất chỉnh: {modifyCount} • Phản biện: {rejectCount}
+                      </Text>
+                    </View>
+                    {canParticipateMdt && !isApproved && (
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                        {[
+                          { key: 'approve', label: 'Đồng thuận', activeBg: '#166534', activeText: '#FFFFFF', bg: '#DCFCE7', text: '#166534' },
+                          { key: 'modify', label: 'Đề xuất điều chỉnh', activeBg: '#B45309', activeText: '#FFFFFF', bg: '#FEF3C7', text: '#92400E' },
+                          { key: 'reject', label: 'Phản biện', activeBg: '#991B1B', activeText: '#FFFFFF', bg: '#FEE2E2', text: '#991B1B' },
+                        ].map((opt) => {
+                          const selected = myVote === opt.key;
+                          const busy = votingId === `${cId}:${opt.key}`;
+                          return (
+                            <TouchableOpacity
+                              key={opt.key}
+                              onPress={() => handleVote(cId, opt.key)}
+                              disabled={Boolean(votingId)}
+                              style={{
+                                backgroundColor: selected ? opt.activeBg : opt.bg,
+                                paddingHorizontal: 12,
+                                paddingVertical: 6,
+                                borderRadius: 6,
+                                borderWidth: 1,
+                                borderColor: selected ? opt.activeBg : 'transparent',
+                              }}
+                            >
+                              <Text style={{ fontSize: 11, fontWeight: '800', color: selected ? opt.activeText : opt.text }}>
+                                {busy ? 'Đang gửi...' : `${selected ? '✓ ' : ''}${opt.label}`}
+                              </Text>
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+                    )}
+                  </View>
+
+                    {/* Luồng thảo luận giữa các bác sĩ hội đồng (gắn tự động theo vai trò thật) */}
+                  <View style={{ marginTop: 12, padding: 10, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 8 }}>
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A', marginBottom: 8 }}>
+                      Thảo luận chuyên môn Hội đồng ({discussions.length} ý kiến)
+                    </Text>
+                    {discussions.length === 0 ? (
+                      <Text style={{ fontSize: 12, color: '#64748B', fontStyle: 'italic', marginBottom: 8 }}>
+                        Chưa có ý kiến trao đổi giữa các bác sĩ. Hãy gửi nhận định chuyên môn của bạn bên dưới.
+                      </Text>
+                    ) : (
+                      <View style={{ gap: 8, marginBottom: 10 }}>
+                        {discussions.map((d, dIdx) => {
+                          const roleMeta = MDT_ROLE_BADGE[d.authorRole] || MDT_ROLE_BADGE.doctor;
+                          const stanceMeta = MDT_STANCE_OPTIONS.find((s) => s.key === d.stance) || MDT_STANCE_OPTIONS[3];
+                          return (
+                            <View key={d._id || dIdx} style={{ padding: 8, backgroundColor: '#F8FAFC', borderRadius: 6, borderLeftWidth: 3, borderLeftColor: roleMeta.color }}>
+                              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                                <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A' }}>{d.authorName}</Text>
+                                <View style={{ backgroundColor: roleMeta.bg, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                                  <Text style={{ fontSize: 10, fontWeight: '700', color: roleMeta.color }}>{roleMeta.label}</Text>
+                                </View>
+                                <View style={{ backgroundColor: stanceMeta.bg, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                                  <Text style={{ fontSize: 10, fontWeight: '700', color: stanceMeta.color }}>{stanceMeta.label}</Text>
+                                </View>
+                                {d.createdAt && (
+                                  <Text style={{ fontSize: 10, color: '#64748B' }}>
+                                    {new Date(d.createdAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })}
+                                  </Text>
+                                )}
+                              </View>
+                              <Text style={{ fontSize: 12, color: '#1E293B', lineHeight: 18 }}>{d.message}</Text>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    )}
+
+                    {canParticipateMdt && !isApproved ? (
+                      <View style={{ gap: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingTop: 8 }}>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                          <View style={{ backgroundColor: myRoleMeta.bg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999 }}>
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: myRoleMeta.color }}>Vai trò của bạn: {myRoleMeta.label}</Text>
+                          </View>
+                          {MDT_STANCE_OPTIONS.map((st) => {
+                            const active = curStance === st.key;
+                            return (
+                              <TouchableOpacity
+                                key={st.key}
+                                onPress={() => setDraftStance((prev) => ({ ...prev, [cId]: st.key }))}
+                                style={{
+                                  backgroundColor: active ? st.color : st.bg,
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 4,
+                                  borderRadius: 6,
+                                }}
+                              >
+                                <Text style={{ fontSize: 10, fontWeight: '700', color: active ? '#FFFFFF' : st.color }}>{st.label}</Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                        <View style={{ flexDirection: 'row', gap: 8, alignItems: 'flex-end' }}>
+                          <TextInput
+                            style={{
+                              flex: 1,
+                              borderWidth: 1,
+                              borderColor: '#CBD5E1',
+                              borderRadius: 6,
+                              paddingHorizontal: 10,
+                              paddingVertical: 8,
+                              fontSize: 12,
+                              color: '#0F172A',
+                              backgroundColor: '#FFFFFF',
+                              minHeight: 40,
+                            }}
+                            multiline
+                            value={draftMessages[cId] || ''}
+                            onChangeText={(txt) => setDraftMessages((prev) => ({ ...prev, [cId]: txt }))}
+                            placeholder="Nhập ý kiến thảo luận chuyên khoa (VD: Đề xuất vi phẫu có định vị thần kinh + xạ trị bổ trợ Stupp)..."
+                            placeholderTextColor="#94A3B8"
+                          />
+                          <TouchableOpacity
+                            onPress={() => handleSendDiscussion(cId)}
+                            disabled={sendingId === cId}
+                            style={{ backgroundColor: '#0369A1', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 6 }}
+                          >
+                            <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>
+                              {sendingId === cId ? 'Đang gửi...' : 'Gửi ý kiến'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ) : isApproved ? (
+                      <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic' }}>
+                        Biên bản hội đồng đã được Chủ tọa phê duyệt & khóa — chỉ xem lịch sử thảo luận.
+                      </Text>
+                    ) : null}
+                  </View>
+
                   {tb.postOpMriDueAt && (
                     <View style={{ backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', borderRadius: 6, padding: 8, marginTop: 8 }}>
                       <Text style={{ fontSize: 11, fontWeight: '700', color: '#1E40AF' }}>
-                        🔬 Đã kích hoạt tự động Y lệnh chụp MRI Hậu phẫu sớm ≤ 72h (Đánh giá tồn dư u EOR): Hạn chụp trước {new Date(tb.postOpMriDueAt).toLocaleString('vi-VN')}
+                        Đã kích hoạt tự động Y lệnh chụp MRI Hậu phẫu sớm ≤ 72h (Đánh giá tồn dư u EOR): Hạn chụp trước {new Date(tb.postOpMriDueAt).toLocaleString('vi-VN')}
                       </Text>
                     </View>
                   )}
@@ -2039,9 +2338,11 @@ const ConsentTab = ({ consents, selectedRecord, onNewConsent, canSignAsDoctor, o
         <PenTool size={18} color={Colors.brandGreen} />
         <Text style={styles.tabTitle}>Giấy cam đoan</Text>
       </View>
-      <TouchableOpacity style={styles.actionButton} onPress={onNewConsent}>
-        <Text style={styles.actionButtonText}>+ Tạo giấy cam đoan</Text>
-      </TouchableOpacity>
+      {selectedRecord && (
+        <TouchableOpacity style={styles.actionButton} onPress={onNewConsent}>
+          <Text style={styles.actionButtonText}>+ Tạo giấy cam đoan</Text>
+        </TouchableOpacity>
+      )}
     </View>
 
     {!selectedRecord ? (
@@ -2090,9 +2391,11 @@ const PrescriptionTab = ({ prescriptions, availableDrugs, selectedRecord, onNewP
         <Pill size={18} color={Colors.brandGreen} />
         <Text style={styles.tabTitle}>Kê đơn thuốc</Text>
       </View>
-      <TouchableOpacity style={styles.actionButton} onPress={onNewPrescription}>
-        <Text style={styles.actionButtonText}>+ Thêm đơn thuốc</Text>
-      </TouchableOpacity>
+      {selectedRecord && (
+        <TouchableOpacity style={styles.actionButton} onPress={onNewPrescription}>
+          <Text style={styles.actionButtonText}>+ Thêm đơn thuốc</Text>
+        </TouchableOpacity>
+      )}
     </View>
 
     {!selectedRecord ? (
@@ -2294,7 +2597,7 @@ const ImagingTab = ({ imagingResults, selectedRecord, navigation }) => {
                         e.stopPropagation?.();
                         const url = item.dicomZipUrl.startsWith('http') ? item.dicomZipUrl : `${Config.API_URL}${item.dicomZipUrl}`;
                         if (Platform.OS === 'web') {
-                          window.open(url, '_blank');
+                          window.open(url, '_blank', 'noopener,noreferrer');
                         } else {
                           Alert.alert('Tải phim DICOM', `Mở liên kết tải: ${url}`);
                         }
@@ -2693,11 +2996,9 @@ const NewCareSheetForm = ({ onClose, onSubmit }) => {
             <View key={idx} style={{ marginBottom: 12, borderBottomWidth: idx < fluidInfusions.length - 1 ? 1 : 0, borderBottomColor: '#BFDBFE', paddingBottom: 12 }}>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
                 <Text style={{ fontSize: 12, fontWeight: '700', color: '#1E3A8A' }}>Chai #{idx + 1}</Text>
-                {fluidInfusions.length > 1 && (
-                  <TouchableOpacity onPress={() => removeFluidRow(idx)}>
-                    <X size={14} color='#DC2626' />
-                  </TouchableOpacity>
-                )}
+                <TouchableOpacity onPress={() => removeFluidRow(idx)}>
+                  <X size={14} color='#DC2626' />
+                </TouchableOpacity>
               </View>
               <FormField label="Tên dịch / Thuốc" placeholder="Mannitol 20%, NaCl 0.9%, Ringer..." value={inf.fluidName} onChangeText={v => updateFluid(idx, 'fluidName', v)} />
               <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -2888,22 +3189,58 @@ const NewConsentForm = ({ onClose, onSubmit }) => {
   );
 };
 
+const EMR_OVERRIDE_CATEGORIES = [
+  { id: 'BENEFIT_EXCEEDS_RISK', label: 'Lợi ích > Nguy cơ lâm sàng' },
+  { id: 'ACUTE_EMERGENCY', label: 'Cấp cứu tối khẩn cấp' },
+  { id: 'TOLERATED_PREVIOUSLY', label: 'Đã dung nạp tốt trước đó' },
+  { id: 'ALTERNATIVE_UNAVAILABLE', label: 'Không có thuốc thay thế' },
+  { id: 'SPECIALIST_CONSULTED', label: 'Đã hội chẩn chuyên khoa' },
+  { id: 'CLOSE_MONITORING_PLANNED', label: 'Theo dõi sát sau 48h' },
+  { id: 'PATIENT_INFORMED_CONSENT', label: 'BN/Gia đình đã cam kết' },
+  { id: 'OTHER', label: 'Lý do chuyên môn khác' },
+];
+
 const NewPrescriptionForm = ({ onClose, onSubmit, availableDrugs }) => {
   const [formData, setFormData] = useState({
     diagnosis: '',
     note: '',
   });
   const [drugs, setDrugs] = useState([{ drugId: '', name: '', quantity: '', unit: '', usage: '' }]);
+  const [submitting, setSubmitting] = useState(false);
+  const [safetyWarning, setSafetyWarning] = useState(null);
+  const [overrideCategory, setOverrideCategory] = useState('BENEFIT_EXCEEDS_RISK');
+  const [overrideReason, setOverrideReason] = useState('');
 
-  const handleSubmit = () => {
-    if (!formData.diagnosis || drugs.some(d => !d.name || !d.quantity)) {
-      Alert.alert('Lỗi', 'Vui lòng nhập chẩn đoán và thông tin thuốc (tên, số lượng).');
+  const handleSubmit = async () => {
+    if (!formData.diagnosis || drugs.some(d => !d.name || !d.quantity || !(Number(d.quantity) > 0))) {
+      Alert.alert('Lỗi', 'Vui lòng nhập chẩn đoán và thông tin thuốc (tên, số lượng > 0).');
       return;
     }
-    onSubmit({
-      ...formData,
-      drugs: drugs.map(d => ({ ...d, quantity: Number(d.quantity) }))
-    });
+    if (safetyWarning) {
+      const cleanOver = overrideReason.trim();
+      const isRep = /(.)\1{4,}/.test(cleanOver);
+      const words = cleanOver.split(/\s+/).filter((w) => w.length > 1);
+      if (cleanOver.length < 15 || isRep || words.length < 3) {
+        Alert.alert('Thiếu giải trình lâm sàng', 'Vui lòng nhập giải trình chuyên môn hợp lệ (tối thiểu 15 ký tự, 3 từ trở lên, không lặp ký tự vô nghĩa).');
+        return;
+      }
+    }
+    setSubmitting(true);
+    try {
+      const res = await onSubmit({
+        ...formData,
+        drugs: drugs.map(d => ({ ...d, quantity: Number(d.quantity) })),
+        ...(safetyWarning ? { overrideCategory, overrideReason: overrideReason.trim() } : {}),
+      });
+      if (res?.requiresOverride) {
+        setSafetyWarning({
+          message: res.message || 'Đơn thuốc có cảnh báo tương tác / chống chỉ định nghiêm trọng.',
+          warnings: res.safetyCheck?.warnings || [],
+        });
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const updateDrug = (index, field, value) => {
@@ -2913,7 +3250,7 @@ const NewPrescriptionForm = ({ onClose, onSubmit, availableDrugs }) => {
        const selected = availableDrugs.find(ad => ad._id === value);
        if (selected) {
          newDrugs[index].name = selected.name;
-         newDrugs[index].unit = selected.unit || 'Viên';
+         newDrugs[index].unit = selected.stock?.unit || selected.unit || 'Viên';
        }
     }
     setDrugs(newDrugs);
@@ -2963,10 +3300,53 @@ const NewPrescriptionForm = ({ onClose, onSubmit, availableDrugs }) => {
         </TouchableOpacity>
         
         <FormField label="Ghi chú" placeholder="Ghi chú thêm..." value={formData.note} onChangeText={t => setFormData({...formData, note: t})} />
+
+        {safetyWarning && (
+          <View style={{ marginTop: 10, padding: 12, backgroundColor: '#FEF2F2', borderRadius: 10, borderWidth: 1, borderColor: '#EF4444' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+              <AlertTriangle size={15} color="#DC2626" />
+              <Text style={{ fontSize: 12, fontWeight: '800', color: '#B91C1C', flex: 1 }}>
+                CẢNH BÁO AN TOÀN DƯỢC — CẦN XÁC NHẬN GHI ĐÈ
+              </Text>
+            </View>
+            <Text style={{ fontSize: 12, color: '#7F1D1D', marginBottom: 6 }}>{safetyWarning.message}</Text>
+            {Array.isArray(safetyWarning.warnings) && safetyWarning.warnings.map((w, idx) => (
+              <Text key={idx} style={{ fontSize: 11, color: '#991B1B', marginBottom: 3 }}>
+                • [{w.severity || 'HIGH'}] {w.message || w.description || w.drugName}
+              </Text>
+            ))}
+            <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155', marginTop: 6, marginBottom: 4 }}>Nhóm lý do lâm sàng *</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+              {EMR_OVERRIDE_CATEGORIES.map((cat) => (
+                <TouchableOpacity
+                  key={cat.id}
+                  onPress={() => setOverrideCategory(cat.id)}
+                  style={{
+                    paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#DC2626',
+                    backgroundColor: overrideCategory === cat.id ? '#DC2626' : '#FFFFFF',
+                  }}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: '700', color: overrideCategory === cat.id ? '#FFFFFF' : '#DC2626' }}>
+                    {cat.label}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <FormField
+              label="Giải trình chuyên môn (tối thiểu 15 ký tự, 3 từ) *"
+              placeholder="VD: Đã hội chẩn chuyên khoa và lập kế hoạch theo dõi sát..."
+              multiline
+              value={overrideReason}
+              onChangeText={setOverrideReason}
+            />
+          </View>
+        )}
       </ScrollView>
       <View style={styles.modalFooter}>
         <TouchableOpacity style={styles.cancelButton} onPress={onClose}><Text style={styles.cancelButtonText}>Hủy</Text></TouchableOpacity>
-        <TouchableOpacity style={styles.primaryButton} onPress={handleSubmit}><Text style={styles.primaryButtonText}>Lưu đơn thuốc</Text></TouchableOpacity>
+        <TouchableOpacity style={[styles.primaryButton, submitting && { opacity: 0.6 }]} onPress={handleSubmit} disabled={submitting}>
+          <Text style={styles.primaryButtonText}>{submitting ? 'Đang lưu...' : safetyWarning ? 'Xác nhận ghi đè & Lưu đơn' : 'Lưu đơn thuốc'}</Text>
+        </TouchableOpacity>
       </View>
     </View>
   );

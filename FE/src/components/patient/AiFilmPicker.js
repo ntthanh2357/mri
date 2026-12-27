@@ -8,8 +8,9 @@ import PageHeroBanner from '../PageHeroBanner';
 import FadeIn from '../FadeIn';
 import { useImagingHistory } from '../../controllers/useImagingHistory';
 import { useLoop } from '../../controllers/useMotion';
+import { assetUrl } from '../../utils/recordShare';
 
-const fullUri = (path) => (path.startsWith('http') ? path : `${Config.API_URL}${path}`);
+const fullUri = (path) => assetUrl(path, Config.API_URL);
 const formatDate = (iso) =>
   iso ? new Date(iso).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '';
 
@@ -51,8 +52,16 @@ const AiFilmPicker = ({ navigation, isDesktop }) => {
   const { results, loading, error, refresh } = useImagingHistory();
   const pulse = useLoop(3600);
 
-  const pick = (item) =>
-    navigation.replace('AIAnalysis', { imageUrl: item.images[0], resultId: item._id, activeRoute: 'AIAnalysis' });
+  const pick = (item) => {
+    const firstImg = (Array.isArray(item.images) && item.images[0]) || item.representativeSliceUrl || '';
+    navigation.replace('AIAnalysis', {
+      imageUrl: firstImg,
+      images: Array.isArray(item.images) && item.images.length > 0 ? item.images : (firstImg ? [firstImg] : []),
+      resultId: item._id,
+      aiReportData: item.aiReport || null,
+      activeRoute: 'AIAnalysis',
+    });
+  };
 
   return (
     <ScrollView contentContainerStyle={[styles.page, isDesktop && styles.pageDesktop]}>
@@ -84,7 +93,8 @@ const AiFilmPicker = ({ navigation, isDesktop }) => {
         ) : (
           <View style={[styles.list, isDesktop && styles.listDesktop]}>
             {results.map((item, i) => {
-              const hasImage = Array.isArray(item.images) && item.images.length > 0;
+              const firstImg = (Array.isArray(item.images) && item.images[0]) || item.representativeSliceUrl || '';
+              const hasImage = Boolean(firstImg);
               return (
                 <FadeIn key={item._id} delay={150 + i * 80} style={isDesktop ? styles.cell : null}>
                   <PressableScale
@@ -96,7 +106,7 @@ const AiFilmPicker = ({ navigation, isDesktop }) => {
                   >
                     <View style={styles.thumb}>
                       {hasImage ? (
-                        <Image source={{ uri: fullUri(item.images[0]) }} style={styles.thumbImg} resizeMode="cover" accessible={false} />
+                        <Image source={{ uri: fullUri(firstImg) }} style={styles.thumbImg} resizeMode="cover" accessible={false} />
                       ) : (
                         <Feather name="image" size={22} color="#64748B" />
                       )}

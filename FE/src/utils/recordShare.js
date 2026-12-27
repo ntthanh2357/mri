@@ -125,7 +125,14 @@ export const parseShareQr = (text) => {
   return SHARE_LINK_RE.exec(raw)?.[1] || null;
 };
 
-const STAFF_ROLE_LABELS = { doctor: 'Bác sĩ', nurse: 'Điều dưỡng', receptionist: 'Lễ tân', technician: 'Kỹ thuật viên' };
+const STAFF_ROLE_LABELS = {
+  doctor: 'Bác sĩ',
+  department_head: 'Trưởng khoa',
+  radiologist: 'Bác sĩ CĐHA',
+  nurse: 'Điều dưỡng',
+  receptionist: 'Lễ tân',
+  technician: 'Kỹ thuật viên',
+};
 /** Vai trò (do hệ thống ghi, nhân viên không tự sửa được) của người đã mở bệnh án bằng cách quét mã trong app. */
 export const staffRoleLabel = (role) => STAFF_ROLE_LABELS[role] || 'Nhân viên y tế';
 

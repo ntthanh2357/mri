@@ -1,12 +1,22 @@
-import React, { useRef } from 'react';
+import React, { useRef, useEffect } from 'react';
 import {
-  View, Text, Image, ScrollView, SafeAreaView, TouchableOpacity, StyleSheet,
-  useWindowDimensions, Linking, Platform,
+  View,
+  Text,
+  Image,
+  ScrollView,
+  TouchableOpacity,
+  StyleSheet,
+  useWindowDimensions,
+  Linking,
+  Platform,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { FileText, Sparkles, LifeBuoy, ArrowRight } from 'lucide-react';
 import { LandingNav, HeroIntro, LandingBody, LANDING_IMAGES } from '../components/landing/LandingSections';
 import { Reveal, FloatingOrb } from '../components/ui/Motion';
 import { SUPPORT_HOTLINE, SUPPORT_HOURS_SHORT } from '../constants/supportContact';
+import { get, getToken } from '../services/api.service';
+import { defaultRouteForRole } from '../utils/navigationRef';
 
 const isWeb = Platform.OS === 'web';
 
@@ -17,12 +27,29 @@ const LandingScreen = ({ navigation }) => {
   const scrollRef = useRef(null);
   const offsets = useRef({});
 
+  // Bệnh nhân/người dùng đã có phiên đăng nhập hợp lệ → chuyển thẳng vào Portal, không kẹt ở trang giới thiệu
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const token = await getToken();
+        if (!token || !active) return;
+        const data = await get('/auth/me');
+        if (!active || !data?.user) return;
+        const destination = defaultRouteForRole(data.user.role);
+        navigation.reset({ index: 0, routes: [{ name: destination }] });
+      } catch (_) {}
+    })();
+    return () => { active = false; };
+  }, [navigation]);
+
   const scrollToSection = (key) => {
     const y = key === 'top' ? 0 : (offsets.current[key] ?? 0) - 72;
     scrollRef.current?.scrollTo({ y: Math.max(y, 0), animated: true });
   };
   const goLogin = () => navigation.navigate('Welcome');
   const goRegister = () => navigation.navigate('Welcome', { mode: 'register' });
+  const goPrivacy = () => navigation.navigate('PrivacyPolicy');
   const call = () => Linking.openURL('tel:02363650676').catch(() => {});
   const email = () => Linking.openURL('mailto:support@neuroscan.com').catch(() => {});
 
@@ -75,6 +102,7 @@ const LandingScreen = ({ navigation }) => {
           onSectionLayout={(key, y) => { offsets.current[key] = y; }}
           onLogin={goLogin}
           onRegister={goRegister}
+          onPrivacy={goPrivacy}
           onCall={call}
           onEmail={email}
         />

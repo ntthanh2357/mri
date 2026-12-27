@@ -6,12 +6,12 @@ import {
   ScrollView,
   TextInput,
   TouchableOpacity,
-  SafeAreaView,
   ActivityIndicator,
   Alert,
   useWindowDimensions,
   Modal,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageContainer from '../components/layout/PageContainer';
@@ -19,6 +19,7 @@ import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../compone
 import { Pill as TabList, AlertTriangle as TabAlert, CalendarX as TabExpiry, Plus as BtnAdd } from 'lucide-react';
 import Layout from '../constants/layout';
 import { get, post, put, del } from '../services/api.service';
+import { isFeatureEnabled, OUT_OF_SCOPE_NOTICE } from '../constants/featureScope';
 import { Pill, AlertTriangle, Plus, Search, Edit2, Trash2, CheckCircle2, Save, Package, Clock, ChevronUp, ChevronDown } from 'lucide-react';
 import { batchesOf, batchCountOf, daysLeftOf, displayExpiry, earliestActiveBatch, expiryStatus } from '../utils/batchUtils';
 
@@ -32,6 +33,19 @@ const CATEGORY_LABELS = {
   psychotropic: 'Hướng thần / An thần',
   cardiovascular: 'Tim mạch',
   other: 'Khác',
+};
+
+const parseOptionalDateIso = (raw) => {
+  const s = String(raw || '').trim();
+  if (!s) return { ok: true, iso: null };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const [y, m, d] = s.split('-').map(Number);
+    if (m < 1 || m > 12 || d < 1 || d > new Date(y, m, 0).getDate()) return { ok: false, iso: null };
+    return { ok: true, iso: new Date(y, m - 1, d).toISOString() };
+  }
+  const parsed = new Date(s);
+  if (Number.isNaN(parsed.getTime())) return { ok: false, iso: null };
+  return { ok: true, iso: parsed.toISOString() };
 };
 
 const CATEGORY_COLORS = {
@@ -153,6 +167,7 @@ export default function DrugManagementScreen({ navigation, route }) {
   };
 
   useEffect(() => {
+    if (!isFeatureEnabled('pharmacy')) return;
     fetchCurrentUser();
   }, []);
 
@@ -165,22 +180,40 @@ export default function DrugManagementScreen({ navigation, route }) {
     setActiveTab(['alerts', 'expiry'].includes(t) ? t : 'list');
   }, [route?.params]);
 
-  useEffect(() => {
-    fetchDrugs();
-    fetchAlerts();
-    fetchExpiryAlerts();
-  }, [searchQuery, selectedCategory]);
-
   // Phân quyền theo đặc tả vai trò (UC-PHA-07): dược sĩ điều chỉnh kho
   // (nhập lô / xuất FEFO / kiểm kê); hospital_admin giữ CRUD danh mục thuốc.
   const isHospitalAdmin = currentUser?.role === 'hospital_admin';
-  const canManageCatalog = ['hospital_admin', 'admin', 'system_admin'].includes(currentUser?.role);
+  const canManageCatalog = isHospitalAdmin;
   const canManageStock = canManageCatalog || currentUser?.role === 'pharmacist';
+
+  useEffect(() => {
+    if (currentUser && !canManageStock && activeTab !== 'list') {
+      setActiveTab('list');
+    }
+  }, [currentUser, canManageStock, activeTab]);
+
+  useEffect(() => {
+    if (!isFeatureEnabled('pharmacy')) return;
+    fetchDrugs();
+  }, [searchQuery, selectedCategory]);
+
+  useEffect(() => {
+    if (!isFeatureEnabled('pharmacy')) return;
+    if (canManageStock) {
+      fetchAlerts();
+      fetchExpiryAlerts();
+    }
+  }, [canManageStock]);
 
   // Handle Create or Update Drug
   const handleSaveDrug = async () => {
     if (!drugName.trim()) {
       Alert.alert('Thiếu thông tin', 'Tên thuốc không được để trống.');
+      return;
+    }
+    const parsedExpiry = parseOptionalDateIso(expiryDate);
+    if (!parsedExpiry.ok) {
+      Alert.alert('Ngày không hợp lệ', 'Hạn sử dụng cần đúng định dạng YYYY-MM-DD (ví dụ 2027-12-31).');
       return;
     }
 
@@ -193,7 +226,7 @@ export default function DrugManagementScreen({ navigation, route }) {
         manufacturer: manufacturer.trim(),
         dosageInstructions: dosageInstructions.trim(),
         price: Number(price) || 0,
-        expiryDate: expiryDate ? new Date(expiryDate).toISOString() : null,
+        expiryDate: parsedExpiry.iso,
         interactions: interactions
           ? interactions.split(',').map((i) => i.trim()).filter(Boolean)
           : [],
@@ -216,6 +249,7 @@ export default function DrugManagementScreen({ navigation, route }) {
         resetForm();
         fetchDrugs();
         fetchAlerts();
+        fetchExpiryAlerts();
       }
     } catch (err) {
       console.error('Lỗi lưu thuốc:', err);
@@ -227,6 +261,7 @@ export default function DrugManagementScreen({ navigation, route }) {
 
   // Delete Drug
   const handleDeleteDrug = (drugId, name) => {
+    if (submitting) return;
     Alert.alert(
       'Xác nhận xóa',
       `Bạn có chắc chắn muốn xóa thuốc "${name}" khỏi danh mục không?`,
@@ -236,6 +271,8 @@ export default function DrugManagementScreen({ navigation, route }) {
           text: 'Xóa',
           style: 'destructive',
           onPress: async () => {
+            if (submitting) return;
+            setSubmitting(true);
             try {
               const res = await del(`/api/drugs/${drugId}`);
               if (res && res.success) {
@@ -243,10 +280,13 @@ export default function DrugManagementScreen({ navigation, route }) {
                 if (selectedDrug?._id === drugId) resetForm();
                 fetchDrugs();
                 fetchAlerts();
+                fetchExpiryAlerts();
               }
             } catch (err) {
               console.error('Lỗi khi xóa thuốc:', err);
               Alert.alert('Lỗi', 'Không thể xóa thuốc này.');
+            } finally {
+              setSubmitting(false);
             }
           },
         },
@@ -256,20 +296,28 @@ export default function DrugManagementScreen({ navigation, route }) {
 
   // Handle Stock Adjustment
   const handleStockUpdate = async () => {
-    if (!stockQty.trim() || isNaN(Number(stockQty)) || Number(stockQty) <= 0) {
-      Alert.alert('Lỗi nhập liệu', 'Vui lòng nhập số lượng hợp lệ lớn hơn 0.');
+    const qtyNum = Number(stockQty);
+    const isInvalidQty = !stockQty.trim() || isNaN(qtyNum) || (stockAction === 'set' ? qtyNum < 0 : qtyNum <= 0);
+    if (isInvalidQty) {
+      Alert.alert('Lỗi nhập liệu', stockAction === 'set' ? 'Vui lòng nhập số lượng tồn kho hợp lệ (≥ 0).' : 'Vui lòng nhập số lượng hợp lệ lớn hơn 0.');
+      return;
+    }
+    const parsedBatchExpiry = stockAction === 'add' ? parseOptionalDateIso(stockExpiryDate) : { ok: true, iso: null };
+    if (!parsedBatchExpiry.ok) {
+      Alert.alert('Ngày không hợp lệ', 'Hạn dùng lô nhập kho cần đúng định dạng YYYY-MM-DD.');
       return;
     }
 
+    const isBatchImport = stockAction === 'add' && Boolean(stockBatchNumber.trim() || parsedBatchExpiry.iso || stockSupplier.trim());
     setSubmitting(true);
     try {
       const res = await post(`/api/drugs/${stockDrug._id}/stock`, {
-        action: stockAction,
-        quantity: Number(stockQty),
-        // UC-PHA-07: khai báo lô khi nhập kho (để trống → hệ thống tự sinh lô mới)
-        ...(stockAction === 'add' && stockBatchNumber.trim() ? {
-          batchNumber: stockBatchNumber.trim(),
-          expiryDate: stockExpiryDate ? new Date(stockExpiryDate).toISOString() : undefined,
+        action: isBatchImport ? 'import' : stockAction,
+        quantity: qtyNum,
+        // UC-PHA-07: khai báo lô khi nhập kho (để trống batchNumber → hệ thống tự sinh lô mới nhưng vẫn giữ hạn dùng & nhà cung cấp)
+        ...(stockAction === 'add' ? {
+          batchNumber: stockBatchNumber.trim() || undefined,
+          expiryDate: parsedBatchExpiry.iso || undefined,
           supplier: stockSupplier.trim() || undefined,
         } : {}),
       });
@@ -342,6 +390,27 @@ export default function DrugManagementScreen({ navigation, route }) {
     setShowStockModal(true);
   };
 
+  if (!isFeatureEnabled('pharmacy')) {
+    return (
+      <ResponsiveLayout navigation={navigation} activeRoute="DrugManagement">
+        <SafeAreaView style={styles.container}>
+          <PageContainer>
+            <View style={{ backgroundColor: '#FFFFFF', borderRadius: 12, padding: 20, marginTop: 24, borderWidth: 1, borderColor: '#E2E8F0', gap: 12 }}>
+              <Text style={{ fontSize: 16, fontWeight: '700', color: Colors.brandNavy }}>Khoa Dược</Text>
+              <Text style={{ fontSize: 14, color: '#475569' }}>{OUT_OF_SCOPE_NOTICE}</Text>
+              <TouchableOpacity
+                style={[styles.submitButton, { alignSelf: 'flex-start', paddingHorizontal: 16 }]}
+                onPress={() => navigation.navigate('Home')}
+              >
+                <Text style={styles.submitButtonText}>Về trang chủ</Text>
+              </TouchableOpacity>
+            </View>
+          </PageContainer>
+        </SafeAreaView>
+      </ResponsiveLayout>
+    );
+  }
+
   return (
     <ResponsiveLayout navigation={navigation} activeRoute={activeTab !== 'list' ? `DrugManagement_${activeTab}` : 'DrugManagement'}>
       <SafeAreaView style={styles.container}>
@@ -359,8 +428,10 @@ export default function DrugManagementScreen({ navigation, route }) {
               right={(
                 <BannerStats items={[
                   { icon: TabList, value: drugs.length, label: 'Loại thuốc' },
-                  { icon: TabAlert, value: alerts.length, label: 'Tồn kho thấp' },
-                  { icon: TabExpiry, value: expiring.length, label: 'Sắp hết hạn' },
+                  ...(canManageStock ? [
+                    { icon: TabAlert, value: alerts.length, label: 'Tồn kho thấp' },
+                    { icon: TabExpiry, value: expiring.length, label: 'Sắp hết hạn' },
+                  ] : []),
                 ]} />
               )}
             >
@@ -376,10 +447,12 @@ export default function DrugManagementScreen({ navigation, route }) {
             <PillTabs
               tabs={[
                 { key: 'list', label: 'Danh mục và tồn kho', icon: TabList },
-                { key: 'alerts', label: 'Cảnh báo tồn kho thấp', icon: TabAlert, count: alerts.length, warn: true },
-                { key: 'expiry', label: 'Hết hạn theo lô', icon: TabExpiry, count: expiring.length, warn: true },
+                ...(canManageStock ? [
+                  { key: 'alerts', label: 'Cảnh báo tồn kho thấp', icon: TabAlert, count: alerts.length, warn: true },
+                  { key: 'expiry', label: 'Hết hạn theo lô', icon: TabExpiry, count: expiring.length, warn: true },
+                ] : []),
               ]}
-              value={activeTab}
+              value={canManageStock ? activeTab : 'list'}
               onChange={setActiveTab}
             />
           </View>
@@ -704,7 +777,7 @@ export default function DrugManagementScreen({ navigation, route }) {
                                       fontSize: 12,
                                       fontWeight: 'bold',
                                     }}>
-                                      {CATEGORY_LABELS[item.category]}
+                                      {CATEGORY_LABELS[item.category] || item.category || 'Khác'}
                                     </Text>
                                   </View>
                                 </View>
@@ -920,7 +993,7 @@ export default function DrugManagementScreen({ navigation, route }) {
                       <View style={{ flex: 1 }}>
                         <Text style={styles.alertDrugName}>{item.name}</Text>
                         <Text style={styles.alertDetails}>
-                          Nhóm: {CATEGORY_LABELS[item.category]} | Thiếu hụt:{' '}
+                          Nhóm: {CATEGORY_LABELS[item.category] || item.category || 'Khác'} | Thiếu hụt:{' '}
                           <Text style={{ fontWeight: 'bold', color: '#B91C1C' }}>
                             {item.shortage} {item.stock?.unit}
                           </Text>

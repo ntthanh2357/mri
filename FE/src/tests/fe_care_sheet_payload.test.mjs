@@ -124,5 +124,25 @@ test('điều dưỡng: menu gọn, không phân công bác sĩ/điều dưỡng
   assert.match(safetyStrip, /<PreScreeningModal/);
 });
 
+test('bệnh nhân: thanh chức năng gọn theo nhóm; MyHealth hiện kết quả VERIFIED/RESULTED & VitalsChart luôn vẽ', () => {
+  const layout = read('components/ResponsiveLayout.js');
+  const patientMenu = layout.slice(layout.indexOf("case 'patient':"), layout.indexOf("case 'doctor':"));
+  for (const sec of ['Khám & Theo dõi', 'Hồ sơ & Viện phí', 'Hỗ trợ']) {
+    assert.ok(patientMenu.includes(`section: '${sec}'`), `Menu bệnh nhân thiếu nhóm ${sec}`);
+  }
+  assert.doesNotMatch(patientMenu, /route: 'AIAnalysis'/, 'Menu bệnh nhân không để thừa mục Phân tích AI riêng');
+  for (const r of ['Home', 'QueueTicket', 'MyHealth', 'PatientRecords', 'ImagingHistory', 'MyInvoices', 'RecordShare', 'RecordCopies', 'PrivacyConsents', 'HealthChat', 'Support']) {
+    assert.ok(patientMenu.includes(`route: '${r}'`), `Menu bệnh nhân thiếu route ${r}`);
+  }
+
+  const mh = read('screens/MyHealthScreen.js');
+  assert.ok(mh.includes("['VERIFIED', 'COMPLETED']"), 'MyHealthScreen phải nhận trạng thái xét nghiệm VERIFIED');
+  assert.ok(mh.includes("o.status === 'RESULTED'"), 'MyHealthScreen cần hiển thị kết quả RESULTED');
+  assert.ok(mh.includes('formatVitalSummary'), 'MyHealthScreen cần format sinh hiệu từng phần an toàn');
+
+  const vc = read('components/patient/VitalsChart.js');
+  assert.ok(vc.includes('const chartWidth = width > 0 ? width : 480;'), 'VitalsChart cần fallback width để vẽ ngay');
+});
+
 console.log(`\nSUMMARY: ${passed}/${passed + failed} CARE SHEET & CLICK-AUDIT TESTS ${failed ? 'FAILED' : 'PASSED'}`);
 if (failed) process.exit(1);

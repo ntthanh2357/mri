@@ -48,7 +48,7 @@ export function useRecordCopies() {
       const res = await post(`${BASE}/${id}/download`, {});
       const url = res?.data?.pdfPath ? `${Config.API_URL}${res.data.pdfPath}` : null;
       if (!url) return { ok: false, message: 'Chưa lấy được file bản sao. Vui lòng thử lại.' };
-      if (Platform.OS === 'web') window.location.assign(url);
+      if (Platform.OS === 'web') window.open(url, '_blank', 'noopener,noreferrer');
       else await Linking.openURL(url);
       return { ok: true };
     } catch (err) {

@@ -8,15 +8,16 @@ import {
   ActivityIndicator,
   Alert,
   ScrollView,
-  SafeAreaView,
   Modal,
   useWindowDimensions,
   Image,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Config from '../constants/config';
 import { post } from '../services/api.service';
 import styles from './RegisterScreen.styles';
-import { Building2, CheckCircle2, AlertCircle, Info } from 'lucide-react';
+import { Building2, CheckCircle2, AlertCircle, Info, Check } from 'lucide-react';
+import { PRIVACY_POLICY_VERSION } from './PrivacyPolicyScreen';
 import { useDialogKeys } from '../utils/useDialogKeys';
 import { passwordPolicyError } from '../utils/passwordPolicy';
 
@@ -28,7 +29,6 @@ const RegisterScreen = ({ navigation }) => {
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
-  const [role, setRole] = useState('patient'); // only 'patient' can self-register
   // BHYT removed for privacy regulations
   const [loading, setLoading] = useState(false);
   const [focusedInput, setFocusedInput] = useState(null);
@@ -67,6 +67,8 @@ const RegisterScreen = ({ navigation }) => {
   const [emailError, setEmailError] = useState('');
   const [phoneError, setPhoneError] = useState('');
   const [passwordError, setPasswordError] = useState('');
+  const [privacyConsentAccepted, setPrivacyConsentAccepted] = useState(false);
+  const [consentError, setConsentError] = useState('');
 
   const handleRegister = async () => {
     // Reset errors
@@ -74,6 +76,7 @@ const RegisterScreen = ({ navigation }) => {
     setEmailError('');
     setPhoneError('');
     setPasswordError('');
+    setConsentError('');
 
     let hasError = false;
 
@@ -110,6 +113,11 @@ const RegisterScreen = ({ navigation }) => {
       hasError = true;
     }
 
+    if (!privacyConsentAccepted) {
+      setConsentError('Vui lòng đánh dấu đồng ý xử lý dữ liệu cá nhân trước khi đăng ký.');
+      hasError = true;
+    }
+
     if (hasError) {
       return;
     }
@@ -123,11 +131,28 @@ const RegisterScreen = ({ navigation }) => {
         name: name.trim(),
         role: 'patient',
         phone: phone.trim() || undefined,
+        privacyConsentAccepted: true,
+        privacyPolicyVersion: PRIVACY_POLICY_VERSION,
       };
       const data = await post('/auth/register', payload);
-      showAlert('success', 'Đăng ký thành công', 'Tài khoản đã được tạo! Vui lòng đăng nhập.', () => {
-        navigation.navigate('Login');
-      });
+      if (data?.requiresVerification) {
+        showAlert(
+          'success',
+          'Đăng ký thành công',
+          data.message || 'Mã OTP kích hoạt tài khoản đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất kích hoạt.',
+          () => {
+            navigation.navigate('Login', {
+              requiresVerification: true,
+              activationEmail: data.user?.email || email.trim(),
+              debugOtp: data.debugOtp || '',
+            });
+          }
+        );
+      } else {
+        showAlert('success', 'Đăng ký thành công', 'Tài khoản đã được tạo! Vui lòng đăng nhập.', () => {
+          navigation.navigate('Login');
+        });
+      }
     } catch (error) {
       console.error('Register error:', error);
       showAlert('error', 'Đăng ký thất bại', error.message || 'Không thể tạo tài khoản. Vui lòng thử lại.');
@@ -281,6 +306,38 @@ const RegisterScreen = ({ navigation }) => {
                     </View>
                   </View>
 
+                  {/* Consent checkbox — không tích sẵn (khoản 3 Điều 6 NĐ 356/2025/NĐ-CP) */}
+                  <View style={styles.consentBlock}>
+                    <TouchableOpacity
+                      style={styles.consentRow}
+                      onPress={() => {
+                        setPrivacyConsentAccepted((v) => !v);
+                        if (consentError) setConsentError('');
+                      }}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: privacyConsentAccepted }}
+                      activeOpacity={0.7}
+                    >
+                      <View style={[styles.consentBox, privacyConsentAccepted && styles.consentBoxChecked]}>
+                        {privacyConsentAccepted ? <Check size={12} color="#FFFFFF" strokeWidth={3} /> : null}
+                      </View>
+                      <Text style={styles.consentText}>
+                        Tôi đồng ý xử lý họ tên, email, số điện thoại để tạo tài khoản và sử dụng dịch vụ khám chữa bệnh theo{' '}
+                        <Text
+                          style={styles.consentLink}
+                          onPress={(e) => {
+                            e?.stopPropagation?.();
+                            navigation.navigate('PrivacyPolicy');
+                          }}
+                        >
+                          Chính sách bảo vệ dữ liệu cá nhân
+                        </Text>
+                        .
+                      </Text>
+                    </TouchableOpacity>
+                    {consentError ? <Text style={[styles.errorText, { marginTop: 4, marginBottom: 0 }]}>{consentError}</Text> : null}
+                  </View>
+
                   {/* Register Button */}
                   <TouchableOpacity style={[styles.registerButton, { height: 42 }]} onPress={handleRegister} disabled={loading}>
                     {loading ? (
@@ -413,6 +470,38 @@ const RegisterScreen = ({ navigation }) => {
                   Tài khoản Bác sĩ, Điều dưỡng, KTV, Lễ tân được cấp bởi <Text style={{ fontWeight: 'bold' }}>Admin Bệnh viện</Text>. Vui lòng liên hệ quản trị viên cơ sở của bạn để được cấp thông tin đăng nhập.
                 </Text>
               </View>
+            </View>
+
+            {/* Consent checkbox — không tích sẵn (khoản 3 Điều 6 NĐ 356/2025/NĐ-CP) */}
+            <View style={styles.consentBlock}>
+              <TouchableOpacity
+                style={styles.consentRow}
+                onPress={() => {
+                  setPrivacyConsentAccepted((v) => !v);
+                  if (consentError) setConsentError('');
+                }}
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: privacyConsentAccepted }}
+                activeOpacity={0.7}
+              >
+                <View style={[styles.consentBox, privacyConsentAccepted && styles.consentBoxChecked]}>
+                  {privacyConsentAccepted ? <Check size={12} color="#FFFFFF" strokeWidth={3} /> : null}
+                </View>
+                <Text style={styles.consentText}>
+                  Tôi đồng ý xử lý họ tên, email, số điện thoại để tạo tài khoản và sử dụng dịch vụ khám chữa bệnh theo{' '}
+                  <Text
+                    style={styles.consentLink}
+                    onPress={(e) => {
+                      e?.stopPropagation?.();
+                      navigation.navigate('PrivacyPolicy');
+                    }}
+                  >
+                    Chính sách bảo vệ dữ liệu cá nhân
+                  </Text>
+                  .
+                </Text>
+              </TouchableOpacity>
+              {consentError ? <Text style={[styles.errorText, { marginTop: 4, marginBottom: 0 }]}>{consentError}</Text> : null}
             </View>
 
             {/* Register Button */}

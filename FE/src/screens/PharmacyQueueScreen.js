@@ -21,13 +21,13 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
   ActivityIndicator,
   Alert,
   Modal,
   TextInput,
   RefreshControl,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageHeader, { HeaderAction } from '../components/layout/PageHeader';
@@ -35,6 +35,8 @@ import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../compone
 import PageTabs from '../components/layout/PageTabs';
 import PageContainer from '../components/layout/PageContainer';
 import { get, post } from '../services/api.service';
+import { markDomainDirty, useRefreshOnFocus } from '../utils/dataInvalidation';
+import { isFeatureEnabled, OUT_OF_SCOPE_NOTICE } from '../constants/featureScope';
 import {
   Pill,
   ShieldCheck,
@@ -70,14 +72,14 @@ const SAFETY_META = {
 };
 
 // Tab → tham số status gửi lên BE (tab mặc định không gửi status → BE trả
-// AWAITING + READY + PENDING — đúng nhóm "đang xử lý" của quầy Dược)
+// nhóm "đang xử lý" của quầy Dược; các tab lịch sử gửi đủ cặp trạng thái)
 const TAB_FILTERS = {
   active: null,
   awaiting: 'AWAITING_PHARMACY_VERIFICATION',
   ready: 'READY',
   pending: 'PENDING_DISPENSE',
-  dispensed: 'DISPENSED',
-  rejected: 'REJECTED_BY_PHARMACY',
+  dispensed: 'DISPENSED,PARTIALLY_DISPENSED',
+  rejected: 'REJECTED_BY_PHARMACY,CANCELLED',
 };
 
 const fmtDateTime = (d) => {
@@ -92,9 +94,8 @@ export default function PharmacyQueueScreen({ navigation, route }) {
   // Tab đầu từ tham số điều hướng (vd. StaffHome "Việc cần làm" nhảy thẳng tab chờ thẩm định)
   const initialTab = route?.params?.tab && route.params.tab in TAB_FILTERS ? route.params.tab : 'active';
   const [activeTab, setActiveTab] = useState(initialTab);
-  const [currentUser, setCurrentUser] = useState(null);
   const [prescriptions, setPrescriptions] = useState([]);
-  const [allQueue, setAllQueue] = useState([]); // toàn bộ queue đang xử lý — dùng cho badge số tab
+  const [countsByStatus, setCountsByStatus] = useState(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -108,15 +109,20 @@ export default function PharmacyQueueScreen({ navigation, route }) {
 
   // ── Tải dữ liệu ───────────────────────────────────────────────────────────
   const fetchQueue = useCallback(async ({ silent } = {}) => {
+    if (!isFeatureEnabled('pharmacy')) {
+      setLoading(false);
+      return;
+    }
     if (!silent) setLoading(true);
     try {
       const statusParam = TAB_FILTERS[activeTab];
-      const [tabRes, allRes] = await Promise.all([
-        get(statusParam ? `/api/drugs/queue?status=${statusParam}` : '/api/drugs/queue'),
-        get('/api/drugs/queue').catch(() => null),
-      ]);
-      if (tabRes && tabRes.success) setPrescriptions(tabRes.data?.prescriptions || []);
-      if (allRes && allRes.success) setAllQueue(allRes.data?.prescriptions || []);
+      const tabRes = await get(
+        statusParam ? `/api/drugs/queue?status=${encodeURIComponent(statusParam)}` : '/api/drugs/queue'
+      );
+      if (tabRes && tabRes.success) {
+        setPrescriptions(tabRes.data?.prescriptions || []);
+        if (tabRes.data?.countsByStatus) setCountsByStatus(tabRes.data.countsByStatus);
+      }
     } catch (err) {
       console.error('Lỗi tải hàng đợi Khoa Dược:', err);
       Alert.alert('Thất bại', err.message || 'Không thể tải hàng đợi Khoa Dược.');
@@ -127,23 +133,26 @@ export default function PharmacyQueueScreen({ navigation, route }) {
   }, [activeTab]);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const res = await get('/auth/me');
-        if (res && res.user) setCurrentUser(res.user);
-      } catch (e) { /* đã xử lý ở tầng api client */ }
-    })();
-  }, []);
-
-  useEffect(() => {
+    if (!isFeatureEnabled('pharmacy')) return;
     fetchQueue();
   }, [fetchQueue]);
 
-  const countByStatus = (statuses) =>
-    allQueue.filter(p => statuses.includes(p.dispenseStatus)).length;
+  useRefreshOnFocus(navigation, () => fetchQueue({ silent: true }), {
+    domains: ['prescriptions', 'billing'],
+    enabled: isFeatureEnabled('pharmacy'),
+  });
+
+  const countByStatus = (statuses) => {
+    if (!countsByStatus) return 0;
+    return statuses.reduce((s, st) => s + (Number(countsByStatus[st]) || 0), 0);
+  };
+
+  const activeQueueCount = countsByStatus
+    ? countByStatus(['AWAITING_PHARMACY_VERIFICATION', 'READY', 'PENDING_DISPENSE', 'PARTIALLY_DISPENSED'])
+    : (activeTab === 'active' ? prescriptions.length : 0);
 
   const tabs = [
-    { key: 'active', label: 'Đang xử lý', count: allQueue.length || null },
+    { key: 'active', label: 'Đang xử lý', count: activeQueueCount || null },
     { key: 'awaiting', label: 'Chờ thẩm định', count: countByStatus(['AWAITING_PHARMACY_VERIFICATION']) || null },
     { key: 'ready', label: 'Sẵn sàng phát', count: countByStatus(['READY']) || null },
     { key: 'pending', label: 'Chờ phát', count: countByStatus(['PENDING_DISPENSE']) || null },
@@ -165,6 +174,7 @@ export default function PharmacyQueueScreen({ navigation, route }) {
             try {
               const res = await post(`/api/drugs/prescriptions/${item._id}/verify`, {});
               if (res && res.success) {
+                markDomainDirty('prescriptions');
                 Alert.alert('Đã ký duyệt', res.message || 'Dược sĩ lâm sàng đã thẩm định đơn thuốc thành công.');
                 fetchQueue({ silent: true });
               }
@@ -195,6 +205,7 @@ export default function PharmacyQueueScreen({ navigation, route }) {
     try {
       const res = await post(`/api/drugs/prescriptions/${rejectTarget._id}/reject`, { reason: rejectReason.trim() });
       if (res && res.success) {
+        markDomainDirty('prescriptions', 'visits');
         Alert.alert('Đã từ chối đơn', res.message || 'Đã gửi phản hồi về Bác sĩ điều trị.');
         setRejectTarget(null);
         setRejectReason('');
@@ -221,6 +232,7 @@ export default function PharmacyQueueScreen({ navigation, route }) {
             try {
               const res = await post(`/api/drugs/prescriptions/${item._id}/dispense`, {});
               if (res && res.success) {
+                markDomainDirty('prescriptions', 'billing');
                 Alert.alert('Đã phát thuốc', res.message || 'Hoàn tất xuất phát thuốc cho người bệnh.');
                 fetchQueue({ silent: true });
               }
@@ -278,11 +290,27 @@ export default function PharmacyQueueScreen({ navigation, route }) {
   const renderInvoiceChip = (p) => {
     const inv = invoiceOf(p);
     let label, bg, color;
+    const bhytEnabled = isFeatureEnabled('bhyt');
+    const isFullBhyt = bhytEnabled && inv && ((inv.bhytInfo?.coverageRate === 100 && Number(inv.patientPayAmount ?? 1) <= 0) || inv.paymentMethod === 'BHYT chi trả');
+    const isSponsored = inv && ['clinical_trial', 'sponsored', 'charity'].includes(inv.billingType);
     if (!inv) {
       label = 'Chưa có hóa đơn tiền thuốc';
       bg = '#F1F5F9'; color = '#64748B';
-    } else if (inv.status === 'đã thanh toán') {
+    } else if (inv.status === 'đã thanh toán' || inv.status === 'PAID') {
       label = `Đã thanh toán ${money(inv.totalAmount)}`;
+      bg = '#ECFDF5'; color = '#047857';
+    } else if (inv.status === 'đang xử lý') {
+      label = 'Đã nhận tiền · Chờ xuất kho';
+      bg = '#EFF6FF'; color = '#1D4ED8';
+    } else if (inv.status === 'thanh toán một phần') {
+      const rem = Math.max(0, Number(inv.patientPayAmount ?? inv.totalAmount ?? 0) - Number(inv.paidAmount ?? 0));
+      label = `Thanh toán một phần (Còn ${money(rem)})`;
+      bg = '#FFFBEB'; color = '#B45309';
+    } else if (isFullBhyt) {
+      label = 'BHYT 100% — đã duyệt chi trả';
+      bg = '#ECFDF5'; color = '#047857';
+    } else if (isSponsored) {
+      label = 'Tài trợ / Miễn giảm';
       bg = '#ECFDF5'; color = '#047857';
     } else if (inv.billingType === 'emergency_debt' || inv.paymentMethod === 'ghi nợ cấp cứu') {
       label = 'Ghi nợ cấp cứu — phát trước';
@@ -549,6 +577,24 @@ export default function PharmacyQueueScreen({ navigation, route }) {
     );
   };
 
+  if (!isFeatureEnabled('pharmacy')) {
+    return (
+      <ResponsiveLayout navigation={navigation} activeRoute="PharmacyQueue">
+        <SafeAreaView style={styles.container}>
+          <PageHeader bar title="Hàng đợi Khoa Dược" />
+          <PageContainer style={{ padding: 20 }}>
+            <View style={{ backgroundColor: '#FFFFFF', borderRadius: 12, padding: 20, borderWidth: 1, borderColor: '#E2E8F0', gap: 12 }}>
+              <Text style={{ fontSize: 15, fontWeight: '600', color: Colors.brandNavy }}>{OUT_OF_SCOPE_NOTICE}</Text>
+              <TouchableOpacity style={[styles.btn, styles.btnPrimary, { alignSelf: 'flex-start', paddingHorizontal: 16 }]} onPress={() => navigation.navigate('Home')}>
+                <Text style={styles.btnPrimaryText}>Về trang chủ</Text>
+              </TouchableOpacity>
+            </View>
+          </PageContainer>
+        </SafeAreaView>
+      </ResponsiveLayout>
+    );
+  }
+
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="PharmacyQueue">
       <SafeAreaView style={styles.container}>
@@ -573,8 +619,8 @@ export default function PharmacyQueueScreen({ navigation, route }) {
                 subtitle="Tiếp nhận đơn thuốc điện tử, thẩm định Dual-Sign, kiểm tra thanh toán và xuất kho cấp phát (UC-PHA-01 → 04)."
               >
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 18, marginBottom: 30 }}>{!loading ? (
-            <HeaderAction icon="refresh-cw" label="Làm mới" onPress={() => fetchQueue()} />
-          ) : null}</View>
+                  <HeaderAction icon="refresh-cw" label="Làm mới" onPress={() => fetchQueue()} />
+                ) : null}</View>
               </StaffBanner>
               <PillTabs tabs={tabs} value={activeTab} onChange={setActiveTab} />
             </View>

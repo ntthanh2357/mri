@@ -5,6 +5,7 @@ import {
   CalendarClock, Inbox, RefreshCw, Stethoscope,
 } from 'lucide-react';
 import { get } from '../../services/api.service';
+import { useRefreshOnFocus } from '../../utils/dataInvalidation';
 import ClinicalStatusBadge from '../ClinicalStatusBadge';
 import { Reveal, CountUp } from '../ui/Motion';
 import { ReceptionBanner, RECEPTION_IMAGES, Avatar, EmptyState, formatVnd, personName } from './ReceptionUI';
@@ -75,22 +76,28 @@ const ReceptionistHome = ({ user, navigation }) => {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+  useRefreshOnFocus(navigation, load, { domains: ['visits', 'billing'] });
 
   const stats = useMemo(() => {
-    const pending = invoices.filter((i) => i.status === 'chờ thanh toán');
+    const pending = invoices.filter((i) => ['chờ thanh toán', 'thanh toán một phần'].includes(i.status));
     const paidToday = invoices.filter((i) => i.status === 'đã thanh toán' && isToday(i.paidAt || i.updatedAt));
-    const owed = (i) => i.patientPayAmount ?? ((i.totalAmount || 0) - (i.bhytInfo?.bhytAmount || 0));
+    const owed = (i) => {
+      const patientPay = i.patientPayAmount ?? ((i.totalAmount || 0) - (i.bhytInfo?.bhytAmount || 0));
+      if (i.status === 'thanh toán một phần') return Math.max(0, patientPay - (i.paidAmount || 0));
+      return Math.max(0, patientPay);
+    };
     return {
       visitsToday: visits.length,
       pendingCount: pending.length,
       pendingTotal: pending.reduce((sum, i) => sum + owed(i), 0),
-      collectedToday: paidToday.reduce((sum, i) => sum + owed(i), 0),
+      collectedToday: paidToday.reduce((sum, i) => sum + (i.paidAmount || owed(i)), 0),
       bhytCount: invoices.filter((i) => (i.bhytInfo?.bhytAmount || 0) > 0).length,
       pending,
+      owed,
     };
   }, [visits, invoices]);
 
-  const go = (tab) => navigation.navigate('NurseReception', { tab });
+  const go = (tab, extra = {}) => navigation.navigate('NurseReception', { tab, ...extra });
   const name = (user?.profile?.name || user?.profile?.fullName || 'Lễ tân').replace(/\s*\(.*\)\s*$/, '');
 
   // Ẩn thanh tiêu đề mặc định của navigator (đã có sidebar)
@@ -131,8 +138,9 @@ const ReceptionistHome = ({ user, navigation }) => {
       <View style={s.kpiRow}>
         {kpis.map((k, i) => {
           const Icon = k.icon;
+          const kpiW = isWide ? (kpis.length === 3 ? '32.2%' : kpis.length === 2 ? '49%' : '23.6%') : '48.5%';
           return (
-            <Reveal key={k.label} delay={i * 90} style={[s.kpi, { width: isWide ? '23.6%' : '48.5%' }]} dataSet={{ hover: 'lift' }}>
+            <Reveal key={k.label} delay={i * 90} style={[s.kpi, { width: kpiW }]} dataSet={{ hover: 'lift' }}>
               <View style={[s.kpiIcon, { backgroundColor: k.bg }]}><Icon size={20} color={k.color} /></View>
               {k.money
                 ? <CountUp value={k.value} suffix="đ" style={[s.kpiValue, { color: k.color }]} />
@@ -239,8 +247,8 @@ const ReceptionistHome = ({ user, navigation }) => {
                   </Text>
                 </View>
                 <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={s.receiptAmount}>{formatVnd(inv.patientPayAmount ?? ((inv.totalAmount || 0) - (inv.bhytInfo?.bhytAmount || 0)))}</Text>
-                  <TouchableOpacity onPress={() => go('billing')}><Text style={s.receiptGo}>Thu ngay →</Text></TouchableOpacity>
+                  <Text style={s.receiptAmount}>{formatVnd(stats.owed(inv))}</Text>
+                  <TouchableOpacity onPress={() => go('billing', { invoiceId: inv._id })}><Text style={s.receiptGo}>Thu ngay →</Text></TouchableOpacity>
                 </View>
               </View>
             ))

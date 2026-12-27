@@ -101,11 +101,20 @@ const DischargeTransferTab = ({
   const [showPackageModal, setShowPackageModal] = useState(false);
   const [modalPackageData, setModalPackageData] = useState(null);
 
+  const isRealEmail = (e) => {
+    const clean = String(e || '').trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) && !clean.toLowerCase().endsWith('.local');
+  };
+
+  const resolvePatientRealEmail = (pt, preferredRecipient = '') => {
+    const candidates = [preferredRecipient, pt?.profile?.notificationEmail, pt?.email, pt?.profile?.email];
+    return candidates.find(isRealEmail)?.trim() || '';
+  };
+
   // Khởi tạo email bệnh nhân mặc định & chọn ca MRI mới nhất
   useEffect(() => {
     if (patient) {
-      const email = (patient.email || patient.profile?.email || '').trim();
-      setRecipientEmail(email);
+      setRecipientEmail(resolvePatientRealEmail(patient));
     }
   }, [patient]);
 
@@ -126,8 +135,10 @@ const DischargeTransferTab = ({
     setTransferReasonDetail('Vượt quá năng lực phẫu thuật thần kinh chuyên sâu tại cơ sở. Khối u não xâm lấn phức tạp, cần vi phẫu thần kinh và xạ trị chuyên sâu tại tuyến trên.');
     setTransferDirection('Hội chẩn liên viện, phẫu thuật bóc tách u vi phẫu dưới định vị neuronavigation, xạ trị gia tốc tuyến trên.');
     setTransferTransportation('Xe cấp cứu chuyên dụng (Monitor theo dõi + Bình oxy)');
-    if (!transferDiagnosis && selectedImaging?.aiReport?.tumorType) {
-      setTransferDiagnosis(`U não (${selectedImaging.aiReport.tumorType}${selectedImaging.aiReport.whoGrade ? ` - WHO Grade ${selectedImaging.aiReport.whoGrade}` : ''})`);
+    const aiLabel = selectedImaging?.aiReport?.class_name || selectedImaging?.aiReport?.tumorType;
+    if (!transferDiagnosis && aiLabel) {
+      const grade = selectedImaging.aiReport.malignancyLevel || selectedImaging.aiReport.whoGrade;
+      setTransferDiagnosis(`U não (${aiLabel}${grade ? ` - ${grade}` : ''})`);
     }
     Alert.alert(
       'Đã thiết lập ca phẫu thuật phức tạp',
@@ -151,6 +162,9 @@ const DischargeTransferTab = ({
     }
   };
 
+  // Quyền lập Giấy ra viện & Gói chuyển viện theo BE patient.routes.js / transfer.routes.js
+  const canCreateClinicalDoc = ['doctor', 'department_head', 'hospital_admin'].includes(currentUser?.role);
+
   // ─────────────────────────────────────────────────────────────────────────────
   // TAB 1: GIẤY RA VIỆN
   // ─────────────────────────────────────────────────────────────────────────────
@@ -160,7 +174,7 @@ const DischargeTransferTab = ({
     return (
       <View style={isDesktop ? styles.desktopRow : styles.mobileColumn}>
         {/* Cột trái: Lập Giấy ra viện mới (Bác sĩ) */}
-        {currentUser?.role !== 'patient' && (
+        {canCreateClinicalDoc && (
           <View style={isDesktop ? styles.sideCol : styles.fullWidth}>
             <View style={styles.card}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 2 }}>
@@ -290,8 +304,8 @@ const DischargeTransferTab = ({
                   <Text style={{ fontSize: 13, color: '#334155' }}>Địa chỉ: <Text style={{ fontWeight: '500' }}>{orBlank(patient?.profile?.address)}</Text></Text>
                   
                   <View style={{ borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingTop: 10, marginTop: 4, gap: 8 }}>
-                    <Text style={{ fontSize: 13, color: '#334155' }}>• Vào viện lúc: <Text style={{ fontWeight: '600' }}>{dateTimeOrBlank(null)}</Text></Text>
-                    <Text style={{ fontSize: 13, color: '#334155' }}>• Ra viện lúc: <Text style={{ fontWeight: '600' }}>{dateTimeOrBlank(null)}</Text></Text>
+                    <Text style={{ fontSize: 13, color: '#334155' }}>• Vào viện lúc: <Text style={{ fontWeight: '600' }}>{dateTimeOrBlank(activeDisc.dateIn)}</Text></Text>
+                    <Text style={{ fontSize: 13, color: '#334155' }}>• Ra viện lúc: <Text style={{ fontWeight: '600' }}>{dateTimeOrBlank(activeDisc.dateOut)}</Text></Text>
                     
                     <Text style={{ fontSize: 13, color: '#334155', marginTop: 4 }}>• Chẩn đoán ra viện: <Text style={{ fontWeight: 'bold', color: '#B91C1C' }}>{activeDisc.diagnosis}</Text></Text>
                     <Text style={{ fontSize: 13, color: '#334155' }}>• Phương pháp điều trị: <Text style={{ fontWeight: '500', color: '#1E3A8A' }}>{activeDisc.treatment}</Text></Text>
@@ -340,8 +354,8 @@ const DischargeTransferTab = ({
   const handleAutofillLabResults = () => {
     let parts = [];
 
-    // 1. Kết quả Lab LIS
-    const completedOrder = labOrders ? labOrders.find((o) => o.status === 'COMPLETED') : null;
+    // 1. Kết quả Lab LIS (bao gồm cả VERIFIED và COMPLETED)
+    const completedOrder = labOrders ? labOrders.find((o) => ['VERIFIED', 'COMPLETED'].includes(o.status)) : null;
     if (completedOrder && completedOrder.results) {
       const lisSummary = completedOrder.results
         .map((r) => `${r.biomarker_name} (${r.biomarker_code}): ${r.value_result} ${r.unit}${r.is_abnormal ? ' (Lệch chuẩn)' : ''}`)
@@ -349,11 +363,24 @@ const DischargeTransferTab = ({
       parts.push(`- Xét nghiệm máu & sinh hóa (LIS): ${lisSummary}`);
     }
 
-    // 2. Kết quả AI MRI nếu có
+    // 2. Kết quả AI MRI nếu có (khớp schema ImagingResult.aiReport + chuẩn hóa confidence 0..1 hoặc 0..100)
     if (selectedImaging?.aiReport) {
       const ai = selectedImaging.aiReport;
+      const tumorLabel = ai.class_name || ai.tumorType;
+      const gradeLabel = ai.malignancyLevel || ai.whoGrade;
+      const volumeVal = ai.tumorVolumeCm3 ?? ai.volumeCm3;
+      const confPct = typeof ai.confidence === 'number'
+        ? Math.round(ai.confidence <= 1 ? ai.confidence * 100 : ai.confidence)
+        : null;
       parts.push(
-        `- Hình ảnh MRI Não & Phân tích AI: ${[selectedImaging.procedure, ai.tumorType && `phát hiện tổn thương ${ai.tumorType}`, ai.whoGrade && `phân độ ác tính WHO Grade ${ai.whoGrade}`, ai.volumeCm3 && `thể tích ước tính ${ai.volumeCm3} cm³`, ai.location && `vị trí ${ai.location}`, typeof ai.confidence === 'number' && `độ tin cậy AI ${Math.round(ai.confidence * 100)}%`].filter(Boolean).join('; ') || 'chưa có dữ liệu phân tích'}.`
+        `- Hình ảnh MRI Não & Phân tích AI: ${[
+          selectedImaging.procedure,
+          tumorLabel && `gợi ý phân nhóm ${tumorLabel}`,
+          gradeLabel && `mức độ ${gradeLabel}`,
+          volumeVal && `thể tích ước tính ${volumeVal} cm³`,
+          ai.location && `vị trí ${ai.location}`,
+          confPct !== null && `độ tin cậy AI ${confPct}%`,
+        ].filter(Boolean).join('; ') || 'chưa có dữ liệu phân tích'}.`
       );
     } else if (selectedImaging?.conclusion) {
       parts.push(`- MRI Sọ não: ${selectedImaging.conclusion}`);
@@ -374,7 +401,7 @@ const DischargeTransferTab = ({
       {/* ───────────────────────────────────────────────────────── */}
       {/* CỘT TRÁI: FORM KHỞI TẠO GÓI CHUYỂN VIỆN (BÁC SĨ) */}
       {/* ───────────────────────────────────────────────────────── */}
-      {currentUser?.role !== 'patient' && (
+      {canCreateClinicalDoc && (
         <View style={isDesktop ? styles.sideCol : styles.fullWidth}>
           <View style={styles.card}>
             {/* Header Form */}
@@ -710,7 +737,7 @@ const DischargeTransferTab = ({
                     <Text style={{ fontSize: 11, color: activeTrans.status === 'sent' ? '#15803D' : '#B45309', marginTop: 2 }}>
                       {activeTrans.status === 'sent'
                         ? `Đã gửi tới: ${orDash(activeTrans.recipientEmail)} • Lúc: ${activeTrans.sentAt ? new Date(activeTrans.sentAt).toLocaleString('vi-VN') : '—'}`
-                        : `Gói hồ sơ đã lập xong. Lễ tân sẽ đối chiếu email [${activeTrans.recipientEmail || patient?.email || 'Chưa có email'}] và bấm gửi.`}
+                        : `Gói hồ sơ đã lập xong. Lễ tân sẽ đối chiếu email [${resolvePatientRealEmail(patient, activeTrans.recipientEmail) || 'Chưa có email'}] và bấm gửi.`}
                     </Text>
                   </View>
                 </View>
@@ -937,33 +964,43 @@ const DischargeTransferTab = ({
               {modalPackageData ? (
                 <View style={{ gap: 14 }}>
                   {/* Báo cáo AI */}
-                  {modalPackageData.aiReport && (
-                    <View style={styles.modalCard}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
-                        <Brain size={16} color="#7C3AED" />
-                        <Text style={{ fontSize: 13, fontWeight: '700', color: '#6D28D9' }}>
-                          Báo cáo Phân tích AI U Não Chuyên Sâu
-                        </Text>
+                  {modalPackageData.aiReport && (() => {
+                    const pkgAi = modalPackageData.aiReport;
+                    const pkgTumorType = pkgAi.class_name || pkgAi.predicted_class || pkgAi.tumorType || 'Chưa xác định';
+                    const pkgGrade = pkgAi.whoGrade ? `Grade ${pkgAi.whoGrade}` : (pkgAi.malignancyLevel || '—');
+                    const pkgVolume = pkgAi.tumorVolumeCm3 ?? pkgAi.volumeCm3;
+                    const pkgLocation = pkgAi.anatomicalLocation || pkgAi.location;
+                    const pkgConf = typeof pkgAi.confidence === 'number'
+                      ? `${Math.round(pkgAi.confidence <= 1 ? pkgAi.confidence * 100 : pkgAi.confidence)}%`
+                      : '—';
+                    return (
+                      <View style={styles.modalCard}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                          <Brain size={16} color="#7C3AED" />
+                          <Text style={{ fontSize: 13, fontWeight: '700', color: '#6D28D9' }}>
+                            Báo cáo Phân tích AI U Não Chuyên Sâu
+                          </Text>
+                        </View>
+                        <View style={{ gap: 4 }}>
+                          <Text style={styles.modalLine}>
+                            • Loại u: <Text style={{ fontWeight: '700', color: '#0F172A' }}>{pkgTumorType}</Text>
+                          </Text>
+                          <Text style={styles.modalLine}>
+                            • Phân độ / Nguy cơ: <Text style={{ fontWeight: '700', color: '#DC2626' }}>{pkgGrade}</Text>
+                          </Text>
+                          <Text style={styles.modalLine}>
+                            • Thể tích u ước tính: <Text style={{ fontWeight: '700', color: '#0F172A' }}>{pkgVolume != null && pkgVolume !== '' ? `${pkgVolume} cm³` : '—'}</Text>
+                          </Text>
+                          <Text style={styles.modalLine}>
+                            • Vị trí giải phẫu: <Text style={{ fontWeight: '500', color: '#334155' }}>{orDash(pkgLocation)}</Text>
+                          </Text>
+                          <Text style={styles.modalLine}>
+                            • Độ tin cậy AI: <Text style={{ fontWeight: '700', color: '#16A34A' }}>{pkgConf}</Text>
+                          </Text>
+                        </View>
                       </View>
-                      <View style={{ gap: 4 }}>
-                        <Text style={styles.modalLine}>
-                          • Loại u: <Text style={{ fontWeight: '700', color: '#0F172A' }}>{modalPackageData.aiReport.tumorType || 'N/A'}</Text>
-                        </Text>
-                        <Text style={styles.modalLine}>
-                          • Phân độ WHO: <Text style={{ fontWeight: '700', color: '#DC2626' }}>{modalPackageData.aiReport.whoGrade ? `Grade ${modalPackageData.aiReport.whoGrade}` : '—'}</Text>
-                        </Text>
-                        <Text style={styles.modalLine}>
-                          • Thể tích u ước tính: <Text style={{ fontWeight: '700', color: '#0F172A' }}>{modalPackageData.aiReport.volumeCm3 || 'N/A'} cm³</Text>
-                        </Text>
-                        <Text style={styles.modalLine}>
-                          • Vị trí giải phẫu: <Text style={{ fontWeight: '500', color: '#334155' }}>{orDash(modalPackageData.aiReport.location)}</Text>
-                        </Text>
-                        <Text style={styles.modalLine}>
-                          • Độ tin cậy AI: <Text style={{ fontWeight: '700', color: '#16A34A' }}>{typeof modalPackageData.aiReport.confidence === 'number' ? `${Math.round(modalPackageData.aiReport.confidence * 100)}%` : '—'}</Text>
-                        </Text>
-                      </View>
-                    </View>
-                  )}
+                    );
+                  })()}
 
                   {/* DICOM Archive */}
                   <View style={styles.modalCard}>
@@ -977,7 +1014,7 @@ const DischargeTransferTab = ({
                       • File nén: <Text style={{ fontWeight: '500' }}>{orDash(modalPackageData.dicom?.filename)}</Text>
                     </Text>
                     <Text style={styles.modalLine}>
-                      • Dung lượng: <Text style={{ fontWeight: '500' }}>{modalPackageData.dicom?.sizeBytes ? `${(modalPackageData.dicom.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Khoảng 45 MB'}</Text>
+                      • Dung lượng: <Text style={{ fontWeight: '500' }}>{modalPackageData.dicom?.sizeBytes ? `${(modalPackageData.dicom.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : 'Chưa có thông tin'}</Text>
                     </Text>
                     <Text style={styles.modalLine}>
                       • Study UID: <Text style={{ fontSize: 10, fontFamily: 'monospace', color: '#64748B' }}>{orDash(modalPackageData.dicom?.studyInstanceUID)}</Text>
@@ -993,10 +1030,10 @@ const DischargeTransferTab = ({
                       </Text>
                     </View>
                     <Text style={styles.modalLine}>
-                      • Mô hình 3D: <Text style={{ fontWeight: '500' }}>{modalPackageData.model3dUrl ? 'Đã render mô hình GLTF' : 'Sẵn sàng tương tác'}</Text>
+                      • Mô hình 3D: <Text style={{ fontWeight: '500' }}>{modalPackageData.model3dUrl ? 'Đã render mô hình GLTF' : 'Chưa có mô hình 3D'}</Text>
                     </Text>
                     <Text style={styles.modalLine}>
-                      • Số lát cắt tiêu biểu: <Text style={{ fontWeight: '500' }}>{modalPackageData.top5SlicesUrls?.length || 5} lát cắt MRI độ nét cao</Text>
+                      • Số lát cắt tiêu biểu: <Text style={{ fontWeight: '500' }}>{Array.isArray(modalPackageData.top5SlicesUrls) ? modalPackageData.top5SlicesUrls.length : 0} lát cắt MRI độ nét cao</Text>
                     </Text>
                   </View>
                 </View>

@@ -7,16 +7,22 @@ import PageContainer from '../layout/PageContainer';
 import PageHeader, { HeaderAction } from '../layout/PageHeader';
 import ClinicalStatusBadge from '../ClinicalStatusBadge';
 import useStaffHome from '../../controllers/useStaffHome';
+import { useRefreshOnFocus } from '../../utils/dataInvalidation';
 import { SHIFT_LABELS } from '../../utils/staffTasks';
 import { isFeatureEnabled, OUT_OF_SCOPE_NOTICE } from '../../constants/featureScope';
 
 const ROLE_LABEL = {
   doctor: 'Bác sĩ',
+  department_head: 'Trưởng khoa',
+  radiologist: 'Bác sĩ CĐHA',
   technician: 'Kỹ thuật viên chẩn đoán hình ảnh',
   nurse: 'Điều dưỡng',
   receptionist: 'Tiếp đón & thu ngân',
   pharmacist: 'Dược sĩ Bệnh viện',
   cleaner: 'Nhân viên vệ sinh',
+  hospital_admin: 'Quản trị Bệnh viện',
+  admin: 'Quản trị Hệ thống',
+  system_admin: 'Quản trị Hệ thống',
 };
 // 1 hành động chính mỗi role — phần còn lại đã có ở menu bên trái
 const PRIMARY_ACTION = {
@@ -28,6 +34,9 @@ const PRIMARY_ACTION = {
   pharmacist: isFeatureEnabled('pharmacy')
     ? { label: 'Mở hàng đợi Khoa Dược', icon: 'package', route: 'PharmacyQueue' }
     : { label: 'Lịch làm việc', icon: 'calendar', route: 'StaffScheduling' },
+  hospital_admin: { label: 'Bảng điều khiển Bệnh viện', icon: 'grid', route: 'ClinicDashboard' },
+  admin: { label: 'Quản trị Hệ thống', icon: 'shield', route: 'AdminBackoffice' },
+  system_admin: { label: 'Quản trị Hệ thống', icon: 'shield', route: 'AdminBackoffice' },
 };
 const NEXT_TITLE = {
   doctor: 'Bệnh nhân tiếp theo',
@@ -63,13 +72,17 @@ const Loading = () => (
 const StaffHome = ({ user, navigation, onEditProfile }) => {
   const { width } = useWindowDimensions();
   const wide = width >= Layout.wide;
-  const { loading, schedule, tasks, nextUp } = useStaffHome(user);
+  const { loading, schedule, tasks, nextUp, reload } = useStaffHome(user);
+  useRefreshOnFocus(navigation, reload, { domains: ['visits', 'prescriptions', 'imaging'] });
   const role = user.role;
+  const isPlatformAdmin = ['admin', 'system_admin'].includes(role);
   const primary = PRIMARY_ACTION[role];
   const pendingCount = tasks.filter(t => t.count > 0).length;
   const today = new Date().toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' });
 
   const openVisit = (v) => {
+    if (role === 'hospital_admin') return navigation.navigate('ClinicDashboard');
+    if (isPlatformAdmin) return navigation.navigate('AdminBackoffice');
     if (role === 'receptionist') return navigation.navigate('NurseReception', { tab: 'myQueue' });
     if (role === 'nurse') return navigation.navigate('NurseTriage');
     if (role === 'pharmacist') return isFeatureEnabled('pharmacy') ? navigation.navigate('PharmacyQueue') : null;
@@ -99,8 +112,9 @@ const StaffHome = ({ user, navigation, onEditProfile }) => {
           </View>
         ) : null}
 
-        {/* Nhân viên vệ sinh không có lịch trực trong module lịch (BE từ chối) — không hiện ca trực / liên kết bị 403 */}
+        {/* Nhân viên vệ sinh & quản trị nền tảng không có lịch trực trong module lịch (BE từ chối) — không hiện ca trực / liên kết bị 403 */}
         {role !== 'cleaner' ? (
+          !isPlatformAdmin ? (
           <View style={styles.shift}>
             <Feather name="clock" size={16} color={Colors.brandGreen} />
             <Text style={styles.shiftText}>
@@ -116,6 +130,7 @@ const StaffHome = ({ user, navigation, onEditProfile }) => {
               {({ hovered }) => <Text style={[styles.link, hovered && styles.linkHover]}>Xem lịch trực</Text>}
             </Pressable>
           </View>
+          ) : null
         ) : null}
 
         <View style={[styles.columns, wide && styles.columnsWide]}>

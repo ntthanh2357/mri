@@ -16,7 +16,7 @@ const FILTERS = [
   { value: '', label: 'Tất cả' },
   { value: 'in_progress', label: 'Đang xử trí' },
   { value: 'closed', label: 'Đã đóng' },
-  { value: 'cancelled', label: 'Báo nhầm' },
+  { value: 'cancelled_false_alarm', label: 'Báo nhầm' },
 ];
 const STATUS = {
   active: 'Đang kích hoạt',
@@ -27,6 +27,7 @@ const STATUS = {
   resolved: 'Đã giải quyết',
   closed: 'Đã đóng',
   cancelled: 'Báo nhầm',
+  cancelled_false_alarm: 'Báo nhầm',
 };
 
 const EmergencyHistoryScreen = ({ navigation }) => {
@@ -73,13 +74,16 @@ const EmergencyHistoryScreen = ({ navigation }) => {
                   const open = expanded === alert._id;
                   const location = [alert.location?.department, alert.location?.roomNumber, alert.location?.bedNumber].filter(Boolean).join(' · ');
                   return (
-                    <WorkCard key={alert._id} tone={alert.level === 'RED' && !['closed', 'cancelled', 'resolved'].includes(alert.status) ? 'alert' : undefined}>
+                    <WorkCard key={alert._id} tone={alert.level === 'RED' && !['closed', 'cancelled', 'cancelled_false_alarm', 'resolved'].includes(alert.status) ? 'alert' : undefined}>
                       <View style={w.head}>
                         <Text style={w.title}>{personName(alert.patientId)} · Mức {alert.level === 'RED' ? 'Đỏ' : alert.level === 'ORANGE' ? 'Cam' : alert.level}</Text>
                         <Text style={w.status}>{STATUS[alert.status] || alert.status}</Text>
                       </View>
                       <Text style={w.meta}>{fmtDateTime(alert.triggeredAt)}{location ? ` · ${location}` : ''} · Kích hoạt bởi {personName(alert.triggeredByUserId)}</Text>
-                      {alert.triggerReason ? <Text style={w.body}>{alert.triggerReason}</Text> : null}
+                      {(() => {
+                        const reasonText = alert.triggerReason || alert.clinicalSeverity?.reasonNotes || alert.isbarHandoff?.situation;
+                        return reasonText ? <Text style={w.body}>{reasonText}</Text> : null;
+                      })()}
                       {open ? (alert.timelineMilestones || []).map((m, i) => (
                         <Text key={i} style={w.meta}>{fmtDateTime(m.timestamp)} · {m.action}{m.performedByName ? ` · ${m.performedByName}` : ''}</Text>
                       )) : null}

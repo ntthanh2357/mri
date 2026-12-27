@@ -5,11 +5,11 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
   TextInput,
   ActivityIndicator,
   useWindowDimensions,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import { useMedicalRecordForm } from '../controllers/useMedicalRecordForm';
 import { apiRequest } from '../utils/apiClient';
@@ -85,12 +85,13 @@ const MedicalRecordFormScreen = ({ navigation, route }) => {
   };
 
   const toggleChuyenKhoa = (field) => {
-    const current = formData.huongDieuTri?.chuyenKhoa || {};
+    const raw = formData.huongDieuTri?.chuyenKhoa;
+    const current = raw && typeof raw === 'object' ? raw : { phauThuat: false, xaTri: false, hoaTri: false };
     updateField('huongDieuTri', 'chuyenKhoa', { ...current, [field]: !current[field] });
   };
 
-  const phanBiet = formData.chanDoan?.phanBiet || {};
-  const chuyenKhoa = formData.huongDieuTri?.chuyenKhoa || {};
+  const phanBiet = formData.chanDoan?.phanBiet && typeof formData.chanDoan.phanBiet === 'object' ? formData.chanDoan.phanBiet : {};
+  const chuyenKhoa = formData.huongDieuTri?.chuyenKhoa && typeof formData.huongDieuTri.chuyenKhoa === 'object' ? formData.huongDieuTri.chuyenKhoa : {};
 
   const [warnings, setWarnings] = useState([]);
   const [checking, setChecking] = useState(false);
@@ -141,14 +142,15 @@ const MedicalRecordFormScreen = ({ navigation, route }) => {
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="MedicalRecordForm">
       <SafeAreaView style={styles.container}>
-        {!isDesktop && (
-          <View style={styles.header}>
-            <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
-              <Text style={styles.backButtonText}>← Quay lại</Text>
-            </TouchableOpacity>
-            <Text style={styles.headerTitle}>Bệnh án</Text>
-          </View>
-        )}
+        <View style={styles.header}>
+          <TouchableOpacity
+            onPress={() => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate('EMRDashboard'))}
+            style={styles.backButton}
+          >
+            <Text style={styles.backButtonText}>← Quay lại</Text>
+          </TouchableOpacity>
+          <Text style={styles.headerTitle}>Bệnh án Ung thư Não</Text>
+        </View>
 
         <ScrollView contentContainerStyle={styles.scrollContainer} keyboardShouldPersistTaps="handled">
           <View style={styles.titleBlock}>
@@ -493,6 +495,21 @@ const MedicalRecordFormScreen = ({ navigation, route }) => {
                   multiline
                   textAlignVertical="top"
                 />
+                {checking && (
+                  <Text style={styles.hintText}>Đang kiểm tra an toàn dược lâm sàng (CDSS)...</Text>
+                )}
+                {warnings.length > 0 && (
+                  <View style={{ marginTop: 8, padding: 10, borderRadius: 8, backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FECACA' }}>
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: '#991B1B', marginBottom: 4 }}>
+                      ⚠️ Cảnh báo an toàn dược lâm sàng ({warnings.length}):
+                    </Text>
+                    {warnings.map((w, idx) => (
+                      <Text key={idx} style={{ fontSize: 12, color: '#7F1D1D', marginBottom: 2 }}>
+                        • [{w.severity || 'WARN'}] {w.message}
+                      </Text>
+                    ))}
+                  </View>
+                )}
               </View>
             </View>
 

@@ -4,7 +4,7 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
+  StyleSheet,
   TextInput,
   ActivityIndicator,
   useWindowDimensions,
@@ -73,7 +73,7 @@ const DocCard = ({ slot, savedDocs = [], onPress }) => {
   const hasManual = savedDocs.some((d) => d.storageType === 'manual');
 
   const statusText = () => {
-    if (!hasSaved) return 'Chưa có — nhấn để thêm';
+    if (!hasSaved) return 'Chưa có';
     const parts = [];
     if (uploadCount > 0) parts.push(`${uploadCount} file`);
     if (hasManual) parts.push('Đã điền tay');
@@ -364,6 +364,13 @@ const PatientRecordsScreen = ({ navigation }) => {
               <Text style={recStyles.navyText}>
                 Chỉ để xem — không thay thế bệnh án điện tử và không dùng để kê toa hay chẩn đoán.
               </Text>
+              <TouchableOpacity
+                style={recStyles.vaultBtn}
+                onPress={() => navigation.navigate('RecordVault')}
+                activeOpacity={0.8}
+              >
+                <Text style={recStyles.vaultBtnText}>Mở sổ tự khai (12 biểu mẫu) →</Text>
+              </TouchableOpacity>
             </SideCard>
           </View>
         </View>
@@ -372,7 +379,7 @@ const PatientRecordsScreen = ({ navigation }) => {
   );
 };
 
-const recStyles = {
+const recStyles = StyleSheet.create({
   columns: { gap: 20 },
   columnsWide: { flexDirection: 'row', alignItems: 'flex-start' },
   mainCol: { gap: 16 },
@@ -385,6 +392,8 @@ const recStyles = {
   bar: { height: 8, borderRadius: 4, backgroundColor: '#EEF2F7', overflow: 'hidden' },
   barFill: { height: '100%', borderRadius: 4 },
   navyText: { fontSize: 13, lineHeight: 20, color: '#C9D6EA' },
-};
+  vaultBtn: { marginTop: 10, backgroundColor: '#10B981', borderRadius: 10, paddingVertical: 10, paddingHorizontal: 14, alignItems: 'center' },
+  vaultBtnText: { fontSize: 13, fontWeight: '700', color: '#FFFFFF' },
+});
 
 export default PatientRecordsScreen;

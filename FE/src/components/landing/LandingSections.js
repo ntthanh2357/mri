@@ -1,9 +1,9 @@
-import React from 'react';
-import { View, Text, TouchableOpacity, Image, StyleSheet, Platform } from 'react-native';
+import React, { useState } from 'react';
+import { View, Text, TouchableOpacity, Image, StyleSheet, Platform, Modal, ScrollView } from 'react-native';
 import {
   Brain, Sparkles, FileText, HeartPulse, ArrowRight, Phone, Mail, MapPin, CheckCircle2,
   ClipboardList, Stethoscope, ScanLine, BadgeCheck, User, Users, Building2, ShieldCheck,
-  Siren, CalendarCheck, LifeBuoy, CircleHelp, SquareCheckBig,
+  Siren, CalendarCheck, LifeBuoy, CircleHelp, SquareCheckBig, X,
 } from 'lucide-react';
 
 const IMG = {
@@ -210,8 +210,29 @@ const HelpCard = ({ icon: Icon, title, links, style }) => (
   </Reveal>
 );
 
+const PUBLIC_FAQS = [
+  {
+    q: 'Kết quả phân tích AI có thay thế bác sĩ không?',
+    a: 'Không. AI chỉ đóng vai trò hỗ trợ sàng lọc, khoanh vùng tổn thương và tóm tắt thông số. Mọi chẩn đoán chính thức đều do bác sĩ chuyên khoa xem xét và ký duyệt.',
+  },
+  {
+    q: 'Tôi có thể xem phim MRI và tải báo cáo ở đâu?',
+    a: 'Sau khi đăng nhập tài khoản bệnh nhân, bạn vào mục Lịch sử chụp MRI / Kết quả để xem ảnh lát cắt, giải thích dễ hiểu và tải báo cáo PDF đã ký số.',
+  },
+  {
+    q: 'Chia sẻ bệnh án qua mã QR hoạt động thế nào?',
+    a: 'Bạn có thể chọn từng nhóm dữ liệu muốn chia sẻ (phim, xét nghiệm, toa thuốc, giấy tờ tự quét) và tạo mã QR có hiệu lực 5 phút để bác sĩ tại cơ sở khác xem trực tiếp.',
+  },
+  {
+    q: 'Cần hỗ trợ kỹ thuật hoặc đặt lịch khám liên hệ qua đâu?',
+    a: `Bạn có thể gọi trực tiếp Hotline ${SUPPORT_HOTLINE} (${SUPPORT_HOURS_SHORT}) hoặc gửi email về support@neuroscan.com.`,
+  },
+];
+
 // ── Các section bên dưới hero ────────────────────────────────────────────────
-export const LandingBody = ({ isDesktop, onSectionLayout, onLogin, onRegister = onLogin, onCall, onEmail }) => {
+export const LandingBody = ({ isDesktop, onSectionLayout, onLogin, onRegister = onLogin, onPrivacy, onCall, onEmail }) => {
+  const [activeService, setActiveService] = useState(null);
+  const [showFaq, setShowFaq] = useState(false);
   const col = (n) => (isDesktop ? { width: `${100 / n - 2}%` } : { width: '100%' });
   const track = (key) => (e) => onSectionLayout(key, e.nativeEvent.layout.y);
 
@@ -235,10 +256,15 @@ export const LandingBody = ({ isDesktop, onSectionLayout, onLogin, onRegister = 
                   </View>
                   <Text style={s.cardTitle}>{sv.title}</Text>
                   <Text style={s.cardDesc}>{sv.desc}</Text>
-                  <View style={s.cardLink}>
+                  <TouchableOpacity
+                    style={s.cardLink}
+                    onPress={() => setActiveService(sv)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Tìm hiểu thêm về ${sv.title}`}
+                  >
                     <Text style={[s.cardLinkText, { color: sv.color }]}>Tìm hiểu thêm</Text>
                     <ArrowRight size={14} color={sv.color} />
-                  </View>
+                  </TouchableOpacity>
                 </Reveal>
               );
             })}
@@ -439,11 +465,76 @@ export const LandingBody = ({ isDesktop, onSectionLayout, onLogin, onRegister = 
             links={[
               { label: `Hotline ${SUPPORT_HOTLINE} (${SUPPORT_HOURS_SHORT})`, onPress: onCall },
               { label: 'support@neuroscan.com', onPress: onEmail },
-              { label: 'Câu hỏi thường gặp', onPress: onLogin },
+              { label: 'Câu hỏi thường gặp', onPress: () => setShowFaq(true) },
             ]}
           />
         </View>
       </View>
+
+      {/* Modal chi tiết dịch vụ */}
+      <Modal visible={Boolean(activeService)} transparent animationType="fade" onRequestClose={() => setActiveService(null)}>
+        <View style={s.modalOverlay}>
+          <View style={s.modalCard}>
+            <View style={s.modalHead}>
+              <Text style={s.modalTitle}>{activeService?.title || 'Chi tiết dịch vụ'}</Text>
+              <TouchableOpacity onPress={() => setActiveService(null)} accessibilityLabel="Đóng">
+                <X size={20} color={C.muted} />
+              </TouchableOpacity>
+            </View>
+            <Text style={s.modalBody}>{activeService?.desc}</Text>
+            <View style={s.modalActions}>
+              <TouchableOpacity
+                style={s.modalPrimaryBtn}
+                onPress={() => {
+                  setActiveService(null);
+                  onRegister?.();
+                }}
+              >
+                <Text style={s.modalPrimaryText}>Đăng ký / Bắt đầu ngay</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={s.modalGhostBtn} onPress={() => setActiveService(null)}>
+                <Text style={s.modalGhostText}>Đóng</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal câu hỏi thường gặp */}
+      <Modal visible={showFaq} transparent animationType="fade" onRequestClose={() => setShowFaq(false)}>
+        <View style={s.modalOverlay}>
+          <View style={[s.modalCard, { maxWidth: 620, maxHeight: '85%' }]}>
+            <View style={s.modalHead}>
+              <Text style={s.modalTitle}>Câu hỏi thường gặp</Text>
+              <TouchableOpacity onPress={() => setShowFaq(false)} accessibilityLabel="Đóng">
+                <X size={20} color={C.muted} />
+              </TouchableOpacity>
+            </View>
+            <ScrollView style={{ marginVertical: 8 }} showsVerticalScrollIndicator={false}>
+              {PUBLIC_FAQS.map((item) => (
+                <View key={item.q} style={s.faqItem}>
+                  <Text style={s.faqQ}>{item.q}</Text>
+                  <Text style={s.faqA}>{item.a}</Text>
+                </View>
+              ))}
+            </ScrollView>
+            <View style={s.modalActions}>
+              <TouchableOpacity
+                style={s.modalPrimaryBtn}
+                onPress={() => {
+                  setShowFaq(false);
+                  onLogin?.();
+                }}
+              >
+                <Text style={s.modalPrimaryText}>Đăng nhập hệ thống</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={s.modalGhostBtn} onPress={() => setShowFaq(false)}>
+                <Text style={s.modalGhostText}>Đóng</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* Chân trang */}
       <View style={s.footer}>
@@ -461,15 +552,29 @@ export const LandingBody = ({ isDesktop, onSectionLayout, onLogin, onRegister = 
             <View style={s.footerRow}><MapPin size={14} color="#7FD1B4" /><Text style={s.footerText}>Đà Nẵng, Việt Nam</Text></View>
           </View>
           <View style={isDesktop ? { flex: 1 } : null}>
-            <Text style={s.footerHead}>Lưu ý lâm sàng</Text>
+            <Text style={s.footerHead}>Lưu ý lâm sàng & Pháp lý</Text>
             <View style={s.footerRow}>
               <ShieldCheck size={14} color="#7FD1B4" style={{ marginTop: 3 }} />
               <Text style={s.footerText}>Kết quả AI chỉ mang tính hỗ trợ. Chẩn đoán cuối cùng do bác sĩ chuyên khoa ký duyệt.</Text>
             </View>
+            {onPrivacy ? (
+              <TouchableOpacity
+                style={[s.footerRow, { marginTop: 10 }]}
+                onPress={onPrivacy}
+                accessibilityRole="link"
+                accessibilityLabel="Chính sách bảo vệ dữ liệu cá nhân"
+              >
+                <Text style={[s.footerText, { color: '#7FD1B4', textDecorationLine: 'underline', fontWeight: '600' }]}>
+                  Chính sách bảo vệ dữ liệu cá nhân
+                </Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         </View>
         <View style={[s.container, s.footerBottom]}>
-          <Text style={s.footerSmall}>© 2026 NeuroScan AI. Bảo lưu mọi quyền.</Text>
+          <Text style={s.footerSmall}>
+            © 2026 NeuroScan AI · Đơn vị vận hành: [ĐIỀN: Tên pháp nhân] · MST/GPHĐ: [ĐIỀN: Mã số thuế / Giấy phép KCB]. Bảo lưu mọi quyền.
+          </Text>
         </View>
       </View>
     </>
@@ -617,4 +722,17 @@ const s = StyleSheet.create({
   helpTitle: { color: C.blueDark, fontSize: 34, fontWeight: '800', marginBottom: 20, letterSpacing: -0.5 },
   helpLinkRow: { alignSelf: 'flex-start', marginBottom: 14 },
   helpLink: { color: C.blue, fontSize: 16, fontWeight: '500', textDecorationLine: 'underline' },
+  modalOverlay: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.55)', justifyContent: 'center', alignItems: 'center', padding: 20 },
+  modalCard: { width: '100%', maxWidth: 480, backgroundColor: C.white, borderRadius: 18, padding: 24, borderWidth: 1, borderColor: C.line },
+  modalHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 },
+  modalTitle: { fontSize: 19, fontWeight: '800', color: C.navy, flex: 1 },
+  modalBody: { fontSize: 15, lineHeight: 24, color: C.body, marginBottom: 20 },
+  modalActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 12 },
+  modalPrimaryBtn: { backgroundColor: C.blue, paddingVertical: 10, paddingHorizontal: 18, borderRadius: 8 },
+  modalPrimaryText: { color: C.white, fontSize: 14, fontWeight: '700' },
+  modalGhostBtn: { borderWidth: 1, borderColor: C.line, paddingVertical: 10, paddingHorizontal: 16, borderRadius: 8 },
+  modalGhostText: { color: C.body, fontSize: 14, fontWeight: '600' },
+  faqItem: { paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.line },
+  faqQ: { fontSize: 15, fontWeight: '700', color: C.ink, marginBottom: 4 },
+  faqA: { fontSize: 14, lineHeight: 22, color: C.body },
 });

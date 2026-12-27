@@ -9,14 +9,15 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Modal,
-  SafeAreaView,
   useWindowDimensions,
   Platform,
   Alert,
   TextInput,
   Linking,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { get, post, put } from '../services/api.service';
+import { markDomainDirty } from '../utils/dataInvalidation';
 import Config from '../constants/config';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import { CheckCircle2, Edit3, X, Activity, Scan, ArrowLeft, Download, ShieldCheck, QrCode, FileText, ZoomIn, Save, AlertTriangle, Brain } from 'lucide-react';
@@ -26,6 +27,7 @@ import FormattedConsensusMessage from '../components/FormattedConsensusMessage';
 import InteractiveRoiDrawer from '../components/InteractiveRoiDrawer';
 import AiResultPatientCard from '../components/patient/AiResultPatientCard';
 import DicomWebViewer from '../components/DicomWebViewer';
+import TumorTreatmentGuidelineCard from '../components/TumorTreatmentGuidelineCard';
 import styles from './ImagingResultScreen.styles';
 import PressableScale from '../components/PressableScale';
 import FadeIn from '../components/FadeIn';
@@ -65,7 +67,8 @@ const ImagingResultScreen = ({ route, navigation }) => {
   const [localUser, setLocalUser] = useState(null);
   const [userLoading, setUserLoading] = useState(true);
   const isTechnician = localUser?.role === 'technician';
-  const canReviewAI = ['doctor', 'radiologist', 'department_head', 'admin'].includes(localUser?.role);
+  const isPatient = localUser?.role === 'patient';
+  const canReviewAI = ['doctor', 'radiologist', 'department_head'].includes(localUser?.role);
   const canViewStaffAi = canReviewAI || isTechnician;
   // Máy chủ quyết định ai được ký: Bác sĩ CĐHA, Trưởng khoa đã được cấp quyền, hoặc bác sĩ chỉ định khi viện không có Bác sĩ CĐHA
   const [signPermission, setSignPermission] = useState(null);
@@ -82,12 +85,12 @@ const ImagingResultScreen = ({ route, navigation }) => {
 
   // Structured Brain Tumor Report + RANO + Critical Finding + Addendum States
   const [structuredReport, setStructuredReport] = useState({
-    hemisphere: 'right',
-    lobe: 'frontal',
-    axialLocation: 'intra_axial',
-    measurements: { d1Mm: 32, d2Mm: 26, d3Mm: 24, crossProductMm2: 832, sliceIndex: 1, seriesType: 'T1C+' },
-    enhancement: 'ring_enhancing',
-    peritumoralEdema: 'moderate',
+    hemisphere: 'none',
+    lobe: 'none',
+    axialLocation: 'none',
+    measurements: { d1Mm: 0, d2Mm: 0, d3Mm: 0, crossProductMm2: 0, sliceIndex: 1, seriesType: 'T1C+' },
+    enhancement: 'none',
+    peritumoralEdema: 'none',
     necrosis: false,
     hemorrhage: false,
     midlineShiftMm: 0,
@@ -244,7 +247,7 @@ const ImagingResultScreen = ({ route, navigation }) => {
         Alert.alert('Chưa tải được báo cáo', res?.message || 'Chưa thể xuất báo cáo PDF lúc này.');
         return;
       }
-      if (Platform.OS === 'web') window.open(url, '_blank');
+      if (Platform.OS === 'web') window.open(url, '_blank', 'noopener,noreferrer');
       else await Linking.openURL(url);
     } catch (err) {
       console.error('Lỗi tải PDF:', err);
@@ -570,7 +573,9 @@ const ImagingResultScreen = ({ route, navigation }) => {
     setCompletingVisit(true);
     try {
       const docName = localUser?.profile?.fullName || localUser?.profile?.name || localUser?.email || 'Bác sĩ chuyên khoa';
-      const updatedImages = Array.from(new Set([...result.images, ...extraImages]));
+      const updatedImages = Array.isArray(result?.images)
+        ? result.images.filter((img) => typeof img === 'string' && !img.startsWith('data:'))
+        : [];
       const updateRes = await put(`/api/v1/imaging/${resultId}`, {
         findings: findingsText.trim(),
         conclusion: conclusionText.trim(),
@@ -588,11 +593,8 @@ const ImagingResultScreen = ({ route, navigation }) => {
         setResult(updateRes.data);
       }
 
-      if (visitId) {
-        const isPdOrCritical = updateRes?.data?.structuredReport?.rano?.category === 'PD' || updateRes?.data?.criticalFinding?.isCritical || route.params?.visitStatus === 'chờ hội chẩn';
-        const nextVisitStatus = isPdOrCritical ? 'chờ hội chẩn' : 'chờ bác sĩ đọc';
-        try { await put(`/api/v1/visits/${visitId}/status`, { status: nextVisitStatus }); } catch (_) {}
-      }
+      // BE updateImagingResult đã tự cập nhật mriStatus, trạng thái lượt khám (bao gồm chờ hội chẩn) và MriSlot
+      markDomainDirty('imaging', 'visits');
 
       if (Platform.OS === 'web') {
         alert('Đã ký số báo cáo CĐHA có cấu trúc (kèm RANO) và hoàn tất ca đọc phim.');
@@ -619,9 +621,11 @@ const ImagingResultScreen = ({ route, navigation }) => {
       if (res?.success && res?.data) {
         setResult(res.data);
         if (Platform.OS === 'web') alert('Đã xác nhận tiếp nhận Cảnh báo Đỏ CĐHA (Critical Finding).');
+        else Alert.alert('Thành công', 'Đã xác nhận tiếp nhận Cảnh báo Đỏ CĐHA (Critical Finding).');
       }
     } catch (err) {
       if (Platform.OS === 'web') alert('Lỗi xác nhận cảnh báo: ' + (err.message || ''));
+      else Alert.alert('Lỗi', err.message || 'Không thể xác nhận cảnh báo.');
     } finally {
       setAcknowledgingCritical(false);
     }
@@ -666,11 +670,12 @@ const ImagingResultScreen = ({ route, navigation }) => {
   const handleCreateAddendum = async () => {
     if (!addendumContent.trim()) {
       if (Platform.OS === 'web') alert('Vui lòng nhập nội dung bản bổ sung / đính chính (Addendum).');
+      else Alert.alert('Thông báo', 'Vui lòng nhập nội dung bản bổ sung / đính chính (Addendum).');
       return;
     }
     setSubmittingAddendum(true);
     try {
-      const addendumPath = localUser?.role === 'radiologist' ? 'addendum' : 'clinical-addendum';
+      const addendumPath = ['radiologist', 'department_head'].includes(localUser?.role) ? 'addendum' : 'clinical-addendum';
       const res = await post(`/api/v1/imaging/${resultId}/${addendumPath}`, {
         content: addendumContent.trim(),
         reason: addendumReason.trim() || 'Bổ sung nhận định chuyên môn sau hội chẩn'
@@ -680,9 +685,11 @@ const ImagingResultScreen = ({ route, navigation }) => {
         setAddendumContent('');
         setAddendumReason('');
         if (Platform.OS === 'web') alert('Đã phát hành bản bổ sung (Addendum) thành công.');
+        else Alert.alert('Thành công', 'Đã phát hành bản bổ sung (Addendum) thành công.');
       }
     } catch (err) {
       if (Platform.OS === 'web') alert('Lỗi tạo Addendum: ' + (err.message || ''));
+      else Alert.alert('Lỗi', err.message || 'Không thể tạo Addendum.');
     } finally {
       setSubmittingAddendum(false);
     }
@@ -790,9 +797,11 @@ const ImagingResultScreen = ({ route, navigation }) => {
                         onPress={() => {
                           const fullUrl = getImageUrl(result.dicomZipUrl);
                           if (Platform.OS === 'web') {
-                            window.open(fullUrl, '_blank');
+                            window.open(fullUrl, '_blank', 'noopener,noreferrer');
                           } else {
-                            Alert.alert('Tải phim DICOM', `Mở liên kết tải: ${fullUrl}`);
+                            Linking.openURL(fullUrl).catch(() =>
+                              Alert.alert('Lỗi tải phim', 'Không thể mở liên kết tải bộ phim DICOM.')
+                            );
                           }
                         }}
                       >
@@ -837,9 +846,11 @@ const ImagingResultScreen = ({ route, navigation }) => {
                       onPress={() => {
                         const fullUrl = getImageUrl(result.dicomZipUrl);
                         if (Platform.OS === 'web') {
-                          window.open(fullUrl, '_blank');
+                          window.open(fullUrl, '_blank', 'noopener,noreferrer');
                         } else {
-                          Alert.alert('Tải phim DICOM', `Mở liên kết tải: ${fullUrl}`);
+                          Linking.openURL(fullUrl).catch(() =>
+                            Alert.alert('Lỗi tải phim', 'Không thể mở liên kết tải bộ phim DICOM.')
+                          );
                         }
                       }}
                     >
@@ -851,16 +862,18 @@ const ImagingResultScreen = ({ route, navigation }) => {
                   )}
                 </View>
 
-                <View style={styles.hospitalHeader}>
-                  <View style={styles.hospitalInfo}>
-                    <Text style={styles.deptText}>SỞ Y TẾ: {SHORT_BLANK}</Text>
-                    <Text style={styles.hospitalName}>CƠ SỞ KCB: {PAPER_BLANK}</Text>
+                {!isPatient && (
+                  <View style={styles.hospitalHeader}>
+                    <View style={styles.hospitalInfo}>
+                      <Text style={styles.deptText}>SỞ Y TẾ: {SHORT_BLANK}</Text>
+                      <Text style={styles.hospitalName}>CƠ SỞ KCB: {PAPER_BLANK}</Text>
+                    </View>
+                    <View style={styles.recordMeta}>
+                      <Text style={styles.metaLabelText}>Mã y tế: <Text style={styles.metaValText}>{result.medicalId}</Text></Text>
+                      <Text style={styles.metaLabelText}>Số bệnh án: <Text style={styles.metaValText}>{result.medicalRecordNumber || 'N/A'}</Text></Text>
+                    </View>
                   </View>
-                  <View style={styles.recordMeta}>
-                    <Text style={styles.metaLabelText}>Mã y tế: <Text style={styles.metaValText}>{result.medicalId}</Text></Text>
-                    <Text style={styles.metaLabelText}>Số bệnh án: <Text style={styles.metaValText}>{result.medicalRecordNumber || 'N/A'}</Text></Text>
-                  </View>
-                </View>
+                )}
 
                 <Text style={styles.sheetTitle}>
                   KẾT QUẢ CHẨN ĐOÁN HÌNH ẢNH {result.imagingType}
@@ -885,7 +898,7 @@ const ImagingResultScreen = ({ route, navigation }) => {
                   <View style={styles.gridRow}>
                     <View style={[styles.gridCell, { flex: 3 }]}>
                       <Text style={styles.fieldLabel}>Địa chỉ:</Text>
-                      <Text style={styles.fieldVal}>{result.address || 'Hòa Xuân, Cẩm Lệ, Đà Nẵng'}</Text>
+                      <Text style={styles.fieldVal}>{result.address || PAPER_BLANK}</Text>
                     </View>
                   </View>
 
@@ -919,7 +932,7 @@ const ImagingResultScreen = ({ route, navigation }) => {
             <View style={styles.sectionDivider} />
 
             {/* 🚨 Cảnh báo Đỏ CĐHA (Critical Finding Banner - ACR Standard) */}
-            {!isTechnician && Boolean(result.criticalFinding?.isCritical) && (
+            {!isTechnician && !isPatient && Boolean(result.criticalFinding?.isCritical) && (
               <View style={{ backgroundColor: '#FEF2F2', borderWidth: 2, borderColor: '#DC2626', borderRadius: 10, padding: 14, marginBottom: 16 }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
@@ -1033,7 +1046,7 @@ const ImagingResultScreen = ({ route, navigation }) => {
                       isPseudoprogressionSuspected: m.isPseudoprogressionSuspected,
                     },
                   }));
-                  const ranoLine = `[Đo lường Mini-PACS RANO trên chuỗi ${m.seriesType} - Lát #${m.sliceIndex}]: Kích thước hai đường kính vuông góc lớn nhất d₁ × d₂ = ${m.d1Mm} × ${m.d2Mm} mm (Tích diện tích = ${m.crossProductMm2} mm²). Phân류 đáp ứng RANO: ${m.category}${m.changePercent !== null ? ` (${m.changePercent > 0 ? '+' : ''}${m.changePercent}%)` : ''}.`;
+                  const ranoLine = `[Đo lường Mini-PACS RANO trên chuỗi ${m.seriesType} - Lát #${m.sliceIndex}]: Kích thước hai đường kính vuông góc lớn nhất d₁ × d₂ = ${m.d1Mm} × ${m.d2Mm} mm (Tích diện tích = ${m.crossProductMm2} mm²). Phân loại đáp ứng RANO: ${m.category}${m.changePercent !== null ? ` (${m.changePercent > 0 ? '+' : ''}${m.changePercent}%)` : ''}.`;
                   if (!findingsText.includes('[Đo lường Mini-PACS RANO')) {
                     setFindingsText((prev) => (prev ? `${prev}\n${ranoLine}` : ranoLine));
                   }
@@ -1247,7 +1260,7 @@ const ImagingResultScreen = ({ route, navigation }) => {
                       {sliceEdited && sliceOrigClass ? ` • AI ban đầu: ${sliceOrigClass.toUpperCase()}` : ''}
                     </Text>
                     <Text style={{ fontSize: 13, color: '#1E293B', marginBottom: 8 }}>
-                      - Độ tự tin AI: <Text style={{ fontWeight: 'bold' }}>{sliceDisplay.confidence ?? 0}%</Text>
+                      - Độ tự tin AI: <Text style={{ fontWeight: 'bold' }}>{sliceDisplay.confidence != null ? (Number(sliceDisplay.confidence) <= 1 ? Math.round(Number(sliceDisplay.confidence) * 100) : Math.round(Number(sliceDisplay.confidence))) : 0}%</Text>
                     </Text>
                     {sliceDisplay.tumor_location && (
                       <Text style={{ fontSize: 13, color: '#1E293B', marginBottom: 8 }}>
@@ -1502,17 +1515,43 @@ const ImagingResultScreen = ({ route, navigation }) => {
                 <View style={styles.sectionDivider} />
 
                 <View style={styles.findingsSection}>
-              {/* 🧠 Biểu mẫu Báo cáo CĐHA U não có cấu trúc (Structured Brain Tumor Report + RANO) */}
+              {/* 🧠 Biểu mẫu Báo cáo CĐHA U não có cấu trúc (Structured Brain Tumor Report + RANO) — ẩn khỏi bệnh nhân */}
+              {!isPatient && (
               <View style={{ backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 10, padding: 14, marginBottom: 18 }}>
-                <Text style={[styles.sectionHeading, { marginBottom: 10, color: '#0F172A' }]}>
-                  BẢNG THÔNG SỐ ĐỊNH LƯỢNG U NÃO & TIÊU CHUẨN RANO (NEURO-ONCOLOGY STRUCTURED REPORT)
-                </Text>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                  <Text style={[styles.sectionHeading, { marginBottom: 0, color: '#0F172A' }]}>
+                    BẢNG THÔNG SỐ ĐỊNH LƯỢNG U NÃO & TIÊU CHUẨN RANO (NEURO-ONCOLOGY STRUCTURED REPORT)
+                  </Text>
+                  {canSignReport && !result.isSigned && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setStructuredReport((p) => ({
+                          ...p,
+                          hemisphere: 'none',
+                          lobe: 'none',
+                          axialLocation: 'none',
+                          measurements: { ...(p.measurements || {}), d1Mm: 0, d2Mm: 0, d3Mm: 0, crossProductMm2: 0 },
+                          enhancement: 'none',
+                          peritumoralEdema: 'none',
+                          midlineShiftMm: 0,
+                          herniation: 'none',
+                          rano: { ...(p.rano || {}), category: 'N/A', changePercent: null },
+                        }));
+                        setIsCriticalFlag(false);
+                      }}
+                      style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: 5, backgroundColor: '#E2E8F0' }}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155' }}>Không có tổn thương / Đặt lại số đo</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
 
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginBottom: 10 }}>
                   <View style={{ flex: 1, minWidth: 150 }}>
                     <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569', marginBottom: 4 }}>Bán cầu não:</Text>
                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
                       {[
+                        { k: 'none', l: 'Không u' },
                         { k: 'right', l: 'Bán cầu Phải' },
                         { k: 'left', l: 'Bán cầu Trái' },
                         { k: 'bilateral', l: 'Hai bên' },
@@ -1602,9 +1641,9 @@ const ImagingResultScreen = ({ route, navigation }) => {
                     )}
                   </View>
 
-                  {canSignReport && !result.isSigned && (
+                  {canSignReport && !result.isSigned ? (
                     <TouchableOpacity
-                      onPress={() => setIsCriticalFlag(!isCriticalFlag)}
+                      onPress={() => setIsCriticalFlag((prev) => !prev)}
                       style={{
                         paddingVertical: 8,
                         paddingHorizontal: 12,
@@ -1618,9 +1657,10 @@ const ImagingResultScreen = ({ route, navigation }) => {
                         {isCriticalFlag ? '🚨 ĐÃ BẬT CẢNH BÁO ĐỎ (CRITICAL ALERT)' : '⚠️ Gắn cờ Cảnh báo Đỏ (Critical Finding)'}
                       </Text>
                     </TouchableOpacity>
-                  )}
+                  ) : null}
                 </View>
               </View>
+              )}
 
               <Text style={styles.sectionHeading}>MÔ TẢ HÌNH ẢNH Y KHOA</Text>
               {canSignReport && !result.isSigned ? (
@@ -1648,6 +1688,33 @@ const ImagingResultScreen = ({ route, navigation }) => {
                   <Text style={styles.conclusionBody}>{result.conclusion}</Text>
                 )}
               </View>
+
+              {/* CDSS Gợi ý phác đồ điều trị theo loại khối u (NCCN / EANO / WHO CNS5) */}
+              {!isTechnician && (
+                <TumorTreatmentGuidelineCard
+                  detectedTumor={
+                    aiResult?.class_name ||
+                    aiResult?.prediction ||
+                    result?.aiReport?.class_name ||
+                    result?.aiReport?.prediction ||
+                    conclusionText ||
+                    result?.conclusion
+                  }
+                  patientContext={{
+                    age: result?.patientAge || result?.patientId?.profile?.age,
+                    d1Mm: result?.structuredReport?.measurements?.d1Mm,
+                    allergies: result?.patientId?.profile?.allergies,
+                  }}
+                  onApplyTemplate={
+                    canSignReport && !result.isSigned
+                      ? (template) =>
+                          setConclusionText((prev) =>
+                            prev && prev.trim() ? `${prev.trim()}\n${template}` : template
+                          )
+                      : null
+                  }
+                />
+              )}
 
               {canSignReport && !result.isSigned && signPermission?.requiresReason && (
                 <View style={{ marginBottom: 8 }}>
@@ -1836,7 +1903,7 @@ const ImagingResultScreen = ({ route, navigation }) => {
                 isSigned={result.isSigned}
                 radiologist={result.radiologist}
                 signedAt={result.signedAt || result.reportDate}
-                doctorCchn={result.radiologistCchn || '004128/BYT-CCHN'}
+                doctorCchn={result.radiologistCchn || ''}
                 digitalSignatureMetadata={result.digitalSignatureMetadata}
               />
 

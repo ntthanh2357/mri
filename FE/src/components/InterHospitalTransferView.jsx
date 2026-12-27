@@ -102,11 +102,21 @@ export default function InterHospitalTransferView({ currentUser }) {
     });
   }, [transfers, activeTab, searchQuery]);
 
+  const isRealEmail = (e) => {
+    const clean = String(e || '').trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) && !clean.toLowerCase().endsWith('.local');
+  };
+
+  const resolveTransferEmail = (item) => {
+    const pt = item?.patient_id;
+    const candidates = [item?.recipientEmail, pt?.profile?.notificationEmail, pt?.email, pt?.profile?.email];
+    return candidates.find(isRealEmail)?.trim() || '';
+  };
+
   // Mở modal gửi email
   const openSendModal = (item) => {
     setSendModalItem(item);
-    const defaultEmail = item.recipientEmail || item.patient_id?.email || item.patient_id?.profile?.email || '';
-    setRecipientEmailInput(defaultEmail);
+    setRecipientEmailInput(resolveTransferEmail(item));
     setSendSuccessResult(null);
   };
 
@@ -319,7 +329,7 @@ export default function InterHospitalTransferView({ currentUser }) {
                     <span className="text-slate-400 block mb-0.5">Email người nhận (Bệnh nhân):</span>
                     <p className="font-mono font-semibold text-slate-800 flex items-center gap-1">
                       <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      {item.recipientEmail || item.patient_id?.email || 'Chưa cung cấp email'}
+                      {resolveTransferEmail(item) || 'Chưa cung cấp email'}
                     </p>
                   </div>
                 </div>
@@ -413,7 +423,7 @@ export default function InterHospitalTransferView({ currentUser }) {
                     </button>
                   )}
 
-                  {isReceptionistOrStaff && (
+                  {isReceptionistOrStaff && item.status !== 'cancelled' && (
                     <button
                       onClick={() => openSendModal(item)}
                       disabled={actionLoading}
@@ -580,22 +590,37 @@ export default function InterHospitalTransferView({ currentUser }) {
                   {detailModalItem.packageSnapshot.conclusion && (
                     <p className="text-slate-700"><strong>Kết luận:</strong> {detailModalItem.packageSnapshot.conclusion}</p>
                   )}
-                  {detailModalItem.packageSnapshot.aiReport && (
-                    <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] text-slate-600">
-                      <div className="bg-white p-2 rounded-lg border border-indigo-100">
-                        Thể tích u: <strong>{detailModalItem.packageSnapshot.aiReport.tumorVolumeCm3 || 'N/A'} cm³</strong>
+                  {(detailModalItem.packageSnapshot.aiReport || detailModalItem.packageSnapshot.structuredReport) && (() => {
+                    const ai = detailModalItem.packageSnapshot.aiReport || {};
+                    const sr = detailModalItem.packageSnapshot.structuredReport || {};
+                    const volText = ai.tumorVolumeCm3
+                      ? `${ai.tumorVolumeCm3} cm³`
+                      : (sr.measurements?.crossProductMm2 > 0
+                        ? `${sr.measurements.d1Mm || 0}×${sr.measurements.d2Mm || 0} mm (${sr.measurements.crossProductMm2} mm²)`
+                        : 'Chưa đo');
+                    const midlineVal = ai.midlineShiftMm ?? sr.midlineShiftMm;
+                    const midlineText = midlineVal !== undefined && midlineVal !== null && midlineVal !== '' ? `${midlineVal} mm` : 'Chưa ghi nhận';
+                    const aiClassText = ai.malignancyLevel || ai.class_name || ai.predicted_class || ai.tumorType || 'Chưa phân loại';
+                    const confText = typeof ai.confidence === 'number' ? ` (${(ai.confidence > 1 ? ai.confidence : ai.confidence * 100).toFixed(1)}%)` : '';
+                    const locParts = [sr.lobe && sr.lobe !== 'none' ? sr.lobe : null, sr.hemisphere && sr.hemisphere !== 'none' ? sr.hemisphere : null].filter(Boolean).join(', ');
+                    const locText = ai.anatomicalLocation || locParts || 'Chưa ghi nhận';
+                    return (
+                      <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] text-slate-600">
+                        <div className="bg-white p-2 rounded-lg border border-indigo-100">
+                          Kích thước / Thể tích u: <strong>{volText}</strong>
+                        </div>
+                        <div className="bg-white p-2 rounded-lg border border-indigo-100">
+                          Độ lệch đường giữa: <strong>{midlineText}</strong>
+                        </div>
+                        <div className="bg-white p-2 rounded-lg border border-indigo-100">
+                          Phân loại AI: <strong>{aiClassText}{confText}</strong>
+                        </div>
+                        <div className="bg-white p-2 rounded-lg border border-indigo-100">
+                          Vị trí u: <strong>{locText}</strong>
+                        </div>
                       </div>
-                      <div className="bg-white p-2 rounded-lg border border-indigo-100">
-                        Độ lệch đường giữa: <strong>{detailModalItem.packageSnapshot.aiReport.midlineShiftMm || 'N/A'} mm</strong>
-                      </div>
-                      <div className="bg-white p-2 rounded-lg border border-indigo-100">
-                        Mức độ ác tính: <strong>{detailModalItem.packageSnapshot.aiReport.malignancyLevel || 'N/A'}</strong>
-                      </div>
-                      <div className="bg-white p-2 rounded-lg border border-indigo-100">
-                        Vị trí u: <strong>{detailModalItem.packageSnapshot.aiReport.anatomicalLocation || 'N/A'}</strong>
-                      </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   <div className="pt-2 flex flex-wrap gap-2 text-[11px]">
                     {detailModalItem.packageSnapshot.dicom?.zipUrl && (

@@ -8,20 +8,24 @@ import {
   Alert,
   Modal,
   ScrollView,
-  SafeAreaView,
   Platform,
   useWindowDimensions,
   Image,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Config from '../constants/config';
-import { post, setAuthToken, get } from '../services/api.service';
+import { post, setAuthToken, get, getToken } from '../services/api.service';
+import { isRateLimitError } from '../utils/apiErrors';
 import { signInWithGoogleWeb } from '../firebase';
 import styles from './LoginScreen.styles';
 import { Eye, EyeOff, Check, X, CheckCircle2, AlertCircle, Info } from 'lucide-react';
 import { useDialogKeys } from '../utils/useDialogKeys';
-import { passwordPolicyError } from '../utils/passwordPolicy';
+import ForgotPasswordModal from '../components/ForgotPasswordModal';
+import safeStorage from '../utils/safeStorage';
+import { performLogout } from '../utils/logout';
+import { defaultRouteForRole } from '../utils/navigationRef';
 
-const LoginScreen = ({ navigation }) => {
+const LoginScreen = ({ navigation, route }) => {
   const { width } = useWindowDimensions();
   const isDesktop = width > 768;
   const [email, setEmail] = useState('');
@@ -44,19 +48,47 @@ const LoginScreen = ({ navigation }) => {
   const [showTwoFactor, setShowTwoFactor] = useState(false);
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const [twoFactorEmail, setTwoFactorEmail] = useState('');
+  const [pending2FAToken, setPending2FAToken] = useState('');
   const [resendingOtp, setResendingOtp] = useState(false);
+  // Luồng kích hoạt OTP email cho tài khoản bệnh nhân mới (NODE_ENV=production)
+  const [showActivationOtp, setShowActivationOtp] = useState(false);
+  const [activationEmail, setActivationEmail] = useState('');
+  const [activationCode, setActivationCode] = useState('');
+  const [activationError, setActivationError] = useState('');
+  const [resendingActivation, setResendingActivation] = useState(false);
   // [FIX] OTP debug (ENABLE_DEBUG_OTP=true) hiển thị INLINE trong form 2FA,
   // không dùng modal chặn khiến nút "Xác nhận" không bấm được trên web.
   const [debugOtp, setDebugOtp] = useState('');
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
 
-  // Forgot password states
+  // Forgot password modal state
   const [showForgotModal, setShowForgotModal] = useState(false);
-  const [forgotEmail, setForgotEmail] = useState('');
-  const [forgotOtp, setForgotOtp] = useState('');
-  const [forgotNewPassword, setForgotNewPassword] = useState('');
-  const [forgotStep, setForgotStep] = useState(1); // 1 or 2
-  const [forgotLoading, setForgotLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const loadRememberedEmail = async () => {
+      try {
+        const saved = await safeStorage.getItemAsync('remembered_login_email');
+        if (active && saved) {
+          setEmail((prev) => prev || saved);
+          setRememberMe(true);
+        }
+      } catch (_) {}
+    };
+    loadRememberedEmail();
+    return () => { active = false; };
+  }, []);
+
+  const persistRememberedEmail = async (targetEmail) => {
+    try {
+      const normalized = String(targetEmail || '').trim();
+      if (rememberMe && normalized) {
+        await safeStorage.setItemAsync('remembered_login_email', normalized);
+      } else if (!rememberMe) {
+        await safeStorage.removeItemAsync('remembered_login_email');
+      }
+    } catch (_) {}
+  };
 
   // Custom Alert state
   const [customAlert, setCustomAlert] = useState({
@@ -80,9 +112,11 @@ const LoginScreen = ({ navigation }) => {
   useEffect(() => {
     const checkAuth = async () => {
       try {
+        const token = await getToken();
+        if (!token) return;
         const data = await get('/auth/me');
         if (data && data.user) {
-          const destination = (data.user.role === 'admin' || data.user.role === 'system_admin') ? 'AdminBackoffice' : (data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+          const destination = defaultRouteForRole(data.user.role);
           navigation.reset({
             index: 0,
             routes: [{ name: destination }],
@@ -91,12 +125,30 @@ const LoginScreen = ({ navigation }) => {
         }
       } catch (err) {
         console.log('Login auto-login check failed or no token:', err.message);
+        if (!isRateLimitError(err)) {
+          await performLogout().catch(() => {});
+        }
       } finally {
         setCheckingAuth(false);
       }
     };
     checkAuth();
   }, []);
+
+  useEffect(() => {
+    if (route?.params?.requiresVerification) {
+      setShowTwoFactor(false);
+      setShowActivationOtp(true);
+      if (route.params.activationEmail) {
+        const cleanEmail = String(route.params.activationEmail).trim();
+        setActivationEmail(cleanEmail);
+        setEmail(cleanEmail);
+      }
+      setActivationCode('');
+      setActivationError('');
+      setDebugOtp(route.params.debugOtp || '');
+    }
+  }, [route?.params?.requiresVerification, route?.params?.activationEmail, route?.params?.debugOtp]);
 
   if (checkingAuth) {
     return (
@@ -148,7 +200,8 @@ const LoginScreen = ({ navigation }) => {
     setLoading(true);
     try {
       const data = await post('/auth/phone-login-verify', { phone: email.trim(), otp: otpCode.trim() });
-      setAuthToken(data.accessToken, data.refreshToken);
+      await setAuthToken(data.accessToken, data.refreshToken);
+      await persistRememberedEmail(data.user?.email || email);
       showAlert('success', 'Đăng nhập thành công', 'Chào mừng bạn quay trở lại với NeuroScan AI!', () => {
         navigation.reset({
           index: 0,
@@ -192,7 +245,7 @@ const LoginScreen = ({ navigation }) => {
 
     if (!email) {
       if (loginRole === 'patient') {
-        setEmailError('Vui lòng nhập Số điện thoại, Email hoặc CCCD.');
+        setEmailError('Vui lòng nhập Số điện thoại hoặc Email.');
       } else {
         setEmailError('Vui lòng nhập Mã nhân sự hoặc Email nội bộ.');
       }
@@ -207,24 +260,20 @@ const LoginScreen = ({ navigation }) => {
     try {
       const data = await post('/auth/login', { email, password, roleType: loginRole });
 
-      // Bệnh nhân chưa kích hoạt OTP qua email
+      // Bệnh nhân chưa kích hoạt OTP qua email → mở form nhập OTP kích hoạt ngay trên LoginScreen
       if (data.requiresVerification) {
-        // [FIX] OTP debug hiển thị inline (nếu có) — không modal chặn form
-        if (data.debugOtp) {
-          setDebugOtp(data.debugOtp);
-        } else {
-          showAlert(
-            'info',
-            'Tài khoản chưa kích hoạt',
-            'Tài khoản bệnh nhân chưa được kích hoạt qua mã OTP. Mã xác thực đã được gửi tới email của bạn. Vui lòng kiểm tra email hoặc đăng nhập qua OTP.'
-          );
-        }
+        setActivationEmail((data.user?.email || email).trim());
+        setActivationCode('');
+        setActivationError('');
+        setShowActivationOtp(true);
+        setDebugOtp(data.debugOtp || '');
         return;
       }
 
       // Nhân viên chưa kích hoạt → bắt buộc đặt mật khẩu mới
       if (data.requiresActivation) {
         await setAuthToken(data.accessToken, data.refreshToken);
+        await persistRememberedEmail(data.user?.email || email);
         navigation.replace('ActivateAccount', { user: data.user, accessToken: data.accessToken });
         return;
       }
@@ -234,6 +283,9 @@ const LoginScreen = ({ navigation }) => {
       // đúng mã OTP qua /auth/verify-2fa (kiểm định phía server).
       if (data.requires2FA) {
         setTwoFactorEmail((data.twoFactorEmail || email).trim());
+        setPending2FAToken(data.pending2FAToken || '');
+        setTwoFactorCode('');
+        setTwoFactorError('');
         setShowTwoFactor(true);
         // [FIX] form 2FA đã tự mô tả "mã đã được gửi tới email" — bỏ modal chặn,
         // OTP debug (nếu có) hiển thị inline ngay trong form.
@@ -265,9 +317,8 @@ const LoginScreen = ({ navigation }) => {
       // Trường hợp còn lại (vd: bệnh nhân vừa kích hoạt tài khoản bằng OTP
       // ngay ở bước đăng nhập) — server xác nhận email nên cấp token luôn.
       await setAuthToken(data.accessToken, data.refreshToken);
-      const destination = data.user && (data.user.role === 'admin' || data.user.role === 'system_admin')
-        ? 'AdminBackoffice'
-        : (data.user && data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+      await persistRememberedEmail(data.user?.email || email);
+      const destination = defaultRouteForRole(data.user?.role);
       showAlert('success', 'Đăng nhập thành công', 'Chào mừng bạn quay trở lại với NeuroScan AI!', () => {
         navigation.reset({
           index: 0,
@@ -304,37 +355,52 @@ const LoginScreen = ({ navigation }) => {
       const data = await post('/auth/verify-2fa', {
         email: twoFactorEmail,
         otp: twoFactorCode.trim(),
+        roleType: loginRole,
+        pending2FAToken,
       });
 
-      // [Tách luồng] Nếu tài khoản là nhân viên lâm sàng → KHÔNG lưu token vào
-      // ứng dụng bệnh nhân (đề phòng xác thực OTP cho phiên đăng nhập sai phân hệ).
+      // [Tách luồng] Kiểm tra phân hệ đúng theo tab đang chọn và hủy cookie phiên nếu lệch
       const verifiedRole = data.user ? data.user.role : null;
-      const clinicalStaff =
-        verifiedRole &&
-        !['patient', 'admin', 'system_admin', 'hospital_admin'].includes(verifiedRole);
-      if (clinicalStaff) {
+      if (loginRole === 'patient' && verifiedRole && verifiedRole !== 'patient') {
+        await performLogout();
         showAlert(
           'error',
           'Sai phân hệ đăng nhập',
-          'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Ứng dụng này dành cho Bệnh nhân — vui lòng sử dụng Cổng nội bộ của bệnh viện.',
+          'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng chuyển sang tab "Bác sĩ / Nhân viên" để đăng nhập.',
           () => {
             setShowTwoFactor(false);
             setTwoFactorCode('');
             setTwoFactorEmail('');
+            setPending2FAToken('');
+          }
+        );
+        return;
+      }
+      if (loginRole === 'staff' && verifiedRole === 'patient') {
+        await performLogout();
+        showAlert(
+          'error',
+          'Sai phân hệ đăng nhập',
+          'Tài khoản của bạn thuộc phân hệ Bệnh nhân. Vui lòng chuyển sang tab "Dành cho Bệnh nhân" để đăng nhập.',
+          () => {
+            setShowTwoFactor(false);
+            setTwoFactorCode('');
+            setTwoFactorEmail('');
+            setPending2FAToken('');
           }
         );
         return;
       }
 
       await setAuthToken(data.accessToken, data.refreshToken);
-      const destination = data.user && (data.user.role === 'admin' || data.user.role === 'system_admin')
-        ? 'AdminBackoffice'
-        : (data.user && data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+      await persistRememberedEmail(data.user?.email || twoFactorEmail || email);
+      const destination = defaultRouteForRole(data.user?.role);
 
       showAlert('success', 'Đăng nhập thành công', 'Xác thực 2 lớp thành công!', () => {
         setShowTwoFactor(false);
         setTwoFactorCode('');
         setTwoFactorEmail('');
+        setPending2FAToken('');
         navigation.reset({
           index: 0,
           routes: [{ name: destination }],
@@ -352,7 +418,8 @@ const LoginScreen = ({ navigation }) => {
     setTwoFactorError('');
     setResendingOtp(true);
     try {
-      const data = await post('/auth/resend-2fa', { email: twoFactorEmail });
+      const data = await post('/auth/resend-2fa', { email: twoFactorEmail, pending2FAToken });
+      if (data.pending2FAToken) setPending2FAToken(data.pending2FAToken);
       // [FIX] OTP debug hiển thị inline (mã mới) thay vì modal chặn form
       if (data.otp2FA) {
         setDebugOtp(data.otp2FA);
@@ -400,6 +467,9 @@ const LoginScreen = ({ navigation }) => {
       // [2FA] SSO Google giờ cũng yêu cầu OTP email — response KHÔNG có token/user.
       if (data.requires2FA) {
         setTwoFactorEmail((data.twoFactorEmail || '').trim());
+        setPending2FAToken(data.pending2FAToken || '');
+        setTwoFactorCode('');
+        setTwoFactorError('');
         setShowTwoFactor(true);
         // [FIX] bỏ modal chặn — OTP debug hiển thị inline trong form 2FA
         setDebugOtp(data.otp2FA || '');
@@ -426,7 +496,8 @@ const LoginScreen = ({ navigation }) => {
       }
 
       await setAuthToken(data.accessToken, data.refreshToken);
-      const destination = data.user && (data.user.role === 'admin' || data.user.role === 'system_admin') ? 'AdminBackoffice' : (data.user && data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+      await persistRememberedEmail(data.user?.email || email);
+      const destination = defaultRouteForRole(data.user?.role);
       showAlert('success', 'Đăng nhập thành công', 'Đăng nhập bằng tài khoản Google thành công.', () => {
         navigation.reset({
           index: 0,
@@ -442,58 +513,143 @@ const LoginScreen = ({ navigation }) => {
     }
   };
 
-  const handleRequestOtp = async () => {
-    if (!forgotEmail) {
-      showAlert('info', 'Thông báo', 'Vui lòng nhập email.');
+  const handleVerifyActivation = async () => {
+    setActivationError('');
+    if (!activationCode || activationCode.trim().length !== 6) {
+      setActivationError('Mã OTP không hợp lệ. Vui lòng nhập đúng 6 chữ số.');
       return;
     }
-    setForgotLoading(true);
+    setLoading(true);
     try {
-      const data = await post('/auth/forgot-password', { email: forgotEmail });
-      const msg = data.message || 'Mã OTP đã được gửi!';
-      showAlert('success', 'Gửi mã thành công', msg, () => {
-        setForgotStep(2);
+      const data = await post('/auth/verify-activation', {
+        email: activationEmail,
+        otp: activationCode.trim(),
       });
+      const verifiedEmail = activationEmail;
+      showAlert(
+        'success',
+        'Kích hoạt thành công',
+        data.message || 'Tài khoản bệnh nhân đã được kích hoạt! Vui lòng nhấn Đăng nhập để tiếp tục.',
+        () => {
+          setShowActivationOtp(false);
+          setActivationCode('');
+          setDebugOtp('');
+          if (verifiedEmail) setEmail(verifiedEmail);
+        }
+      );
     } catch (error) {
-      console.error('Request OTP error:', error);
-      const errMsg = error.message || 'Yêu cầu gửi OTP thất bại.';
-      showAlert('error', 'Lỗi gửi OTP', errMsg);
+      setActivationError(error.message || 'Xác thực kích hoạt thất bại. Vui lòng kiểm tra lại.');
     } finally {
-      setForgotLoading(false);
+      setLoading(false);
     }
   };
 
-  const handleVerifyOtp = async () => {
-    if (!forgotOtp || !forgotNewPassword) {
-      showAlert('info', 'Thông báo', 'Vui lòng nhập mã OTP và mật khẩu mới.');
-      return;
-    }
-    if (passwordPolicyError(forgotNewPassword)) {
-      showAlert('info', 'Mật khẩu chưa đạt', passwordPolicyError(forgotNewPassword));
-      return;
-    }
-    setForgotLoading(true);
+  const handleResendActivation = async () => {
+    setActivationError('');
+    setResendingActivation(true);
     try {
-      const data = await post('/auth/verify-otp', {
-        email: forgotEmail,
-        otp: forgotOtp,
-        newPassword: forgotNewPassword,
-      });
-      showAlert('success', 'Thành công', 'Đặt lại mật khẩu thành công! Vui lòng đăng nhập bằng mật khẩu mới.', () => {
-        setShowForgotModal(false);
-        setForgotStep(1);
-        setForgotEmail('');
-        setForgotOtp('');
-        setForgotNewPassword('');
-      });
+      const data = await post('/auth/resend-activation', { email: activationEmail });
+      if (data.debugOtp) {
+        setDebugOtp(data.debugOtp);
+      } else {
+        showAlert('info', 'Đã gửi lại mã', data.message || 'Mã OTP kích hoạt mới đã được gửi tới email của bạn.');
+      }
     } catch (error) {
-      console.error('Verify OTP error:', error);
-      const errMsg = error.message || 'Xác thực OTP thất bại.';
-      showAlert('error', 'Lỗi xác thực', errMsg);
+      setActivationError(error.message || 'Không thể gửi lại mã kích hoạt. Vui lòng thử lại.');
     } finally {
-      setForgotLoading(false);
+      setResendingActivation(false);
     }
   };
+
+  const renderActivationOtpForm = (desktop = false) => (
+    <View style={desktop ? styles.desktopForm : styles.form}>
+      <View style={desktop ? styles.desktopTitleContainer : undefined}>
+        <Text style={desktop ? styles.desktopTitle : styles.title}>Kích hoạt tài khoản</Text>
+        <Text style={desktop ? styles.desktopSubtitle : styles.subtitle}>
+          Tài khoản chưa được kích hoạt. Vui lòng nhập mã OTP 6 chữ số đã gửi tới email của bạn.
+        </Text>
+      </View>
+
+      <Text style={desktop ? styles.desktopLabel : styles.label}>Mã OTP kích hoạt (6 chữ số)</Text>
+      <TextInput
+        style={[
+          styles.input,
+          desktop ? styles.desktopInput : null,
+          { letterSpacing: 8, textAlign: 'center', fontSize: 20, fontWeight: 'bold' },
+          focusedInput === 'activation' ? styles.inputFocused : null,
+          activationError ? styles.inputError : null,
+        ]}
+        placeholder="------"
+        placeholderTextColor="#94A3B8"
+        value={activationCode}
+        onChangeText={(text) => {
+          setActivationCode(text);
+          if (activationError) setActivationError('');
+        }}
+        autoCapitalize="none"
+        keyboardType="number-pad"
+        maxLength={6}
+        onFocus={() => setFocusedInput('activation')}
+        onBlur={() => setFocusedInput(null)}
+        onSubmitEditing={handleVerifyActivation}
+      />
+      {activationError ? <Text style={styles.inlineError}>{activationError}</Text> : null}
+      {debugOtp ? (
+        <Text
+          style={{
+            fontSize: 12,
+            fontWeight: '700',
+            color: '#92400E',
+            backgroundColor: '#FEF3C7',
+            paddingHorizontal: 12,
+            paddingVertical: 7,
+            borderRadius: 8,
+            marginTop: 10,
+            textAlign: 'center',
+          }}
+        >
+          (DEV) Mã OTP thử nghiệm: {debugOtp}
+        </Text>
+      ) : null}
+
+      <TouchableOpacity
+        style={[styles.loginButton, desktop ? styles.desktopLoginButton : null]}
+        onPress={handleVerifyActivation}
+        disabled={loading}
+      >
+        {loading ? (
+          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+            <ActivityIndicator color="#FFF" size="small" />
+            <Text style={styles.loginButtonText}>Đang xác thực kích hoạt...</Text>
+          </View>
+        ) : (
+          <Text style={styles.loginButtonText}>Xác nhận kích hoạt →</Text>
+        )}
+      </TouchableOpacity>
+
+      <Text style={styles.twoFactorEmailHint}>
+        Mã được gửi tới: <Text style={{ fontWeight: '700' }}>{activationEmail}</Text>
+      </Text>
+      <TouchableOpacity style={styles.resendOtpRow} onPress={handleResendActivation} disabled={resendingActivation || loading}>
+        <Text style={styles.resendOtpText}>
+          {resendingActivation ? 'Đang gửi lại…' : 'Chưa nhận được mã? Gửi lại mã kích hoạt'}
+        </Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={[styles.homeLinkBtn, { marginTop: 12, height: desktop ? 42 : 46, justifyContent: 'center', alignItems: 'center' }]}
+        onPress={() => {
+          setShowActivationOtp(false);
+          setActivationCode('');
+          setActivationError('');
+          setDebugOtp('');
+        }}
+      >
+        <Text style={styles.homeLinkBtnText}>← Quay lại form đăng nhập</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
   return (
     <SafeAreaView style={styles.container}>
       {/* 1. TOP HEADER (Navigation Bar) */}
@@ -555,7 +711,9 @@ const LoginScreen = ({ navigation }) => {
                 keyboardShouldPersistTaps="handled"
                 showsVerticalScrollIndicator={false}
               >
-                {showTwoFactor ? (
+                {showActivationOtp ? (
+                  renderActivationOtpForm(true)
+                ) : showTwoFactor ? (
                   <View style={styles.desktopForm}>
                     <View style={styles.desktopTitleContainer}>
                       <Text style={styles.desktopTitle}>Xác thực 2 lớp (2FA)</Text>
@@ -710,7 +868,7 @@ const LoginScreen = ({ navigation }) => {
                           ? 'Mã nhân sự hoặc Email nội bộ'
                           : loginMethod === 'otp'
                             ? 'Số điện thoại'
-                            : 'Số điện thoại, Email hoặc CCCD'}
+                            : 'Số điện thoại hoặc Email'}
                       </Text>
                       <TextInput
                         style={[
@@ -724,7 +882,7 @@ const LoginScreen = ({ navigation }) => {
                             ? 'Nhập mã nhân sự hoặc email'
                             : loginMethod === 'otp'
                               ? 'Nhập 10 số điện thoại'
-                              : 'Nhập SĐT, email hoặc số CCCD'
+                              : 'Nhập số điện thoại hoặc email'
                         }
                         placeholderTextColor="#94A3B8"
                         value={email}
@@ -856,20 +1014,24 @@ const LoginScreen = ({ navigation }) => {
                       </TouchableOpacity>
                     </View>
 
-                    {/* Divider */}
-                    <View style={styles.desktopDividerContainer}>
-                      <View style={styles.dividerLine} />
-                      <Text style={styles.dividerText}>HOẶC ĐĂNG NHẬP VỚI</Text>
-                      <View style={styles.dividerLine} />
-                    </View>
+                    {loginRole === 'patient' && (
+                      <>
+                        {/* Divider */}
+                        <View style={styles.desktopDividerContainer}>
+                          <View style={styles.dividerLine} />
+                          <Text style={styles.dividerText}>HOẶC ĐĂNG NHẬP VỚI</Text>
+                          <View style={styles.dividerLine} />
+                        </View>
 
-                    {/* SSO Grid */}
-                    <View style={styles.desktopSsoContainer}>
-                      <TouchableOpacity style={[styles.ssoButton, styles.desktopSsoButton, { width: '100%' }]} onPress={handleGoogleLogin}>
-                        <Text style={styles.googleIcon}>G</Text>
-                        <Text style={styles.ssoButtonText}>Google</Text>
-                      </TouchableOpacity>
-                    </View>
+                        {/* SSO Grid */}
+                        <View style={styles.desktopSsoContainer}>
+                          <TouchableOpacity style={[styles.ssoButton, styles.desktopSsoButton, { width: '100%' }]} onPress={handleGoogleLogin}>
+                            <Text style={styles.googleIcon}>G</Text>
+                            <Text style={styles.ssoButtonText}>Google</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </>
+                    )}
 
                     {/* Sign up Link */}
                     <View style={styles.desktopRegisterContainer}>
@@ -892,7 +1054,9 @@ const LoginScreen = ({ navigation }) => {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={true}
         >
-          {showTwoFactor ? (
+          {showActivationOtp ? (
+            renderActivationOtpForm(false)
+          ) : showTwoFactor ? (
             <View style={styles.form}>
               <Text style={styles.title}>Xác thực 2 lớp (2FA)</Text>
               <Text style={styles.subtitle}>Mã OTP 6 chữ số đã được gửi tới email của bạn. Vui lòng nhập để hoàn tất đăng nhập.</Text>
@@ -1043,7 +1207,7 @@ const LoginScreen = ({ navigation }) => {
                     ? 'Mã nhân sự hoặc Email nội bộ'
                     : loginMethod === 'otp'
                       ? 'Số điện thoại'
-                      : 'Số điện thoại, Email hoặc CCCD'}
+                      : 'Số điện thoại hoặc Email'}
                 </Text>
                 <TextInput
                   style={[
@@ -1056,7 +1220,7 @@ const LoginScreen = ({ navigation }) => {
                       ? 'Nhập mã nhân sự hoặc email'
                       : loginMethod === 'otp'
                         ? 'Nhập 10 số điện thoại'
-                        : 'Nhập SĐT, email hoặc số CCCD'
+                        : 'Nhập số điện thoại hoặc email'
                   }
                   placeholderTextColor="#94A3B8"
                   value={email}
@@ -1186,20 +1350,24 @@ const LoginScreen = ({ navigation }) => {
                 </TouchableOpacity>
               </View>
 
-              {/* Divider */}
-              <View style={styles.dividerContainer}>
-                <View style={styles.dividerLine} />
-                <Text style={styles.dividerText}>HOẶC ĐĂNG NHẬP VỚI</Text>
-                <View style={styles.dividerLine} />
-              </View>
+              {loginRole === 'patient' && (
+                <>
+                  {/* Divider */}
+                  <View style={styles.dividerContainer}>
+                    <View style={styles.dividerLine} />
+                    <Text style={styles.dividerText}>HOẶC ĐĂNG NHẬP VỚI</Text>
+                    <View style={styles.dividerLine} />
+                  </View>
 
-              {/* SSO Grid */}
-              <View style={styles.ssoContainer}>
-                <TouchableOpacity style={[styles.ssoButton, { width: '100%' }]} onPress={handleGoogleLogin}>
-                  <Text style={styles.googleIcon}>G</Text>
-                  <Text style={styles.ssoButtonText}>Google</Text>
-                </TouchableOpacity>
-              </View>
+                  {/* SSO Grid */}
+                  <View style={styles.ssoContainer}>
+                    <TouchableOpacity style={[styles.ssoButton, { width: '100%' }]} onPress={handleGoogleLogin}>
+                      <Text style={styles.googleIcon}>G</Text>
+                      <Text style={styles.ssoButtonText}>Google</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
 
               {/* Sign up Link */}
               <View style={styles.registerContainer}>
@@ -1230,110 +1398,17 @@ const LoginScreen = ({ navigation }) => {
       </View>
 
       {/* Forgot Password Modal */}
-      <Modal visible={showForgotModal} animationType="slide" transparent>
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            {/* Modal Header */}
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Quên mật khẩu</Text>
-              <TouchableOpacity onPress={() => {
-                setShowForgotModal(false);
-                setForgotStep(1);
-              }}>
-                <X size={20} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            {/* Modal Body */}
-            <ScrollView contentContainerStyle={styles.modalBody}>
-              {forgotStep === 1 ? (
-                <View>
-                  <Text style={styles.modalDesc}>
-                    Nhập email tài khoản của bạn. Hệ thống sẽ gửi một mã OTP gồm 6 chữ số để xác minh.
-                  </Text>
-                  <Text style={styles.label}>Email</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="vidu@neuroscan.com"
-                    placeholderTextColor="#94A3B8"
-                    value={forgotEmail}
-                    onChangeText={setForgotEmail}
-                    autoCapitalize="none"
-                    keyboardType="email-address"
-                    onSubmitEditing={handleRequestOtp}
-                  />
-                  <TouchableOpacity
-                    style={styles.modalSubmitButton}
-                    onPress={handleRequestOtp}
-                    disabled={forgotLoading}
-                  >
-                    {forgotLoading ? (
-                      <ActivityIndicator color="#FFF" />
-                    ) : (
-                      <Text style={styles.modalSubmitText}>Gửi mã OTP →</Text>
-                    )}
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <View>
-                  <View style={styles.otpNotice}>
-                    <Text style={styles.otpNoticeText}>
-                      Mã OTP đã được gửi đến {forgotEmail}.
-                    </Text>
-                    <Text style={styles.otpNoticeSubtext}>
-                      * Lưu ý: Nếu test dưới máy cục bộ (local), hãy xem mã OTP tại console/log của server.
-                    </Text>
-                  </View>
-
-                  <Text style={styles.label}>Mã OTP (6 số)</Text>
-                  <TextInput
-                    style={[styles.input, styles.otpInput]}
-                    placeholder="Nhập 6 số"
-                    placeholderTextColor="#94A3B8"
-                    maxLength={6}
-                    keyboardType="number-pad"
-                    value={forgotOtp}
-                    onChangeText={setForgotOtp}
-                    onSubmitEditing={handleVerifyOtp}
-                  />
-
-                  <Text style={styles.label}>Mật khẩu mới</Text>
-                  <TextInput
-                    style={styles.input}
-                    placeholder="••••••••"
-                    placeholderTextColor="#94A3B8"
-                    secureTextEntry
-                    value={forgotNewPassword}
-                    onChangeText={setForgotNewPassword}
-                    autoCapitalize="none"
-                    onSubmitEditing={handleVerifyOtp}
-                  />
-
-                  <View style={styles.modalButtonsRow}>
-                    <TouchableOpacity
-                      style={styles.modalBackButton}
-                      onPress={() => setForgotStep(1)}
-                    >
-                      <Text style={styles.modalBackText}>Quay lại</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.modalConfirmButton}
-                      onPress={handleVerifyOtp}
-                      disabled={forgotLoading}
-                    >
-                      {forgotLoading ? (
-                        <ActivityIndicator color="#FFF" />
-                      ) : (
-                        <Text style={styles.modalConfirmText}>Đặt lại</Text>
-                      )}
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+      <ForgotPasswordModal
+        visible={showForgotModal}
+        onClose={() => setShowForgotModal(false)}
+        defaultEmail={email}
+        theme="light"
+        onSuccess={(resetEmail) => {
+          setShowForgotModal(false);
+          if (resetEmail) setEmail(resetEmail);
+          showAlert('success', 'Đặt lại mật khẩu thành công', 'Vui lòng đăng nhập bằng mật khẩu mới.');
+        }}
+      />
 
       {/* Custom Alert Modal */}
       <Modal visible={customAlert.visible} transparent animationType="fade">

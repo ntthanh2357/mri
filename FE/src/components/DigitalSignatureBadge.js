@@ -16,12 +16,15 @@ const DigitalSignatureBadge = ({ isSigned, radiologist, signedAt, doctorCchn, di
       : 'Vừa ký';
 
     const pki = digitalSignatureMetadata || {};
+    const hasRealCa = Boolean(pki.certificateSerial) && Boolean(pki.caProvider) && pki.caProvider !== 'NONE';
 
     return (
       <View style={styles.signedContainer}>
         <View style={styles.stampHeader}>
           <CheckCircle2 size={16} color="#059669" />
-          <Text style={styles.stampTitle}>ĐÃ KÝ SỐ ĐIỆN TỬ BỞI BÁC SĨ CĐHA</Text>
+          <Text style={styles.stampTitle}>
+            {hasRealCa ? 'ĐÃ KÝ SỐ ĐIỆN TỬ BỞI BÁC SĨ CĐHA' : 'ĐÃ KÝ XÁC THỰC NỘI BỘ BỞI BÁC SĨ CĐHA (SHA-256)'}
+          </Text>
         </View>
         <Text style={styles.stampText}>
           Bác sĩ ký duyệt: <Text style={styles.stampBold}>{radiologist || 'Bác sĩ CĐHA'}</Text>
@@ -32,7 +35,7 @@ const DigitalSignatureBadge = ({ isSigned, radiologist, signedAt, doctorCchn, di
           </Text>
         )}
         {/* Chỉ hiện khi có chứng thư thật — không mặc định tên nhà cung cấp CA */}
-        {Boolean(pki.certificateSerial) && Boolean(pki.caProvider) && pki.caProvider !== 'NONE' && (
+        {hasRealCa && (
           <Text style={styles.stampText}>
             Chứng thư số: <Text style={styles.stampBold}>{pki.caProvider} ({pki.certificateSerial})</Text>
           </Text>
@@ -42,7 +45,9 @@ const DigitalSignatureBadge = ({ isSigned, radiologist, signedAt, doctorCchn, di
             Mã băm toàn vẹn: {pki.signedHash.slice(0, 16)}...{pki.signedHash.slice(-8)} (SHA-256)
           </Text>
         )}
-        <Text style={styles.stampTimestamp}>Thời điểm ký số: {formattedDate}</Text>
+        <Text style={styles.stampTimestamp}>
+          {hasRealCa ? 'Thời điểm ký số' : 'Thời điểm ký xác thực'}: {formattedDate}
+        </Text>
       </View>
     );
   }
@@ -52,7 +57,7 @@ const DigitalSignatureBadge = ({ isSigned, radiologist, signedAt, doctorCchn, di
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
         <Clock size={14} color="#D97706" />
         <Text style={styles.pendingText}>
-          Đang chờ Bác sĩ Chẩn đoán hình ảnh thẩm định và ký số điện tử
+          Đang chờ Bác sĩ Chẩn đoán hình ảnh thẩm định và ký duyệt
         </Text>
       </View>
     </View>

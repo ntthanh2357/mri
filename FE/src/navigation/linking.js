@@ -7,7 +7,7 @@
  */
 
 export const linkingConfig = {
-  prefixes: ['/'],
+  prefixes: ['neuroscan://', '/'],
   config: {
     screens: {
       Landing: '',
@@ -18,7 +18,6 @@ export const linkingConfig = {
       ClinicDashboard: 'clinic-dashboard',
       EMRDashboard: 'emr-dashboard',
       AIAnalysis: 'ai-analysis',
-      SystemAdmin: 'system-admin',
       AdminBackoffice: 'admin-backoffice',
       PatientRecords: 'patient-records',
       MyHealth: 'my-health',
@@ -68,6 +67,7 @@ export const linkingConfig = {
       SupportTicketsAdmin: 'quan-tri-ho-tro',
       ComplianceCenter: 'tuan-thu',
       PrivacyConsents: 'du-lieu-ca-nhan',
+      PrivacyPolicy: 'chinh-sach-bao-mat',
       TumorProgress: 'dien-tien-khoi-u',
       AssignmentOverride: 'assignment-override',
     },

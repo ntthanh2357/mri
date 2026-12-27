@@ -1,11 +1,19 @@
 import { PAPER_BLANK, SHORT_BLANK } from '../utils/paperFields';
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
-  View, Text, ScrollView, TouchableOpacity,
-  TextInput, ActivityIndicator, StyleSheet, SafeAreaView, Platform
-} from "react-native";
+  View,
+  Text,
+  ScrollView,
+  TouchableOpacity,
+  TextInput,
+  ActivityIndicator,
+  StyleSheet,
+  Platform,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import ResponsiveLayout from "../components/ResponsiveLayout";
 import Colors from "../constants/colors";
+import { can } from "../constants/clinicalPermissions";
 import PatientSafetyStrip from "../components/staff/PatientSafetyStrip";
 import { get, post, put } from "../services/api.service";
 import safeStorage from "../utils/safeStorage.js";
@@ -69,6 +77,14 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
   const doctor       = patient.doctorInCharge || "";
 
   const { dialog, notify } = useAppDialog();
+  const handlePrintDocument = () => {
+    if (Platform.OS === "web" && typeof window !== "undefined" && typeof window.print === "function") {
+      window.print();
+      return;
+    }
+    notify("In trên Web", "Chức năng in trực tiếp chỉ khả dụng trên trình duyệt Web.", "info");
+  };
+  const handleGoBackSafe = () => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate("Home"));
   // Medical Record ID (chống duplicate hồ sơ bệnh án khi lập phiếu)
   const initialRecordId = route?.params?.recordId || patient.recordId || patient.medicalRecordId || (isRecordObj ? patient._id : null);
   const [resolvedRecordId, setResolvedRecordId] = useState(initialRecordId);
@@ -77,10 +93,13 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
   const [effectiveVisitId, setEffectiveVisitId] = useState(patient.visitId || null);
   // Lượt khám đang thao tác: truyền từ màn trước, hoặc tự tìm trong hàng chờ khi mở từ nơi khác
   const activeVisitId = effectiveVisitId || patient.visitId || null;
+  const missingPatientContext = !patientIdStr && !activeVisitId && !initialRecordId;
 
   // Navigation / Tabs state
   const [activeForm, setActiveForm] = useState("info");
   const [localUser, setLocalUser] = useState(null);
+  const isReadOnlyClinical = Boolean(localUser?.role) && !can(localUser?.role, "careCreate");
+  const canWriteClinical = !isReadOnlyClinical;
 
   // Forms Completion State
   const [examDone, setExamDone] = useState(false);
@@ -333,33 +352,51 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     return () => { alive = false; };
   }, [isLoaded, formKey]);
 
-  // 3. Auto-Save Patient-Specific Form Cache to safeStorage when state changes
+  // 3. Auto-Save Patient-Specific Form Cache to safeStorage (debounced 400ms + flush on unmount)
+  const cacheTimerRef = useRef(null);
+  const pendingCacheRef = useRef(null);
+
+  const flushPendingFormCache = () => {
+    if (cacheTimerRef.current) {
+      clearTimeout(cacheTimerRef.current);
+      cacheTimerRef.current = null;
+    }
+    if (pendingCacheRef.current) {
+      try {
+        safeStorage.setItem(pendingCacheRef.current.key, JSON.stringify(pendingCacheRef.current.data));
+      } catch (e) {
+        console.log("Error caching patient form data:", e);
+      }
+      pendingCacheRef.current = null;
+    }
+  };
+
+  useEffect(() => () => flushPendingFormCache(), [formKey]);
+
   useEffect(() => {
     if (!formKey || !isLoaded) return;
-    try {
-      const cacheData = {
-        examDone,
-        examPulse,
-        examBP,
-        examHeight,
-        examWeight,
-        examBreath,
-        examTemp,
-        examSpo2,
-        examRequest,
-        examObject,
-        orderDone,
-        orderPriority,
-        orderDiagnosis,
-        orderServices,
-        feeItems,
-        feeNote,
-        invoiceDone
-      };
-      safeStorage.setItem(formKey, JSON.stringify(cacheData));
-    } catch (e) {
-      console.log("Error caching patient form data:", e);
-    }
+    const cacheData = {
+      examDone,
+      examPulse,
+      examBP,
+      examHeight,
+      examWeight,
+      examBreath,
+      examTemp,
+      examSpo2,
+      examRequest,
+      examObject,
+      orderDone,
+      orderPriority,
+      orderDiagnosis,
+      orderServices,
+      feeItems,
+      feeNote,
+      invoiceDone
+    };
+    pendingCacheRef.current = { key: formKey, data: cacheData };
+    if (cacheTimerRef.current) clearTimeout(cacheTimerRef.current);
+    cacheTimerRef.current = setTimeout(flushPendingFormCache, 400);
   }, [
     formKey,
     isLoaded,
@@ -389,6 +426,11 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     setOrderNewService("");
   };
 
+  const isEditableEmrRecord = (r) =>
+    Boolean(r?._id)
+    && !['Đã ký số', 'Đã khóa'].includes(r.signStatus)
+    && !['Xuất viện', 'Đã đóng', 'Hoàn tất'].includes(r.status);
+
   const getOrCreateMedicalRecordId = async () => {
     if (resolvedRecordId) {
       return resolvedRecordId;
@@ -403,25 +445,24 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     const pName = patientName;
 
     try {
-      // 1. Tìm bệnh án hiện có theo mã bệnh nhân hoặc ID
+      // 1. Tìm bệnh án CÒN MỞ hiện có theo mã bệnh nhân hoặc ID (bỏ qua hồ sơ cũ đã ký số / xuất viện)
       let foundRecord = null;
       if (pCode) {
         const resCode = await get(`/emr/records?patientId=${encodeURIComponent(pCode)}`);
-        if (resCode?.data && resCode.data.length > 0) {
-          foundRecord = resCode.data[0];
-        }
+        const list = resCode?.data || [];
+        foundRecord = list.find(isEditableEmrRecord) || null;
       }
       if (!foundRecord && pId) {
         const resPid = await get(`/emr/records?patientId=${encodeURIComponent(pId)}`);
-        if (resPid?.data && resPid.data.length > 0) {
-          foundRecord = resPid.data[0];
-        }
+        const list = resPid?.data || [];
+        foundRecord = list.find(isEditableEmrRecord) || null;
       }
       if (!foundRecord && pName && pName !== "Bệnh nhân") {
         const resSearch = await get(`/emr/records?search=${encodeURIComponent(pName)}`);
-        // Chỉ gắn khi trùng đúng 1 hồ sơ cùng họ tên — không lấy kết quả tìm kiếm gần đúng (tránh ghi nhầm bệnh nhân)
+        // Chỉ gắn khi trùng đúng 1 hồ sơ cùng họ tên và còn mở — không lấy hồ sơ đã ký/xuất viện hay đoán khi trùng tên
         const exact = (resSearch?.data || []).filter(r => r.patientName?.trim()?.toLowerCase() === pName.trim().toLowerCase());
-        if (exact.length === 1) foundRecord = exact[0];
+        const editableExact = exact.filter(isEditableEmrRecord);
+        if (exact.length === 1 && editableExact.length === 1) foundRecord = editableExact[0];
       }
 
       if (foundRecord?._id) {
@@ -457,14 +498,28 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
 
   // 4. Save Clinical Exam (Vitals) to Backend EMR (UC-NUR-02)
   const handleSaveExamToBackend = async () => {
+    if (!canWriteClinical) {
+      notify("Không có quyền", "Vai trò của bạn chỉ được xem thông tin lâm sàng, không được tạo hoặc chỉnh sửa phiếu.", "info");
+      return;
+    }
     if (!examPulse || !examBP || !examTemp || !examSpo2 || !examBreath) {
       notify("Thông báo", "Vui lòng nhập đầy đủ các chỉ số sinh hiệu chính (Mạch, Huyết áp, Thân nhiệt, Nhịp thở, SpO₂).");
       return;
     }
     setSubmitting(true);
     try {
+      const targetVisitId = effectiveVisitId || patient.visitId;
+      const parsedHeight = examHeight ? parseFloat(examHeight) : undefined;
+      const parsedWeight = examWeight ? parseFloat(examWeight) : undefined;
+      const hasHeight = Number.isFinite(parsedHeight) && parsedHeight > 0;
+      const hasWeight = Number.isFinite(parsedWeight) && parsedWeight > 0;
+
       const recordId = await getOrCreateMedicalRecordId();
-      // Create Care Sheet in backend EMR database
+      if (!recordId) {
+        notify("Thiếu hồ sơ bệnh nhân", "Không tìm thấy mã bệnh nhân hoặc lượt khám. Vui lòng mở lại từ danh sách.", "info");
+        return;
+      }
+      // Create Care Sheet in backend EMR database (nếu có lượt khám sẽ đồng bộ VitalSign duy nhất qua /visits/:id/vitals)
       await post(`/emr/records/${recordId}/care-sheets`, {
         careLevel: 3,
         pulse: parseInt(examPulse),
@@ -472,13 +527,15 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
         temperature: parseFloat(examTemp),
         respiratoryRate: parseInt(examBreath),
         spo2: parseInt(examSpo2),
+        ...(hasHeight ? { height: parsedHeight } : {}),
+        ...(hasWeight ? { weight: parsedWeight } : {}),
+        skipVitalSync: Boolean(targetVisitId),
         progressNotes: examRequest.trim() ? "Yêu cầu khám: " + examRequest.trim() : "Đo sinh hiệu",
         careActions: [`Đối tượng: ${examObject}`, examHeight ? `Chiều cao: ${examHeight}cm` : "", examWeight ? `Cân nặng: ${examWeight}kg` : ""].filter(Boolean).join(". ") + ".",
         nurse: localUser?.profile?.name || localUser?.profile?.fullName || localUser?.email || ""
       });
 
       // Update visit vitals if visitId exists (PUT /visits/:id/vitals)
-      const targetVisitId = effectiveVisitId || patient.visitId;
       let backendAlerts = [];
       if (targetVisitId) {
         const vitalsRes = await put(`/api/v1/visits/${targetVisitId}/vitals`, {
@@ -487,14 +544,14 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
             bloodPressure: examBP,
             temperature: parseFloat(examTemp),
             spo2: parseInt(examSpo2),
-            respiratoryRate: parseInt(examBreath)
+            respiratoryRate: parseInt(examBreath),
+            ...(hasHeight ? { height: parsedHeight } : {}),
+            ...(hasWeight ? { weight: parsedWeight } : {}),
           }
         });
         if (vitalsRes?.alerts && vitalsRes.alerts.length > 0) {
           backendAlerts = vitalsRes.alerts;
         }
-        // Cập nhật trạng thái lượt khám để thông báo Bác sĩ
-        await put(`/api/v1/visits/${targetVisitId}/status`, { status: 'đang khám' });
       }
 
       setExamDone(true);
@@ -517,6 +574,10 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
 
   // 5. Save Service Order (Chỉ định) — lưu vào lượt khám, máy chủ trả về danh sách viện phí theo bảng giá
   const handleSaveOrderToBackend = async () => {
+    if (!canWriteClinical) {
+      notify("Không có quyền", "Vai trò của bạn chỉ được xem thông tin lâm sàng, không được tạo hoặc chỉnh sửa chỉ định.", "info");
+      return;
+    }
     if (!examDone) {
       notify("Chưa đo sinh hiệu", "Vui lòng hoàn thành và lưu tab Khám bệnh trước khi chỉ định dịch vụ.");
       return;
@@ -533,11 +594,39 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     setSubmitting(true);
     try {
       const recordId = await getOrCreateMedicalRecordId();
-      // Update MedicalRecord diagnosis and treatment plan
-      await put(`/emr/records/${recordId}`, {
-        diagnosis: orderDiagnosis.trim(),
-        treatmentPlan: `Chỉ định dịch vụ cận lâm sàng: ${orderServices.join(", ")}`
-      });
+      if (!recordId && !activeVisitId) {
+        notify("Thiếu hồ sơ bệnh nhân", "Không tìm thấy mã bệnh nhân hoặc lượt khám. Vui lòng mở lại từ danh sách.", "info");
+        return;
+      }
+      // Update MedicalRecord diagnosis and treatment plan (nếu hồ sơ cũ vừa bị khóa, mở bệnh án mới cho đợt này — không chặn lưu chỉ định lượt khám)
+      if (recordId) {
+        const emrUpdates = {
+          diagnosis: orderDiagnosis.trim(),
+          treatmentPlan: `Chỉ định dịch vụ cận lâm sàng: ${orderServices.join(", ")}`
+        };
+        try {
+          await put(`/emr/records/${recordId}`, emrUpdates);
+        } catch (emrErr) {
+          if (emrErr?.code === 'EMR_IMMUTABLE_RECORD_LOCKED' || emrErr?.data?.code === 'EMR_IMMUTABLE_RECORD_LOCKED') {
+            try {
+              const freshRes = await post('/emr/records', {
+                patientId: patient?.patientId || patient?._id,
+                patientName,
+                gender: gender || "",
+                admissionType: "Ngoại trú",
+                department: department || "Khoa Ung Thư Não",
+                ...emrUpdates,
+              });
+              const freshId = freshRes?.data?._id || freshRes?.data?.data?._id;
+              if (freshId) setResolvedRecordId(freshId);
+            } catch (createErr) {
+              console.warn("Không thể tạo hồ sơ mới khi cập nhật chỉ định:", createErr?.message || createErr);
+            }
+          } else {
+            console.warn("Không thể đồng bộ chỉ định sang EMR:", emrErr?.message || emrErr);
+          }
+        }
+      }
 
       if (activeVisitId) {
         const res = await put(`/api/v1/visits/${activeVisitId}/service-order`, {
@@ -551,6 +640,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
       }
 
       setOrderDone(true);
+      setInvoiceDone(false);
       notify("Thành công", activeVisitId
         ? "Đã lưu phiếu chỉ định. Danh sách viện phí đã được tính theo bảng giá bệnh viện ở tab Viện phí."
         : "Đã lưu chỉ định vào hồ sơ bệnh án. Để lập phiếu thu, vui lòng mở bệnh nhân từ Hàng chờ / Lượt khám hôm nay.");
@@ -581,7 +671,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
         "Đã gửi sang Thu Ngân",
         `Phiếu thu của ${patientName} đã chuyển sang quầy Thu Ngân.\nTổng thu: ${(inv?.totalAmount ?? totalFee).toLocaleString("vi-VN")} VNĐ`,
       );
-      navigation.goBack();
+      handleGoBackSafe();
     } catch (err) {
       notify("Lỗi", err?.message || "Không thể tạo hóa đơn chờ thanh toán.");
     } finally {
@@ -594,6 +684,10 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     setLoadingCareSheets(true);
     try {
       const recordId = await getOrCreateMedicalRecordId();
+      if (!recordId) {
+        setCareSheets([]);
+        return;
+      }
       const res = await get(`/emr/records/${recordId}/care-sheets`);
       if (res && res.data) {
         setCareSheets(res.data);
@@ -653,6 +747,10 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
   };
 
   const handleSaveCareSheet = async () => {
+    if (!canWriteClinical) {
+      notify("Không có quyền", "Vai trò của bạn chỉ được xem phiếu chăm sóc, không được tạo mới.", "info");
+      return;
+    }
     if (!csPulse || !csBP || !csTemp || !csBreath || !csSpo2 || !csProgressNotes) {
       notify("Thông báo", "Vui lòng nhập đầy đủ các chỉ số sinh hiệu và diễn biến bệnh nhân.");
       return;
@@ -672,6 +770,10 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     setCsSubmitting(true);
     try {
       const recordId = await getOrCreateMedicalRecordId();
+      if (!recordId) {
+        notify("Thiếu hồ sơ bệnh nhân", "Không tìm thấy mã bệnh nhân hoặc lượt khám. Vui lòng mở lại từ danh sách.", "info");
+        return;
+      }
       const payload = {
         ...assessment.value,
         pulse: Number(csPulse),
@@ -694,36 +796,6 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
     } finally {
       setCsSubmitting(false);
     }
-  };
-
-  const handleOcrFillCareSheet = () => {
-    setCsCareLevel("1");
-    setCsPulse("76");
-    setCsBP("125/80");
-    setCsTemp("36.8");
-    setCsBreath("18");
-    setCsSpo2("98");
-    setCsNurse(localUser?.profile?.name || "Đd. Nguyễn Thị Mai");
-    setCsGlasgowEye("4");
-    setCsGlasgowVerbal("4");
-    setCsGlasgowMotor("6");
-    setCsPupilLeftSize("2.5");
-    setCsPupilRightSize("2.5");
-    setCsPupilLeftReflex("+");
-    setCsPupilRightReflex("+");
-    setCsPupilShape("Tròn đều 2 bên");
-    setCsDrainageSite("Dẫn lưu não thất ngoài (EVD)");
-    setCsDrainageVolume("45");
-    setCsDrainageColor("Hồng nhạt, dịch não tủy lưu thông tốt");
-    setCsDrainageCondition("Chân ống khô ráo, cố định vô trùng, không rỉ dịch");
-    setCsFluidInfusions([
-      { fluidName: "Mannitol 20%", volume: "250", rate: "40 giọt/phút", status: "đã hoàn thành", notes: "Truyền nhanh 30 phút" },
-      { fluidName: "NaCl 0.9%", volume: "500", rate: "30 giọt/phút", status: "đang truyền", notes: "" },
-      { fluidName: "Ringer Lactate", volume: "500", rate: "30 giọt/phút", status: "đang truyền", notes: "" }
-    ]);
-    setCsProgressNotes("Bệnh nhân tỉnh táo (GCS 14 điểm E4V4M6), hậu phẫu mở sọ cắt u não ngày thứ 2. Tiếp xúc tốt, không liệt khu trú. Đồng tử 2 bên đều 2.5mm phản xạ ánh sáng (+). Dẫn lưu não thất EVD ra 45ml dịch não tủy hồng nhạt/8h, áp lực cột nước dao động bình thường.");
-    setCsCareActions("Nằm đầu cao 30° chống phù não. Theo dõi tri giác (GCS) và phản xạ đồng tử mỗi 2 giờ. Sát trùng và thay băng vô trùng chân dẫn lưu não thất EVD. Truyền Mannitol 20% 250ml theo y lệnh bác sĩ, theo dõi cân bằng dịch vào ra.");
-    notify("Quét tự động OCR", "✅ Đã tự động điền đầy đủ phiếu chăm sóc hậu phẫu sọ não (GCS, Đồng tử, Dẫn lưu EVD, Lịch truyền dịch)!");
   };
 
   // Helper: Number to Vietnamese words
@@ -795,7 +867,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
       <SafeAreaView style={{ flex: 1, backgroundColor: "#F1F5F9" }}>
         {/* Top bar */}
         <View style={s.topHeader}>
-          <TouchableOpacity onPress={() => navigation.goBack()} style={[s.backBtn, { flexDirection: "row", alignItems: "center", gap: 4 }]}>
+          <TouchableOpacity onPress={handleGoBackSafe} style={[s.backBtn, { flexDirection: "row", alignItems: "center", gap: 4 }]}>
             <ChevronLeft size={16} color="#fff" />
             <Text style={s.backBtnText}>Quay lại</Text>
           </TouchableOpacity>
@@ -805,11 +877,30 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
             </View>
             <View style={{ flex: 1 }}>
               <Text style={s.headerTitle}>{patientName}</Text>
-              <Text style={s.headerSub}>{gender}{age ? " • " + age + " tuổi" : ""}{department ? " • " + department : ""}</Text>
+              <Text style={s.headerSub}>{[gender, age ? `${age} tuổi` : null, department].filter(Boolean).join(' • ') || '—'}</Text>
             </View>
           </View>
         </View>
 
+        {missingPatientContext ? (
+          <View style={{ flex: 1, justifyContent: "center", alignItems: "center", padding: 24 }}>
+            <View style={[s.card, { maxWidth: 460, width: "100%", alignItems: "center", padding: 24 }]}>
+              <AlertCircle size={40} color="#B45309" style={{ marginBottom: 12 }} />
+              <Text style={[s.sectionTitle, { textAlign: "center", marginBottom: 8 }]}>Thiếu thông tin bệnh nhân / lượt khám</Text>
+              <Text style={[s.sectionSubtitle, { textAlign: "center", marginBottom: 16 }]}>
+                Ngữ cảnh bệnh nhân không còn sau khi tải lại trang. Vui lòng quay lại hàng chờ hoặc trang chủ để chọn lại hồ sơ bệnh nhân.
+              </Text>
+              <TouchableOpacity
+                onPress={handleGoBackSafe}
+                style={[s.confirmBtn, { marginTop: 0, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 }]}
+              >
+                <ChevronLeft size={16} color="#fff" />
+                <Text style={s.confirmBtnText}>Quay lại trang chủ</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        ) : (
+        <>
         {/* Form tab selector */}
         <View style={s.tabBarContainer}>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.tabBar}
@@ -839,6 +930,14 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
         </View>
 
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 20, paddingBottom: 60 }}>
+          {isReadOnlyClinical && (
+            <View style={{ backgroundColor: "#FEF3C7", borderWidth: 1, borderColor: "#FCD34D", borderRadius: 10, padding: 12, marginBottom: 14, flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Lock size={16} color="#B45309" />
+              <Text style={{ flex: 1, fontSize: 12.5, color: "#92400E", fontWeight: "600" }}>
+                Chế độ chỉ xem: vai trò của bạn được xem thông tin hồ sơ nhưng không được tạo hoặc chỉnh sửa phiếu khám, phiếu chăm sóc và chỉ định.
+              </Text>
+            </View>
+          )}
           {safetyPatientId ? <PatientSafetyStrip patientId={safetyPatientId} role={localUser?.role} /> : null}
 
           {/* ───────────────────────────────────────────────────────────────────
@@ -851,12 +950,12 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                 {[
                   ["Họ và tên", patientName],
                   ["Mã bệnh nhân", patientIdStr],
-                  ["Giới tính", gender || "N/A"],
-                  ["Tuổi", age ? age + " tuổi" : "N/A"],
-                  ["Khoa / Phòng", department || "N/A"],
-                  ["Bác sĩ phụ trách", doctor || "N/A"],
-                  ["Trạng thái hiện tại", patient.status || "N/A"],
-                  ["Loại nhập viện", patient.visitType || patient.admissionType || "N/A"],
+                  ["Giới tính", gender || "—"],
+                  ["Tuổi", age ? age + " tuổi" : "—"],
+                  ["Khoa / Phòng", department || "—"],
+                  ["Bác sĩ phụ trách", doctor || "—"],
+                  ["Trạng thái hiện tại", patient.status || "—"],
+                  ["Loại nhập viện", patient.visitType || patient.admissionType || "—"],
                 ].map(([label, val]) => (
                   <View key={label} style={s.infoRow}>
                     <Text style={s.infoLabel}>{label}</Text>
@@ -900,8 +999,8 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   <View style={s.docGrid}>
                     <View style={s.docCol}>
                       <Text style={s.docLabel}>Họ và tên / Name: <Text style={s.docVal}>{patientName}</Text></Text>
-                      <Text style={s.docLabel}>Giới tính / Gender: <Text style={s.docVal}>{gender || 'N/A'}</Text></Text>
-                      <Text style={s.docLabel}>Tuổi / Age: <Text style={s.docVal}>{age ? `${age} tuổi` : 'N/A'}</Text></Text>
+                      <Text style={s.docLabel}>Giới tính / Gender: <Text style={s.docVal}>{gender || '—'}</Text></Text>
+                      <Text style={s.docLabel}>Tuổi / Age: <Text style={s.docVal}>{age ? `${age} tuổi` : '—'}</Text></Text>
                     </View>
                     <View style={s.docCol}>
                       <Text style={s.docLabel}>Đối tượng / Class: <Text style={s.docVal}>{examObject}</Text></Text>
@@ -1002,7 +1101,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                       <Edit2 size={13} color={Colors.brandGreen} />
                       <Text style={s.docEditBtnText}>Sửa lại phiếu</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity onPress={() => window.print()} style={[s.docPrintBtn, { flexDirection: "row", alignItems: "center", gap: 6 }]}>
+                    <TouchableOpacity onPress={handlePrintDocument} style={[s.docPrintBtn, { flexDirection: "row", alignItems: "center", gap: 6 }]}>
                       <Printer size={13} color="#fff" />
                       <Text style={s.docPrintBtnText}>In phiếu khám</Text>
                     </TouchableOpacity>
@@ -1039,7 +1138,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                       { key: 'bloodPressure', label: "Huyết áp (mmHg) *", val: examBP, setter: setExamBP, kb: "default", ph: "Ví dụ: 120/80", isAbnormal: vitalEval.flags.bloodPressure, alert: vitalEval.alerts.find(a => a.key === 'systolic' || a.key === 'diastolic') },
                       { key: 'height', label: "Chiều cao (cm)", val: examHeight, setter: setExamHeight, kb: "numeric", ph: "Ví dụ: 165", isAbnormal: false },
                       { key: 'weight', label: "Cân nặng (kg)", val: examWeight, setter: setExamWeight, kb: "numeric", ph: "Ví dụ: 60", isAbnormal: false },
-                      { key: 'respiratoryRate', label: "Nhịp thở (lần/phút)", val: examBreath, setter: setExamBreath, kb: "numeric", ph: "Ví dụ: 18", isAbnormal: vitalEval.flags.respiratoryRate, alert: vitalEval.alerts.find(a => a.key === 'respiratoryRate') },
+                      { key: 'respiratoryRate', label: "Nhịp thở (lần/phút) *", val: examBreath, setter: setExamBreath, kb: "numeric", ph: "Ví dụ: 18", isAbnormal: vitalEval.flags.respiratoryRate, alert: vitalEval.alerts.find(a => a.key === 'respiratoryRate') },
                       { key: 'temperature', label: "Nhiệt độ (°C) *", val: examTemp, setter: setExamTemp, kb: "numeric", ph: "Ví dụ: 37.0", isAbnormal: vitalEval.flags.temperature, alert: vitalEval.alerts.find(a => a.key === 'temperature') },
                       { key: 'spo2', label: "SpO2 (%) *", val: examSpo2, setter: setExamSpo2, kb: "numeric", ph: "Ví dụ: 98", isAbnormal: vitalEval.flags.spo2, alert: vitalEval.alerts.find(a => a.key === 'spo2') },
                     ].map((item) => (
@@ -1085,20 +1184,22 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                     </View>
 
                     {/* CONFIRM BUTTON */}
-                    <TouchableOpacity 
-                      onPress={handleSaveExamToBackend}
-                      disabled={submitting}
-                      style={[s.confirmBtn, submitting && { backgroundColor: "#94A3B8" }, { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }]}
-                    >
-                      {submitting ? (
-                        <ActivityIndicator color="#fff" />
-                      ) : (
-                        <>
-                          <Save size={16} color="#fff" />
-                          <Text style={s.confirmBtnText}>Xác nhận & Lưu phiếu khám</Text>
-                        </>
-                      )}
-                    </TouchableOpacity>
+                    {canWriteClinical && (
+                      <TouchableOpacity 
+                        onPress={handleSaveExamToBackend}
+                        disabled={submitting}
+                        style={[s.confirmBtn, submitting && { backgroundColor: "#94A3B8" }, { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }]}
+                      >
+                        {submitting ? (
+                          <ActivityIndicator color="#fff" />
+                        ) : (
+                          <>
+                            <Save size={16} color="#fff" />
+                            <Text style={s.confirmBtnText}>Xác nhận & Lưu phiếu khám</Text>
+                          </>
+                        )}
+                      </TouchableOpacity>
+                    )}
                   </View>
                 </View>
               )}
@@ -1119,46 +1220,31 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", gap: 8 }}>
-                  <TouchableOpacity
-                    onPress={handleOcrFillCareSheet}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      backgroundColor: "#ECFDF5",
-                      borderWidth: 1,
-                      borderColor: "#10B981",
-                      paddingHorizontal: 12,
-                      paddingVertical: 8,
-                      borderRadius: 8
-                    }}
-                  >
-                    <Zap size={14} color="#059669" />
-                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#065F46" }}>Quét tự động OCR</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => {
-                      if (!showCareSheetForm) {
-                        handleResetCareSheetForm();
-                        setCsNurse(localUser?.profile?.name || localUser?.profile?.fullName || "");
-                      }
-                      setShowCareSheetForm(prev => !prev);
-                    }}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 6,
-                      backgroundColor: showCareSheetForm ? "#64748B" : Colors.brandGreen,
-                      paddingHorizontal: 14,
-                      paddingVertical: 8,
-                      borderRadius: 8
-                    }}
-                  >
-                    {showCareSheetForm ? <X size={14} color="#fff" /> : <Plus size={14} color="#fff" />}
-                    <Text style={{ fontSize: 13, fontWeight: "700", color: "#fff" }}>
-                      {showCareSheetForm ? "Đóng Form" : "+ Lập phiếu mới"}
-                    </Text>
-                  </TouchableOpacity>
+                  {canWriteClinical && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        if (!showCareSheetForm) {
+                          handleResetCareSheetForm();
+                          setCsNurse(localUser?.profile?.name || localUser?.profile?.fullName || "");
+                        }
+                        setShowCareSheetForm(prev => !prev);
+                      }}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        backgroundColor: showCareSheetForm ? "#64748B" : Colors.brandGreen,
+                        paddingHorizontal: 14,
+                        paddingVertical: 8,
+                        borderRadius: 8
+                      }}
+                    >
+                      {showCareSheetForm ? <X size={14} color="#fff" /> : <Plus size={14} color="#fff" />}
+                      <Text style={{ fontSize: 13, fontWeight: "700", color: "#fff" }}>
+                        {showCareSheetForm ? "Đóng Form" : "+ Lập phiếu mới"}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                   <TouchableOpacity
                     onPress={fetchPatientCareSheets}
                     style={{
@@ -1511,11 +1597,9 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                       <View key={idx} style={{ marginBottom: 12, borderBottomWidth: idx < csFluidInfusions.length - 1 ? 1 : 0, borderBottomColor: "#BFDBFE", paddingBottom: 10 }}>
                         <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                           <Text style={{ fontSize: 12, fontWeight: "700", color: "#1E3A8A" }}>Chai #{idx + 1}</Text>
-                          {csFluidInfusions.length > 1 && (
-                            <TouchableOpacity onPress={() => removeCsFluid(idx)}>
-                              <Trash2 size={14} color="#EF4444" />
-                            </TouchableOpacity>
-                          )}
+                          <TouchableOpacity onPress={() => removeCsFluid(idx)}>
+                            <Trash2 size={14} color="#EF4444" />
+                          </TouchableOpacity>
                         </View>
                         <TextInput
                           style={[s.input, { marginBottom: 6 }]}
@@ -1601,28 +1685,30 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   />
 
                   {/* Buttons */}
-                  <View style={{ flexDirection: "row", gap: 10 }}>
-                    <TouchableOpacity
-                      onPress={() => setShowCareSheetForm(false)}
-                      style={[s.confirmBtn, { flex: 1, backgroundColor: "#E2E8F0", marginTop: 0 }]}
-                    >
-                      <Text style={{ color: "#475569", fontWeight: "700", fontSize: 14 }}>Hủy bỏ</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      onPress={handleSaveCareSheet}
-                      disabled={csSubmitting}
-                      style={[s.confirmBtn, { flex: 2, marginTop: 0 }]}
-                    >
-                      {csSubmitting ? (
-                        <ActivityIndicator color="#fff" />
-                      ) : (
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                          <Save size={16} color="#fff" />
-                          <Text style={s.confirmBtnText}>Lưu Phiếu Chăm Sóc</Text>
-                        </View>
-                      )}
-                    </TouchableOpacity>
-                  </View>
+                  {canWriteClinical && (
+                    <View style={{ flexDirection: "row", gap: 10 }}>
+                      <TouchableOpacity
+                        onPress={() => setShowCareSheetForm(false)}
+                        style={[s.confirmBtn, { flex: 1, backgroundColor: "#E2E8F0", marginTop: 0 }]}
+                      >
+                        <Text style={{ color: "#475569", fontWeight: "700", fontSize: 14 }}>Hủy bỏ</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        onPress={handleSaveCareSheet}
+                        disabled={csSubmitting}
+                        style={[s.confirmBtn, { flex: 2, marginTop: 0 }]}
+                      >
+                        {csSubmitting ? (
+                          <ActivityIndicator color="#fff" />
+                        ) : (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                            <Save size={16} color="#fff" />
+                            <Text style={s.confirmBtnText}>Lưu Phiếu Chăm Sóc</Text>
+                          </View>
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                  )}
                 </View>
               )}
 
@@ -1637,15 +1723,17 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   <ClipboardList size={40} color="#94A3B8" />
                   <Text style={{ fontSize: 15, fontWeight: "700", color: "#475569", marginTop: 12 }}>Chưa có phiếu chăm sóc điều dưỡng nào</Text>
                   <Text style={{ fontSize: 12, color: "#94A3B8", marginTop: 4, textAlign: "center", maxWidth: 360 }}>
-                    Bệnh nhân chưa có phiếu chăm sóc theo dõi nội trú. Bấm nút "+ Lập phiếu mới" hoặc "Quét tự động OCR" để tạo phiếu chăm sóc đầu tiên.
+                    Bệnh nhân chưa có phiếu chăm sóc theo dõi nội trú.
                   </Text>
-                  <TouchableOpacity
-                    onPress={() => setShowCareSheetForm(true)}
-                    style={{ marginTop: 16, backgroundColor: Colors.brandGreen, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 8, flexDirection: "row", alignItems: "center", gap: 6 }}
-                  >
-                    <Plus size={16} color="#fff" />
-                    <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>Lập phiếu chăm sóc ngay</Text>
-                  </TouchableOpacity>
+                  {canWriteClinical && (
+                    <TouchableOpacity
+                      onPress={() => setShowCareSheetForm(true)}
+                      style={{ marginTop: 16, backgroundColor: Colors.brandGreen, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 8, flexDirection: "row", alignItems: "center", gap: 6 }}
+                    >
+                      <Plus size={16} color="#fff" />
+                      <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>Lập phiếu chăm sóc ngay</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
               ) : (
                 <View>
@@ -1699,7 +1787,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                             </View>
                           </View>
                           <TouchableOpacity
-                            onPress={() => window.print()}
+                            onPress={handlePrintDocument}
                             style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: "#F8FAFC", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, borderWidth: 1, borderColor: "#E2E8F0" }}
                           >
                             <Printer size={12} color="#475569" />
@@ -1743,7 +1831,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                         )}
 
                         {/* Pupil Reflex */}
-                        {cs.pupils && (cs.pupils.leftSize || cs.pupils.rightSize) && (
+                        {Boolean(cs.pupils && (cs.pupils.leftSize || cs.pupils.rightSize)) ? (
                           <View style={{ backgroundColor: "#F0F9FF", borderRadius: 8, padding: 10, marginBottom: 8, borderWidth: 1, borderColor: "#BAE6FD" }}>
                             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 }}>
                               <Eye size={14} color="#0891B2" />
@@ -1756,15 +1844,15 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 11, color: "#334155" }}>
                                 Phải: <Text style={{ fontWeight: "700" }}>{cs.pupils.rightSize}mm</Text> ({cs.pupils.rightLightReflex})
                               </Text>
-                              {cs.pupils.shape && (
+                              {Boolean(cs.pupils.shape) ? (
                                 <Text style={{ fontSize: 11, color: "#64748B" }}>Hình dạng: {cs.pupils.shape}</Text>
-                              )}
+                              ) : null}
                             </View>
                           </View>
-                        )}
+                        ) : null}
 
                         {/* Cranial Surgical Drainage */}
-                        {cs.surgicalDrainage && cs.surgicalDrainage.site && (
+                        {Boolean(cs.surgicalDrainage && cs.surgicalDrainage.site) ? (
                           <View style={{ backgroundColor: "#FFFBEB", borderRadius: 8, padding: 10, marginBottom: 8, borderWidth: 1, borderColor: "#FDE68A" }}>
                             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 }}>
                               <Droplets size={14} color="#D97706" />
@@ -1776,13 +1864,13 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                             <Text style={{ fontSize: 11, color: "#78350F" }}>
                               • Thể tích: <Text style={{ fontWeight: "700" }}>{cs.surgicalDrainage.volume} ml</Text> • Tính chất: {cs.surgicalDrainage.color}
                             </Text>
-                            {cs.surgicalDrainage.condition && (
+                            {Boolean(cs.surgicalDrainage.condition) ? (
                               <Text style={{ fontSize: 11, color: "#78350F" }}>
                                 • Chân ống: {cs.surgicalDrainage.condition}
                               </Text>
-                            )}
+                            ) : null}
                           </View>
-                        )}
+                        ) : null}
 
                         {/* Fluid Infusions */}
                         {cs.fluidInfusions && cs.fluidInfusions.length > 0 && (
@@ -1856,12 +1944,12 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   <View style={s.docGrid}>
                     <View style={s.docCol}>
                       <Text style={s.docLabel}>Họ tên bệnh nhân: <Text style={s.docVal}>{patientName}</Text></Text>
-                      <Text style={s.docLabel}>Giới tính: <Text style={s.docVal}>{gender || 'N/A'}</Text></Text>
-                      <Text style={s.docLabel}>Tuổi: <Text style={s.docVal}>{age ? `${age} tuổi` : 'N/A'}</Text></Text>
+                      <Text style={s.docLabel}>Giới tính: <Text style={s.docVal}>{gender || '—'}</Text></Text>
+                      <Text style={s.docLabel}>Tuổi: <Text style={s.docVal}>{age ? `${age} tuổi` : '—'}</Text></Text>
                     </View>
                     <View style={s.docCol}>
                       <Text style={s.docLabel}>Khoa/Phòng khám: <Text style={s.docVal}>{department}</Text></Text>
-                      <Text style={s.docLabel}>Chẩn đoán lâm sàng: <Text style={s.docVal}>{orderDiagnosis || 'N/A'}</Text></Text>
+                      <Text style={s.docLabel}>Chẩn đoán lâm sàng: <Text style={s.docVal}>{orderDiagnosis || '—'}</Text></Text>
                     </View>
                   </View>
                   
@@ -1895,11 +1983,13 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   </View>
                   
                   <View style={s.docActionRow}>
-                    <TouchableOpacity onPress={() => setOrderDone(false)} style={[s.docEditBtn, { flexDirection: "row", alignItems: "center", gap: 6 }]}>
-                      <Edit2 size={13} color={Colors.brandGreen} />
-                      <Text style={s.docEditBtnText}>Sửa lại chỉ định</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity onPress={() => window.print()} style={[s.docPrintBtn, { flexDirection: "row", alignItems: "center", gap: 6 }]}>
+                    {canWriteClinical && (
+                      <TouchableOpacity onPress={() => { setOrderDone(false); setInvoiceDone(false); }} style={[s.docEditBtn, { flexDirection: "row", alignItems: "center", gap: 6 }]}>
+                        <Edit2 size={13} color={Colors.brandGreen} />
+                        <Text style={s.docEditBtnText}>Sửa lại chỉ định</Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity onPress={handlePrintDocument} style={[s.docPrintBtn, { flexDirection: "row", alignItems: "center", gap: 6 }]}>
                       <Printer size={13} color="#fff" />
                       <Text style={s.docPrintBtnText}>In phiếu chỉ định</Text>
                     </TouchableOpacity>
@@ -1951,20 +2041,22 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                     </View>
 
                     {/* CONFIRM BUTTON */}
-                    <TouchableOpacity 
-                      onPress={handleSaveOrderToBackend}
-                      disabled={submitting}
-                      style={[s.confirmBtn, submitting && { backgroundColor: "#94A3B8" }, { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }]}
-                    >
-                      {submitting ? (
-                        <ActivityIndicator color="#fff" />
-                      ) : (
-                        <>
-                          <Save size={16} color="#fff" />
-                          <Text style={s.confirmBtnText}>Xác nhận & Lưu phiếu chỉ định</Text>
-                        </>
-                      )}
-                    </TouchableOpacity>
+                    {canWriteClinical && (
+                      <TouchableOpacity 
+                        onPress={handleSaveOrderToBackend}
+                        disabled={submitting}
+                        style={[s.confirmBtn, submitting && { backgroundColor: "#94A3B8" }, { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }]}
+                      >
+                        {submitting ? (
+                          <ActivityIndicator color="#fff" />
+                        ) : (
+                          <>
+                            <Save size={16} color="#fff" />
+                            <Text style={s.confirmBtnText}>Xác nhận & Lưu phiếu chỉ định</Text>
+                          </>
+                        )}
+                      </TouchableOpacity>
+                    )}
                   </View>
                 </View>
               )}
@@ -1982,7 +2074,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   <View style={s.docHeader}>
                     <View style={{ flex: 1 }}>
                       <Text style={s.docHospitalName}>CƠ SỞ KCB: {PAPER_BLANK}</Text>
-                      <Text style={s.docHospitalAddress}>Khu Công Nghệ Cao Y Tế & Chuyên Khoa U Não Đà Nẵng</Text>
+                      <Text style={s.docHospitalAddress}>{localUser?.hospitalAddress || SHORT_BLANK}</Text>
                     </View>
                     <CreditCard size={26} color={Colors.brandGreen} />
                   </View>
@@ -1995,11 +2087,11 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   <View style={s.docGrid}>
                     <View style={s.docCol}>
                       <Text style={s.docLabel}>Họ và tên / Name: <Text style={s.docVal}>{patientName}</Text></Text>
-                      <Text style={s.docLabel}>Giới tính / Gender: <Text style={s.docVal}>{gender || 'N/A'}</Text></Text>
+                      <Text style={s.docLabel}>Giới tính / Gender: <Text style={s.docVal}>{gender || '—'}</Text></Text>
                       <Text style={s.docLabel}>Đối tượng / Class: <Text style={s.docVal}>Thu Phí</Text></Text>
                     </View>
                     <View style={s.docCol}>
-                      <Text style={s.docLabel}>Địa chỉ / Address: <Text style={s.docVal}>Đà Nẵng</Text></Text>
+                      <Text style={s.docLabel}>Địa chỉ / Address: <Text style={s.docVal}>{patient?.address || patient?.profile?.address || PAPER_BLANK}</Text></Text>
                       <Text style={s.docLabel}>Số BHYT / Insurance ID: <Text style={s.docVal}>—</Text></Text>
                     </View>
                   </View>
@@ -2053,7 +2145,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   </Text>
                   
                   <View style={s.docActionRow}>
-                    <TouchableOpacity onPress={() => window.print()} style={[s.docPrintBtn, { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }]}>
+                    <TouchableOpacity onPress={handlePrintDocument} style={[s.docPrintBtn, { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }]}>
                       <Printer size={14} color="#fff" />
                       <Text style={s.docPrintBtnText}>In hóa đơn viện phí</Text>
                     </TouchableOpacity>
@@ -2067,7 +2159,7 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
                   <View style={s.card}>
                     <View style={s.patientSummaryBox}>
                       <Text style={s.fieldLabel}>Họ và tên: <Text style={{ fontWeight: "700" }}>{patientName}</Text></Text>
-                      <Text style={s.fieldLabel}>Giới tính: {gender || "N/A"}  |  Đối tượng: Thu phí</Text>
+                      <Text style={s.fieldLabel}>Giới tính: {gender || "—"}  |  Đối tượng: Thu phí</Text>
                     </View>
                     
                     <View style={s.tableHeader}>
@@ -2116,6 +2208,8 @@ const NursePatientDetailScreen = ({ navigation, route }) => {
             </View>
           )}
         </ScrollView>
+        </>
+        )}
       </SafeAreaView>
       {dialog}
     </ResponsiveLayout>

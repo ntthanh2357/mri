@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { get, put } from '../services/api.service';
+import { get, put, del } from '../services/api.service';
 import { consentStatus } from '../utils/signature';
 
 /**
@@ -22,37 +22,43 @@ export function usePatientHome() {
     }
   }, []);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await get('/api/v1/imaging/my-results');
-        const list = res?.success && Array.isArray(res.data) ? res.data : [];
-        setImaging({ loading: false, latest: list[0] || null, total: list.length });
-      } catch (err) {
-        console.error('Lỗi tải kết quả phim:', err);
-        setImaging({ loading: false, latest: null, total: 0 });
-      }
-    })();
-    (async () => {
-      try {
-        const res = await get('/api/v1/patient/records');
-        setVisitCount(Array.isArray(res?.data) ? res.data.length : 0);
-      } catch (err) {
-        console.error('Lỗi tải lịch sử khám:', err);
-      }
-    })();
-    (async () => {
-      try {
-        // UC-PAT-06: phiếu đồng thuận cản quang bệnh nhân còn phải trả lời sàng lọc hoặc ký
-        const res = await get('/api/v1/patient/consents');
-        const items = res?.data?.items || [];
-        setConsentsToDo(items.filter((c) => ['checklist', 'ready'].includes(consentStatus(c)?.key)).length);
-      } catch (err) {
-        console.error('Lỗi tải phiếu đồng thuận:', err);
-      }
-    })();
-    loadReminders();
+  const loadAll = useCallback(async () => {
+    await Promise.all([
+      (async () => {
+        try {
+          const res = await get('/api/v1/imaging/my-results');
+          const list = res?.success && Array.isArray(res.data) ? res.data : [];
+          setImaging({ loading: false, latest: list[0] || null, total: list.length });
+        } catch (err) {
+          console.error('Lỗi tải kết quả phim:', err);
+          setImaging({ loading: false, latest: null, total: 0 });
+        }
+      })(),
+      (async () => {
+        try {
+          const res = await get('/api/v1/patient/records');
+          setVisitCount(Array.isArray(res?.data) ? res.data.length : 0);
+        } catch (err) {
+          console.error('Lỗi tải lịch sử khám:', err);
+        }
+      })(),
+      (async () => {
+        try {
+          // UC-PAT-06: phiếu đồng thuận cản quang bệnh nhân còn phải trả lời sàng lọc hoặc ký
+          const res = await get('/api/v1/patient/consents');
+          const items = res?.data?.items || [];
+          setConsentsToDo(items.filter((c) => ['checklist', 'ready'].includes(consentStatus(c)?.key)).length);
+        } catch (err) {
+          console.error('Lỗi tải phiếu đồng thuận:', err);
+        }
+      })(),
+      loadReminders(),
+    ]);
   }, [loadReminders]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
 
   const markReminderDone = useCallback(async (id) => {
     // Cập nhật lạc quan để nút phản hồi ngay, rồi đồng bộ lại với server.
@@ -65,7 +71,17 @@ export function usePatientHome() {
     loadReminders();
   }, [loadReminders]);
 
+  const skipReminder = useCallback(async (id) => {
+    setReminders((prev) => ({ ...prev, items: prev.items.map((r) => (r._id === id ? { ...r, status: 'skipped' } : r)) }));
+    try {
+      await del(`/api/v1/patient/reminders/${id}`);
+    } catch (err) {
+      console.error('Lỗi bỏ qua nhắc thuốc:', err);
+    }
+    loadReminders();
+  }, [loadReminders]);
+
   const doneCount = reminders.items.filter((r) => r.status === 'done').length;
 
-  return { imaging, visitCount, reminders, doneCount, markReminderDone, consentsToDo };
+  return { imaging, visitCount, reminders, doneCount, markReminderDone, skipReminder, consentsToDo, reload: loadAll };
 }

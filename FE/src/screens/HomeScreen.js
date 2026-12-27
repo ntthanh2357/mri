@@ -6,12 +6,12 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Alert,
-  SafeAreaView,
   useWindowDimensions,
   Modal,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { get, put } from '../services/api.service';
-import { portalLoginRoute } from '../utils/navigationRef';
+import { portalLoginRoute, defaultRouteForRole } from '../utils/navigationRef';
 import { isRateLimitError } from '../utils/apiErrors';
 import performLogout from '../utils/logout';
 import { safeStorage } from '../utils/safeStorage';
@@ -136,23 +136,8 @@ const HomeScreen = ({ route, navigation }) => {
 
   useEffect(() => {
     if (user) {
-      if (user.role === 'admin') {
-        navigation.replace('AdminBackoffice');
-      } else if (user.role === 'hospital_admin') {
-        (async () => {
-          try {
-            const hRes = await get('/api/v1/hospital/me');
-            const hStatus = hRes.hospital?.status;
-            if (hStatus === 'provisioned') {
-              navigation.replace('HospitalOnboarding');
-            } else {
-              navigation.replace('ClinicDashboard');
-            }
-          } catch {
-            navigation.replace('HospitalOnboarding');
-          }
-        })();
-      }
+      const target = defaultRouteForRole(user.role);
+      if (target !== 'Home') navigation.replace(target);
     }
   }, [user, navigation]);
 
@@ -196,6 +181,16 @@ const HomeScreen = ({ route, navigation }) => {
   }
 
   const isPatient = user.role === 'patient';
+  const isAdminRole = ['admin', 'system_admin', 'hospital_admin'].includes(user.role);
+
+  if (isAdminRole) {
+    return (
+      <View style={styles.loadingContainer}>
+        <ActivityIndicator size="large" color={Colors.brandGreen} />
+        <Text style={styles.loadingText}>Đang chuyển đến bảng điều khiển quản trị...</Text>
+      </View>
+    );
+  }
 
   return (
     <ResponsiveLayout

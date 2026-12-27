@@ -45,26 +45,39 @@ const ProbRow = ({ label, value, highlight }) => {
   );
 };
 
-/** Thẻ kết quả phân tích AI dành cho bệnh nhân (thay khối kết quả kỹ thuật + khối duyệt của bác sĩ). */
+/** Thẻ kết quả phân tích AI dành cho bệnh nhân (ưu tiên kết luận đã điều chỉnh bởi bác sĩ nếu có). */
 const AiResultPatientCard = ({ result, navigation }) => {
   const [showDetail, setShowDetail] = useState(false);
-  const cls = PATIENT_COPY[result.class_name] ? result.class_name : 'notumor';
+  const overriddenClass = result?.doctorOverride?.correctedClass || result?.doctorCorrection?.correctClass || result?.effectiveClass || null;
+  const isDoctorCorrected = Boolean(result?.doctorOverride?.correctedClass || result?.doctorCorrection?.correctClass);
+  const rawClass = String(overriddenClass || result?.class_name || 'notumor').trim().toLowerCase();
+  const cls = PATIENT_COPY[rawClass] ? rawClass : 'notumor';
   const copy = PATIENT_COPY[cls];
   const isClear = cls === 'notumor';
   const confidenceWidth = useProgress(Math.max(0, Math.min(1, (result.confidence || 0) / 100)));
-  const probs = Object.entries(result.all_probabilities || {}).sort((a, b) => b[1] - a[1]);
+  const rawProbs = result?.all_probabilities || result?.probabilities || {};
+  const probEntries = rawProbs && typeof rawProbs === 'object' && !Array.isArray(rawProbs)
+    ? Object.entries(rawProbs).filter(([, val]) => Number.isFinite(Number(val)))
+    : [];
+  const maxRawProb = probEntries.reduce((mx, [, val]) => Math.max(mx, Number(val)), 0);
+  const scaleToPct = maxRawProb > 0 && maxRawProb <= 1 ? 100 : 1;
+  const probs = probEntries
+    .map(([k, v]) => [k, Math.round(Number(v) * scaleToPct * 10) / 10])
+    .sort((a, b) => b[1] - a[1]);
 
   return (
     <View style={styles.wrap}>
       <FadeIn style={styles.card}>
-        <Text style={styles.eyebrow}>Kết quả gợi ý từ AI</Text>
+        <Text style={styles.eyebrow}>{isDoctorCorrected ? 'Kết quả đã được bác sĩ điều chỉnh' : 'Kết quả gợi ý từ AI'}</Text>
         <View style={styles.titleRow}>
           <View style={[styles.statusIcon, isClear ? styles.statusIconClear : styles.statusIconNote]}>
             <Feather name={isClear ? 'check' : 'info'} size={20} color={isClear ? Colors.brandGreen : Colors.brandNavy} />
           </View>
           <Text style={styles.title} accessibilityRole="header">{copy.name}</Text>
         </View>
-        <Text style={styles.summary}>{copy.summary}</Text>
+        <Text style={styles.summary}>
+          {isDoctorCorrected ? 'Bác sĩ chuyên khoa đã rà soát và cập nhật kết luận phân loại hình ảnh này.' : copy.summary}
+        </Text>
 
         <View style={styles.confBox}>
           <View style={styles.confHead}>

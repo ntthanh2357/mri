@@ -6,11 +6,15 @@ import {
   TextInput,
   TouchableOpacity,
   ScrollView,
+  FlatList,
   Modal,
   ActivityIndicator,
+  Alert,
+  Share,
 } from 'react-native';
 import Colors from '../constants/colors';
 import { apiRequest } from '../utils/apiClient';
+import { buildAuditLogsCsv, formatAuditDate } from '../hooks/admin/useAdminAuditLogs';
 
 const ENTITY_ICON = {
   User: '👥',
@@ -32,32 +36,11 @@ export default function AdminAuditLogsView() {
   const [entityFilter, setEntityFilter] = useState('all');
   const [selectedLog, setSelectedLog] = useState(null);
 
-  const [hospitals, setHospitals] = useState([]);
-  const [hospitalFilter, setHospitalFilter] = useState('all');
-  const [isAdmin, setIsAdmin] = useState(false);
-
-  useEffect(() => {
-    apiRequest('/auth/me')
-      .then((data) => {
-        if (data && data.user) {
-          const isUserAdmin = data.user.role === 'admin';
-          setIsAdmin(isUserAdmin);
-          if (isUserAdmin) {
-            apiRequest('/admin/hospitals')
-              .then((res) => setHospitals(res.hospitals ?? []))
-              .catch((err) => console.error('Failed to load hospitals:', err));
-          }
-        }
-      })
-      .catch((err) => console.error('Failed to load profile:', err));
-  }, []);
-
   const fetchLogs = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const url = hospitalFilter !== 'all' ? `/admin/audit-logs?hospitalId=${hospitalFilter}` : '/admin/audit-logs';
-      const data = await apiRequest(url);
+      const data = await apiRequest('/admin/audit-logs');
       setLogs(data.logs ?? []);
     } catch (err) {
       setError(err.message || 'Đã xảy ra lỗi khi tải audit logs');
@@ -65,16 +48,18 @@ export default function AdminAuditLogsView() {
     } finally {
       setLoading(false);
     }
-  }, [hospitalFilter]);
+  }, []);
 
   useEffect(() => { fetchLogs(); }, [fetchLogs]);
 
-  const handleAnonymize = async () => {
+  const doAnonymize = async () => {
     setAnonymizing(true);
     setAnonymizeError(null);
     try {
-      await apiRequest('/admin/anonymize', { method: 'POST' });
+      const data = await apiRequest('/admin/anonymize', { method: 'POST' });
       await fetchLogs();
+      const count = data?.modifiedCount ?? 0;
+      Alert.alert('Hoàn tất ẩn danh', `Đã ẩn danh ${count} bản ghi Patient/MedicalRecord theo quy trình HIPAA.`);
     } catch (err) {
       setAnonymizeError(err.message || 'Ẩn danh dữ liệu thất bại');
     } finally {
@@ -82,25 +67,46 @@ export default function AdminAuditLogsView() {
     }
   };
 
-  const entitiesAvailable = Array.from(new Set(logs.map((l) => l.entity)));
+  const handleAnonymize = () => {
+    Alert.alert(
+      'Xác nhận ẩn danh dữ liệu',
+      'Hành động này sẽ VĨNH VIỄN thay tên người thực hiện trong các bản ghi audit Patient/MedicalRecord bằng nhãn REDACTED-HIPAA (tuân thủ HIPAA). Không thể hoàn tác. Tiếp tục?',
+      [
+        { text: 'Hủy', style: 'cancel' },
+        { text: 'Ẩn danh', style: 'destructive', onPress: doAnonymize },
+      ]
+    );
+  };
+
+  const entitiesAvailable = Array.from(new Set(logs.map((l) => l.entity).filter(Boolean)));
 
   const filteredLogs = logs.filter((log) => {
     const q = searchQuery.toLowerCase();
     const matchesSearch =
       !searchQuery ||
-      log.action.toLowerCase().includes(q) ||
-      log.entity.toLowerCase().includes(q) ||
-      log.performedBy.toLowerCase().includes(q) ||
-      (log.details ?? '').toLowerCase().includes(q);
+      String(log.action ?? '').toLowerCase().includes(q) ||
+      String(log.entity ?? '').toLowerCase().includes(q) ||
+      String(log.performedBy ?? '').toLowerCase().includes(q) ||
+      String(log.details ?? '').toLowerCase().includes(q);
     const matchesEntity = entityFilter === 'all' || log.entity === entityFilter;
     return matchesSearch && matchesEntity;
   });
 
-  const formatDate = (value) => {
+  const formatDate = formatAuditDate;
+
+  const handleExportCSV = async () => {
+    if (!filteredLogs.length) {
+      Alert.alert('Không có dữ liệu', 'Không có bản ghi nào phù hợp bộ lọc hiện tại để xuất CSV.');
+      return;
+    }
+    const csv = '\uFEFF' + buildAuditLogsCsv(filteredLogs);
     try {
-      return new Date(value).toLocaleString('vi-VN');
-    } catch {
-      return String(value);
+      await Share.share({
+        title: `audit-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+        message: csv,
+      });
+    } catch (err) {
+      Alert.alert('Lỗi', err?.message || 'Không thể chia sẻ file CSV.');
     }
   };
 
@@ -113,9 +119,14 @@ export default function AdminAuditLogsView() {
         </View>
       </View>
 
-      <TouchableOpacity style={styles.anonymizeBtn} onPress={handleAnonymize} disabled={anonymizing || loading}>
-        <Text style={styles.anonymizeBtnText}>{anonymizing ? '⏳ Đang xử lý...' : '🔒 Ẩn danh dữ liệu (HIPAA)'}</Text>
-      </TouchableOpacity>
+      <View style={styles.actionsRow}>
+        <TouchableOpacity style={[styles.anonymizeBtn, { flex: 1 }]} onPress={handleAnonymize} disabled={anonymizing || loading}>
+          <Text style={styles.anonymizeBtnText}>{anonymizing ? '⏳ Đang xử lý...' : '🔒 Ẩn danh dữ liệu (HIPAA)'}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={styles.exportBtn} onPress={handleExportCSV} disabled={loading}>
+          <Text style={styles.exportBtnText}>📥 Xuất CSV</Text>
+        </TouchableOpacity>
+      </View>
       {!!anonymizeError && <Text style={styles.errorTextSmall}>{anonymizeError}</Text>}
 
       <View style={styles.complianceCard}>
@@ -145,19 +156,6 @@ export default function AdminAuditLogsView() {
         onChangeText={setSearchQuery}
       />
 
-      {isAdmin && hospitals.length > 0 && (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} style={{ flexGrow: 0 }}>
-          <TouchableOpacity onPress={() => setHospitalFilter('all')} style={[styles.filterChip, hospitalFilter === 'all' && styles.filterChipActive]}>
-            <Text style={[styles.filterChipText, hospitalFilter === 'all' && styles.filterChipTextActive]}>Tất cả bệnh viện</Text>
-          </TouchableOpacity>
-          {hospitals.map((h) => (
-            <TouchableOpacity key={h._id} onPress={() => setHospitalFilter(h._id)} style={[styles.filterChip, hospitalFilter === h._id && styles.filterChipActive]}>
-              <Text style={[styles.filterChipText, hospitalFilter === h._id && styles.filterChipTextActive]} numberOfLines={1}>{h.name}</Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-      )}
-
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} style={{ flexGrow: 0 }}>
         <TouchableOpacity onPress={() => setEntityFilter('all')} style={[styles.filterChip, entityFilter === 'all' && styles.filterChipActive]}>
           <Text style={[styles.filterChipText, entityFilter === 'all' && styles.filterChipTextActive]}>Tất cả entity</Text>
@@ -182,22 +180,35 @@ export default function AdminAuditLogsView() {
             {searchQuery || entityFilter !== 'all' ? 'Không tìm thấy log nào phù hợp.' : 'Chưa có log nào.'}
           </Text>
         ) : (
-          filteredLogs.map((log) => (
-            <TouchableOpacity key={log._id} style={styles.logRow} onPress={() => setSelectedLog(log)}>
-              <View style={{ flex: 1 }}>
-                <View style={styles.logTopRow}>
-                  <View style={styles.entityBadge}>
-                    <Text style={{ fontSize: 12 }}>{ENTITY_ICON[log.entity] || '👁️'} {log.entity}</Text>
+          <FlatList
+            data={filteredLogs}
+            keyExtractor={(item, idx) => String(item._id || idx)}
+            scrollEnabled={false}
+            initialNumToRender={12}
+            maxToRenderPerBatch={12}
+            windowSize={7}
+            renderItem={({ item: log }) => (
+              <TouchableOpacity
+                style={styles.logRow}
+                accessibilityRole="button"
+                accessibilityLabel={`Xem chi tiết nhật ký ${log.action}`}
+                onPress={() => setSelectedLog(log)}
+              >
+                <View style={{ flex: 1 }}>
+                  <View style={styles.logTopRow}>
+                    <View style={styles.entityBadge}>
+                      <Text style={{ fontSize: 12 }}>{ENTITY_ICON[log.entity] || '👁️'} {log.entity}</Text>
+                    </View>
+                    <Text style={styles.logDate}>{formatDate(log.createdAt)}</Text>
                   </View>
-                  <Text style={styles.logDate}>{formatDate(log.createdAt)}</Text>
+                  <Text style={styles.logAction} numberOfLines={1}>{log.action}</Text>
+                  <Text style={styles.logPerformer} numberOfLines={1}>
+                    {log.performedByName || log.performedBy}
+                  </Text>
                 </View>
-                <Text style={styles.logAction} numberOfLines={1}>{log.action}</Text>
-                <Text style={styles.logPerformer} numberOfLines={1}>
-                  {log.performedByName || log.performedBy}{isAdmin && log.hospitalName ? ` · ${log.hospitalName}` : ''}
-                </Text>
-              </View>
-            </TouchableOpacity>
-          ))
+              </TouchableOpacity>
+            )}
+          />
         )}
       </View>
 
@@ -251,8 +262,11 @@ const styles = StyleSheet.create({
   headerRow: { flexDirection: 'row', alignItems: 'center' },
   title: { fontSize: 16, fontWeight: '800', color: Colors.black },
   subtitle: { fontSize: 12, color: Colors.secondary, marginTop: 2 },
-  anonymizeBtn: { backgroundColor: '#d97706', borderRadius: 12, paddingVertical: 11, alignItems: 'center' },
+  actionsRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  anonymizeBtn: { backgroundColor: '#d97706', borderRadius: 12, paddingVertical: 11, paddingHorizontal: 12, alignItems: 'center' },
   anonymizeBtnText: { color: Colors.white, fontSize: 12, fontWeight: '700' },
+  exportBtn: { backgroundColor: Colors.white, borderWidth: 1, borderColor: Colors.border, borderRadius: 12, paddingVertical: 11, paddingHorizontal: 12, alignItems: 'center' },
+  exportBtnText: { color: Colors.black, fontSize: 12, fontWeight: '700' },
   errorTextSmall: { fontSize: 12, color: '#e11d48', fontWeight: '700' },
   complianceCard: { backgroundColor: '#0f172a', borderRadius: 16, padding: 14, gap: 10 },
   complianceHeaderRow: { flexDirection: 'row', gap: 10, alignItems: 'flex-start' },

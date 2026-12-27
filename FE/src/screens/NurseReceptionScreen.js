@@ -9,12 +9,14 @@ import {
   TextInput,
   Alert,
   FlatList,
+  Image,
   Linking,
   Modal,
   Platform,
   useWindowDimensions,
 } from 'react-native';
 import { get, post, put } from '../services/api.service';
+import { markDomainDirty } from '../utils/dataInvalidation';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import ClinicalStatusBadge from '../components/ClinicalStatusBadge';
 import {
@@ -105,8 +107,11 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const fetchVisitsRef = useRef(null);
+  const fetchInvoicesRef = useRef(null);
+  const queuedPatientRef = useRef(null);
   const handleQueueSync = useCallback(() => {
     if (activeTabRef.current === 'myQueue') fetchVisitsRef.current?.(true);
+    else if (activeTabRef.current === 'billing') fetchInvoicesRef.current?.(true);
   }, []);
   // UC-PAT-03: số thứ tự bệnh nhân lấy online
   const queueDesk = useQueueDesk({ onSync: handleQueueSync });
@@ -117,14 +122,24 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   const isNurseRole = user?.role === 'nurse';
 
   useEffect(() => {
-    if (isNurseRole) {
-      if (activeTab !== 'myQueue') setActiveTab('myQueue');
-      return;
+    if (isNurseRole && activeTab !== 'myQueue') {
+      setActiveTab('myQueue');
     }
-    if (route.params?.tab) {
+  }, [isNurseRole, activeTab]);
+
+  useEffect(() => {
+    if (!isNurseRole && route.params?.tab) {
       setActiveTab(route.params.tab);
     }
-  }, [route.params?.tab, isNurseRole, activeTab]);
+  }, [route.params?.tab, isNurseRole]);
+
+  useEffect(() => {
+    if (!isNurseRole && route.params?.invoiceId) {
+      setActiveTab('billing');
+      setInvoiceFilter('pending');
+      setSelectedInvoiceId(route.params.invoiceId);
+    }
+  }, [route.params?.invoiceId, isNurseRole]);
 
   // createVisit Tab State
   const [patients, setPatients] = useState([]);
@@ -136,6 +151,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   // Tiếp nhận số → sang form tạo lượt khám, chọn sẵn bệnh nhân (kể cả khi danh sách bệnh nhân chưa có người này)
   const serveFromQueue = (patient) => {
     if (!patient?._id || isNurseRole) return;
+    queuedPatientRef.current = patient;
     setPatients((prev) => (prev.some((p) => p._id === patient._id) ? prev : [patient, ...prev]));
     setSelectedPatientId(patient._id);
     setActiveTab('createVisit');
@@ -224,6 +240,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
     setBhytCardNumber('');
     setBhytExpiryDate('');
     setBhytRegistrationPlace('');
+    setBhytTreatmentType('outpatient');
     setBhytIsOutOfNetwork(false);
     setBhytHasTransferForm(false);
     setBhytVerified(false);
@@ -357,6 +374,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
     return navigation.addListener('focus', () => {
       queueDesk.reload();
       if (activeTabRef.current === 'myQueue') fetchVisitsRef.current?.(true);
+      else if (activeTabRef.current === 'billing') fetchInvoicesRef.current?.(true);
     });
   }, [navigation, queueDesk.reload]);
 
@@ -389,7 +407,11 @@ const NurseReceptionScreen = ({ route, navigation }) => {
     try {
       // [BUG FIX]: Truyền ?all=true để tải trọn vẹn danh sách bệnh nhân cơ sở thay vì bị cắt ở 20 người
       const ptRes = await get('/api/patients?all=true');
-      if (ptRes.success) setPatients(ptRes.data || []);
+      if (ptRes.success) {
+        const serverList = ptRes.data || [];
+        const qp = queuedPatientRef.current;
+        setPatients(qp && qp._id && !serverList.some((p) => p._id === qp._id) ? [qp, ...serverList] : serverList);
+      }
       fetchActiveCards();
 
       // Fetch Staff
@@ -417,18 +439,21 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   };
   fetchVisitsRef.current = fetchVisits;
 
-  const fetchInvoices = async () => {
-    setLoading(true);
+  const fetchInvoices = async (silent = false) => {
+    const isSilent = silent === true;
+    if (!isSilent) setLoading(true);
     try {
-      // Receptionist views all unpaid invoices
+      // Receptionist views all unpaid invoices; reset syncedRef so re-sync runs if new prescriptions arrived
+      syncedRef.current.clear();
       const res = await get('/api/v1/invoices');
       setInvoices(res.invoices || []);
     } catch (err) {
       console.error(err);
     } finally {
-      setLoading(false);
+      if (!isSilent) setLoading(false);
     }
   };
+  fetchInvoicesRef.current = fetchInvoices;
 
   // ── UC-REC-01: tạo hồ sơ bệnh nhân mới tại quầy ─────────────────────────────
   const EMPTY_PATIENT = { name: '', phone: '', cccd: '', birthYear: '', gender: '', address: '', email: '', priority: 'trung bình' };
@@ -530,9 +555,11 @@ const NurseReceptionScreen = ({ route, navigation }) => {
         priority: visitPriority,
         clinicRoom,
       });
+      markDomainDirty('visits', 'billing');
       const patient = patients.find((p) => p._id === selectedPatientId);
       const doctor = doctors.find((d) => d._id === selectedDoctorId);
       setQueueTicket({ ...res.visit, patientName: personName(patient), medicalId: patient?.profile?.medicalId, doctorName: personName(doctor) });
+      queuedPatientRef.current = null;
       setSelectedPatientId('');
       setSelectedDoctorId('');
       setSelectedNurseId('');
@@ -559,11 +586,21 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   };
 
   // ── In phiếu (web): mở cửa sổ in với nội dung HTML ─────────────────────────
+  const escHtml = (val) => String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
   const printHtml = (title, body) => {
-    if (typeof window === 'undefined') return;
+    if (Platform.OS !== 'web' || typeof window === 'undefined') {
+      notify('In trên Web', 'Chức năng in trực tiếp chỉ khả dụng trên trình duyệt Web.', 'info');
+      return;
+    }
     const w = window.open('', '_blank', 'width=420,height=640');
     if (!w) { notify('Thông báo', 'Trình duyệt đang chặn cửa sổ in. Vui lòng cho phép pop-up cho trang này.'); return; }
-    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escHtml(title)}</title>
       <style>body{font-family:Arial,sans-serif;padding:18px;color:#0f172a}h2{margin:0}small{color:#64748b}
       table{width:100%;border-collapse:collapse;margin-top:10px}td{padding:5px 0;border-bottom:1px dashed #cbd5e1;font-size:13px}
       .r{text-align:right}.big{font-size:56px;font-weight:900;text-align:center;margin:10px 0}.c{text-align:center}</style></head>
@@ -574,38 +611,60 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   const printQueueTicket = (t) => printHtml('Phiếu số thứ tự', `
     <div class="c"><h2>NeuroScan AI</h2><small>Bệnh viện chuyên khoa U não</small></div>
     <p class="c" style="margin-top:14px">PHIẾU SỐ THỨ TỰ KHÁM</p>
-    <div class="big">${t.priority === 'khẩn cấp' ? 'CC-' : ''}${String(t.queueNumber).padStart(3, '0')}</div>
-    <table><tr><td>Bệnh nhân</td><td class="r">${t.patientName}</td></tr>
-    <tr><td>Mã y tế</td><td class="r">${t.medicalId || '—'}</td></tr>
-    <tr><td>Phòng khám</td><td class="r">${t.clinicRoom}</td></tr>
-    <tr><td>Bác sĩ</td><td class="r">${t.doctorName}</td></tr>
+    <div class="big">${t.priority === 'khẩn cấp' ? 'CC-' : ''}${escHtml(String(t.queueNumber).padStart(3, '0'))}</div>
+    <table><tr><td>Bệnh nhân</td><td class="r">${escHtml(t.patientName)}</td></tr>
+    <tr><td>Mã y tế</td><td class="r">${escHtml(t.medicalId || '—')}</td></tr>
+    <tr><td>Phòng khám</td><td class="r">${escHtml(t.clinicRoom)}</td></tr>
+    <tr><td>Bác sĩ</td><td class="r">${escHtml(t.doctorName)}</td></tr>
     <tr><td>Ưu tiên</td><td class="r">${t.priority === 'khẩn cấp' ? 'CẤP CỨU' : 'Thường'}</td></tr></table>
-    <p class="c"><small>${new Date(t.createdAt || Date.now()).toLocaleString('vi-VN')}</small></p>`);
+    <p class="c"><small>${escHtml(new Date(t.createdAt || Date.now()).toLocaleString('vi-VN'))}</small></p>`);
 
   // ── UC-REC-07: in biên lai viện phí ────────────────────────────────────────
   const printReceipt = (inv) => {
     const bhyt = inv.bhytInfo?.bhytAmount || 0;
-    const rows = (inv.items || []).map((it) => `<tr><td>${it.description}</td><td class="r">${formatVnd(it.amount)}</td></tr>`).join('');
+    const rows = (inv.items || []).map((it) => `<tr><td>${escHtml(it.description)}</td><td class="r">${escHtml(formatVnd(it.amount))}</td></tr>`).join('');
     printHtml('Biên lai viện phí', `
       <div class="c"><h2>NeuroScan AI</h2><small>BIÊN LAI THU VIỆN PHÍ</small></div>
-      <p><small>Bệnh nhân:</small> <b>${personName(inv.patientId)}</b><br/><small>Mã HĐ: #${String(inv._id).slice(-8).toUpperCase()} · ${new Date(inv.paidAt || Date.now()).toLocaleString('vi-VN')}</small></p>
+      <p><small>Bệnh nhân:</small> <b>${escHtml(personName(inv.patientId))}</b><br/><small>Mã HĐ: #${escHtml(String(inv._id).slice(-8).toUpperCase())} · ${escHtml(new Date(inv.paidAt || Date.now()).toLocaleString('vi-VN'))}</small></p>
       <table>${rows}
-      <tr><td><b>Tổng chi phí</b></td><td class="r"><b>${formatVnd(inv.totalAmount)}</b></td></tr>
-      <tr><td>BHYT chi trả${bhyt ? ` (${inv.bhytInfo.coverageRate}%)` : ''}</td><td class="r">-${formatVnd(bhyt)}</td></tr>
-      <tr><td><b>Bệnh nhân đã trả</b></td><td class="r"><b>${formatVnd(owedOf(inv))}</b></td></tr></table>
-      <p><small>Hình thức: ${inv.paymentMethod || 'tiền mặt'}</small></p>
-      <p class="c" style="margin-top:28px"><small>Người thu tiền</small><br/><br/><b>${personName(user)}</b></p>`);
+      <tr><td><b>Tổng chi phí</b></td><td class="r"><b>${escHtml(formatVnd(inv.totalAmount))}</b></td></tr>
+      <tr><td>BHYT chi trả${bhyt ? ` (${escHtml(inv.bhytInfo.coverageRate)}%)` : ''}</td><td class="r">-${escHtml(formatVnd(bhyt))}</td></tr>
+      <tr><td><b>Bệnh nhân đã trả</b></td><td class="r"><b>${escHtml(formatVnd(owedOf(inv)))}</b></td></tr></table>
+      <p><small>Hình thức: ${escHtml(inv.paymentMethod || 'tiền mặt')}</small></p>
+      <p class="c" style="margin-top:28px"><small>Người thu tiền</small><br/><br/><b>${escHtml(personName(user))}</b></p>`);
   };
 
-  // BHYT chi trả 100%: ghi nhận "đã thanh toán" bằng BHYT (vẫn qua luồng thu tiền để trừ kho thuốc & đóng lượt khám)
+  const continueCareNote = (inv) => {
+    const st = inv?.visitId?.status;
+    if (['chờ chụp', 'chờ chụp lại', 'chờ chụp sau phẫu thuật', 'đang chụp'].includes(st)) {
+      return ' Bệnh nhân đã đủ điều kiện tiếp tục chụp MRI.';
+    }
+    if (['đang chờ', 'đang khám'].includes(st)) {
+      return ' Bệnh nhân tiếp tục quy trình khám bệnh.';
+    }
+    return '';
+  };
+
+  // BHYT chi trả 100%: ghi nhận "đã thanh toán" bằng BHYT (trừ kho thuốc nếu có; chỉ đóng ca khi lượt khám đã hoàn tất)
   const confirmBhytFullPayment = async (invoiceId, bhytAmount) => {
+    if (payingRef.current === invoiceId) return;
+    payingRef.current = invoiceId;
+    setPayingInvoiceId(invoiceId);
     try {
       await put(`/api/v1/invoices/${invoiceId}/pay`, { paymentMethod: 'bhyt' });
-      await fetchInvoices();
-      notify('BHYT chi trả 100%', `BHYT chi trả toàn bộ${bhytAmount ? ` ${formatVnd(bhytAmount)}` : ''}, bệnh nhân không phải trả tiền. Hóa đơn đã tự chuyển sang "Đã thanh toán".`);
+      markDomainDirty('billing', 'prescriptions', 'visits');
+      const res = await get('/api/v1/invoices');
+      const list = res.invoices || [];
+      setInvoices(list);
+      fetchVisits(true);
+      const paid = list.find((i) => i._id === invoiceId);
+      notify('BHYT chi trả 100%', `BHYT chi trả toàn bộ${bhytAmount ? ` ${formatVnd(bhytAmount)}` : ''}, bệnh nhân không phải trả tiền. Hóa đơn đã chuyển sang "Đã thanh toán".${continueCareNote(paid)}`);
     } catch (err) {
       await fetchInvoices();
       notify('Chưa xác nhận được', err.message || 'Không thể xác nhận thanh toán bằng BHYT.', 'error');
+    } finally {
+      payingRef.current = null;
+      setPayingInvoiceId(null);
     }
   };
 
@@ -619,6 +678,11 @@ const NurseReceptionScreen = ({ route, navigation }) => {
         notify('Phát hiện thu trùng', `${check.duplicate.note} Số tiền dư: ${formatVnd(check.duplicate.amount)}.`, 'error');
       } else if (check?.paid) {
         notify('Đối soát VietQR', 'Hóa đơn đã thanh toán, không có khoản thu trùng.', 'success');
+      } else if (check?.underpaid || check?.status === 'thanh toán một phần') {
+        const inv = check?.invoice;
+        const paid = Number(inv?.paidAmount || 0);
+        const rem = inv ? remainingOwedOf(inv) : 0;
+        notify('Đã nhận một phần tiền VietQR', `PayOS đã ghi nhận ${formatVnd(paid)}. Còn thiếu: ${formatVnd(rem)}. Vui lòng thu tiếp phần còn lại.`, 'info');
       } else {
         notify('Đối soát VietQR', check?.payosStatus === 'PROCESSING'
           ? 'Giao dịch đang được ngân hàng xử lý. Chờ vài phút rồi kiểm tra lại — không thu thêm tiền.'
@@ -640,13 +704,15 @@ const NurseReceptionScreen = ({ route, navigation }) => {
     setPayingInvoiceId(invoiceId);
     try {
       await put(`/api/v1/invoices/${invoiceId}/pay`, { paymentMethod: 'cash', confirmNoTransfer: confirmNoTransfer === true });
+      markDomainDirty('billing', 'prescriptions', 'visits');
       const res = await get('/api/v1/invoices');
       const list = res.invoices || [];
       setInvoices(list);
+      fetchVisits(true);
       const paid = list.find((i) => i._id === invoiceId);
       const wantPrint = await confirmDialog({
         title: 'Đã thu tiền mặt',
-        message: `Hóa đơn của ${personName(paid?.patientId)} đã chuyển sang "Đã thanh toán".`,
+        message: `Hóa đơn của ${personName(paid?.patientId)} đã chuyển sang "Đã thanh toán".${continueCareNote(paid)}`,
         confirmText: 'In biên lai',
         cancelText: 'Đóng',
         type: 'success',
@@ -666,6 +732,13 @@ const NurseReceptionScreen = ({ route, navigation }) => {
         });
         if (noTransfer) await handlePayInvoice(invoiceId, true);
         else await reconcileVietQR(invoiceId);
+      } else if (err?.code === 'PAYOS_UNDERPAID' || err?.data?.underpaid) {
+        await fetchInvoices();
+        notify('Đã nhận một phần tiền VietQR', msg || 'Hóa đơn vừa nhận một phần tiền qua VietQR. Danh sách đã cập nhật số tiền còn lại.', 'info');
+      } else if (err?.data?.alreadyPaid) {
+        await fetchInvoices();
+        fetchVisits(true);
+        notify('Đã nhận tiền VietQR', msg || 'Hóa đơn đã được thanh toán qua VietQR.', 'success');
       } else if (/đang được ngân hàng xử lý|đã nhận một phần tiền|Không kiểm tra được trạng thái mã VietQR/.test(msg)) {
         notify('Chưa thể thu tiền', msg, 'info');
       } else if (/Đơn thuốc vừa được cộng vào hóa đơn/.test(msg)) {
@@ -709,9 +782,15 @@ const NurseReceptionScreen = ({ route, navigation }) => {
 
   // ── UC-REC-08: VietQR PayOS hiển thị ngay tại quầy, tự cập nhật khi tiền về ──
   const [qrPayment, setQrPayment] = useState(null); // { invoiceId, image, amount, checkoutUrl }
+  const [creatingPayOSId, setCreatingPayOSId] = useState(null);
+  const qrPollingRef = React.useRef(false);
   useEffect(() => {
     if (!qrPayment) return undefined;
+    qrPollingRef.current = false;
     const timer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (qrPollingRef.current) return;
+      qrPollingRef.current = true;
       try {
         // Hỏi máy chủ → máy chủ hỏi thẳng PayOS (không phụ thuộc webhook, chạy local vẫn cập nhật được)
         const check = await post(`/api/v1/invoices/${qrPayment.invoiceId}/payos-check`);
@@ -720,12 +799,24 @@ const NurseReceptionScreen = ({ route, navigation }) => {
           const res = await get('/api/v1/invoices');
           const inv = (res.invoices || []).find((i) => i._id === qrPayment.invoiceId) || check.invoice;
           setInvoices(res.invoices || []);
+          fetchVisits(true);
           setQrPayment(null);
           if (inv?.status === 'đang xử lý') {
             notify('Đã nhận tiền — chưa xuất được thuốc', `Đã nhận chuyển khoản ${formatVnd(owedOf(inv))} qua VietQR nhưng kho thuốc không đủ để xuất. Hóa đơn chuyển "đang xử lý", hệ thống đã báo dược sĩ. Không thu thêm tiền.`, 'info');
           } else {
-            notify('Thành công', `Đã nhận chuyển khoản ${formatVnd(owedOf(inv))} qua VietQR. Hóa đơn đã tự động chuyển sang "Đã thanh toán".`);
+            notify('Thành công', `Đã nhận chuyển khoản ${formatVnd(owedOf(inv))} qua VietQR. Hóa đơn đã tự động chuyển sang "Đã thanh toán".${continueCareNote(inv)}`);
           }
+        } else if (check?.underpaid || check?.status === 'thanh toán một phần') {
+          clearInterval(timer);
+          const res = await get('/api/v1/invoices');
+          setInvoices(res.invoices || []);
+          fetchVisits(true);
+          setQrPayment(null);
+          notify(
+            'Đã nhận thanh toán một phần',
+            check?.invoice?.paymentNotes || 'Khách hàng đã chuyển khoản một phần qua VietQR. Vui lòng thu tiếp phần chênh lệch còn lại.',
+            'info'
+          );
         } else if (['EXPIRED', 'CANCELLED'].includes(check?.payosStatus)) {
           // Mã đã hết hạn / bị hủy trên PayOS → đóng mã, lễ tân bấm VietQR để tạo mã mới
           clearInterval(timer);
@@ -734,22 +825,32 @@ const NurseReceptionScreen = ({ route, navigation }) => {
             ? 'Mã QR đã hết hạn mà chưa nhận được tiền. Bấm "VietQR PayOS" để tạo mã mới.'
             : 'Mã QR đã bị hủy. Bấm "VietQR PayOS" để tạo mã mới nếu bệnh nhân vẫn muốn chuyển khoản.', 'info');
         }
-      } catch { /* bỏ qua lỗi mạng tạm thời, thử lại ở lượt sau */ }
+      } catch { /* bỏ qua lỗi mạng tạm thời, thử lại ở lượt sau */ } finally {
+        qrPollingRef.current = false;
+      }
     }, 3000);
     return () => clearInterval(timer);
   }, [qrPayment]);
 
   const handlePayOSPayment = async (invoiceId) => {
+    if (creatingPayOSId) return;
+    setCreatingPayOSId(invoiceId);
     setLoading(true);
     try {
       const res = await post(`/api/v1/invoices/${invoiceId}/payos`);
-      if (res?.qrCode) {
-        const image = await QRCodeLib.toDataURL(res.qrCode, { width: 320, margin: 1 });
+      if (res?.qrCode && Platform.OS === 'web') {
+        let image = null;
+        try {
+          image = await QRCodeLib.toDataURL(res.qrCode, { width: 320, margin: 1 });
+        } catch {
+          image = null;
+        }
+        if (!image && res?.checkoutUrl && typeof window !== 'undefined') window.open(res.checkoutUrl, '_blank', 'noopener,noreferrer');
         setQrPayment({ invoiceId, image, amount: res.amount, checkoutUrl: res.checkoutUrl, expiresAt: res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 15 * 60000, reused: !!res.reused });
       } else if (res?.checkoutUrl) {
-        // Không có chuỗi QR → mở trang PayOS ở tab mới và vẫn theo dõi trạng thái hóa đơn
-        if (typeof window !== 'undefined') window.open(res.checkoutUrl, '_blank');
-        else Linking.openURL(res.checkoutUrl);
+        // Mobile Native hoặc không có chuỗi QR → mở trang PayOS an toàn và vẫn theo dõi trạng thái hóa đơn
+        if (typeof window !== 'undefined') window.open(res.checkoutUrl, '_blank', 'noopener,noreferrer');
+        else Linking.openURL(res.checkoutUrl).catch(() => {});
         setQrPayment({ invoiceId, image: null, amount: res.amount, checkoutUrl: res.checkoutUrl, expiresAt: res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 15 * 60000, reused: !!res.reused });
       } else {
         notify('Lỗi', 'Không nhận được dữ liệu thanh toán từ cổng PayOS.');
@@ -765,9 +866,15 @@ const NurseReceptionScreen = ({ route, navigation }) => {
         notify('Bệnh nhân đã trả đủ trước khi áp BHYT', err.message, 'error');
         return;
       }
-      if (/đã được thanh toán/.test(err.message || '')) {
+      if (err?.code === 'PAYOS_UNDERPAID' || err?.data?.underpaid) {
+        await fetchInvoices();
+        notify('Đã nhận một phần tiền VietQR', err.message || 'Hóa đơn vừa nhận một phần tiền qua VietQR. Đã cập nhật số tiền còn thiếu.', 'info');
+        return;
+      }
+      if (err?.data?.alreadyPaid || /đã được thanh toán/.test(err.message || '')) {
         // Đơn VietQR trước đó thực ra đã được trả → máy chủ vừa cập nhật, tải lại danh sách
         await fetchInvoices();
+        fetchVisits(true);
         notify('Đã nhận tiền VietQR', err.message, 'success');
         return;
       }
@@ -777,6 +884,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
       }
       notify('Không tạo được mã VietQR', err.message || 'Không thể khởi tạo giao dịch PayOS.', 'error');
     } finally {
+      setCreatingPayOSId(null);
       setLoading(false);
     }
   };
@@ -784,15 +892,27 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   // ── UC-REC-05: cập nhật dịch vụ phát sinh (tiền giường...) khi mở hóa đơn đang chờ ──
   const syncedRef = React.useRef(new Set());
   const syncInvoice = async (inv) => {
-    if (!inv || inv.status !== 'chờ thanh toán' || syncedRef.current.has(inv._id)) return;
+    if (!inv || !['chờ thanh toán', 'thanh toán một phần'].includes(inv.status) || syncedRef.current.has(inv._id)) return;
     syncedRef.current.add(inv._id);
     try {
       const res = await post(`/api/v1/invoices/${inv._id}/sync`);
-      if (res?.invoice) setInvoices((prev) => prev.map((i) => (i._id === inv._id ? { ...i, ...res.invoice, patientId: i.patientId } : i)));
+      if (res?.invoice) {
+        setInvoices((prev) => prev.map((i) => (
+          i._id === inv._id
+            ? { ...i, ...res.invoice, patientId: i.patientId, visitId: typeof i.visitId === 'object' && i.visitId ? i.visitId : res.invoice.visitId }
+            : i
+        )));
+      }
       if (res?.bhytAuto?.applied && res.bhytAuto.patientCopayAmount === 0) {
         await confirmBhytFullPayment(inv._id, res.bhytAuto.bhytAmount);
       }
-    } catch { /* hóa đơn vẫn dùng được nếu đồng bộ thất bại */ }
+    } catch (err) {
+      if (err?.code === 'PAYOS_UNDERPAID' || err?.data?.underpaid || err?.data?.alreadyPaid || err?.data?.invoice) {
+        await fetchInvoices();
+        if (err?.data?.alreadyPaid) fetchVisits(true);
+      }
+      /* hóa đơn vẫn dùng được nếu đồng bộ thất bại */
+    }
   };
 
   // ── UC-REC-09: hoàn trả viện phí ───────────────────────────────────────────
@@ -804,7 +924,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   const [savingBank, setSavingBank] = useState(false);
   const openBankTransfer = (inv) => {
     setBankRef('');
-    setBankAmount(inv.status === 'chờ thanh toán' ? String(owedOf(inv)) : '');
+    setBankAmount(isCollectableStatus(inv.status) ? String(remainingOwedOf(inv)) : '');
     setBankNote('');
     setBankTarget(inv);
   };
@@ -813,11 +933,27 @@ const NurseReceptionScreen = ({ route, navigation }) => {
     setSavingBank(true);
     try {
       const res = await post(`/api/v1/invoices/${bankTarget._id}/bank-transfer`, { reference: bankRef.trim(), amount: Number(bankAmount), note: bankNote.trim() });
+      markDomainDirty('billing', 'prescriptions', 'visits');
       setBankTarget(null);
       await fetchInvoices();
-      notify(res?.duplicate ? 'Phát hiện thu trùng' : 'Đã ghi nhận chuyển khoản', res?.message || 'Đã ghi nhận.', res?.duplicate ? 'error' : 'success');
+      fetchVisits(true);
+      notify(res?.duplicate ? 'Phát hiện thu trùng' : 'Đã ghi nhận chuyển khoản', (res?.message || 'Đã ghi nhận.') + (res?.duplicate ? '' : continueCareNote(bankTarget)), res?.duplicate ? 'error' : 'success');
     } catch (err) {
-      notify('Chưa ghi nhận được', err.message || 'Không ghi nhận được chuyển khoản.', 'error');
+      if (err?.code === 'PAYOS_UNDERPAID' || err?.data?.underpaid) {
+        await fetchInvoices();
+        if (err?.data?.invoice) {
+          setBankTarget((prev) => (prev ? { ...prev, ...err.data.invoice } : prev));
+          setBankAmount(String(remainingOwedOf(err.data.invoice)));
+        }
+        notify('Đã nhận một phần tiền VietQR', err.message || 'PayOS vừa ghi nhận một phần tiền. Đã cập nhật số tiền còn thiếu.', 'info');
+      } else if (err?.data?.alreadyPaid) {
+        setBankTarget(null);
+        await fetchInvoices();
+        fetchVisits(true);
+        notify('Đã nhận tiền VietQR', err.message || 'Hóa đơn đã được thanh toán qua VietQR.', 'success');
+      } else {
+        notify('Chưa ghi nhận được', err.message || 'Không ghi nhận được chuyển khoản.', 'error');
+      }
     } finally {
       setSavingBank(false);
     }
@@ -862,6 +998,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
     if (!ok) return;
     try {
       await put(`/api/v1/visits/${v._id}/status`, { status: 'đã đóng' });
+      markDomainDirty('visits', 'billing');
       await fetchVisits();
       notify('Thành công', `Đã đóng lượt khám của ${personName(v.patientId)}.`);
     } catch (err) {
@@ -885,10 +1022,12 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                       user?.role === 'nurse' ? 'Theo dõi lượt khám hôm nay' : 'Tiếp nhận & Thu ngân';
 
   const isPaidStatus = (st) => st === 'đã thanh toán';
+  const isCollectableStatus = (st) => st === 'chờ thanh toán' || st === 'thanh toán một phần';
   const owedOf = (inv) => inv.patientPayAmount ?? ((inv.totalAmount || 0) - (inv.bhytInfo?.bhytAmount || 0));
-  const pendingInvoices = invoices.filter(i => i.status === 'chờ thanh toán');
+  const remainingOwedOf = (inv) => Math.max(0, owedOf(inv) - (Number(inv.paidAmount) || 0));
+  const pendingInvoices = invoices.filter(i => isCollectableStatus(i.status));
   const pendingInvoicesCount = pendingInvoices.length;
-  const pendingTotal = pendingInvoices.reduce((s, i) => s + owedOf(i), 0);
+  const pendingTotal = pendingInvoices.reduce((s, i) => s + remainingOwedOf(i), 0);
   const currentActiveRoute = activeTab === 'billing'
     ? 'ReceptionistDashboard_billing'
     : activeTab === 'myQueue'
@@ -950,7 +1089,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
   const [invoiceFilter, setInvoiceFilter] = useState('pending');
   const [selectedInvoiceId, setSelectedInvoiceId] = useState(null);
   const shownInvoices = invoices.filter(i =>
-    invoiceFilter === 'all' ? true : invoiceFilter === 'paid' ? (isPaidStatus(i.status) || i.status === 'đang xử lý') : i.status === 'chờ thanh toán');
+    invoiceFilter === 'all' ? true : invoiceFilter === 'paid' ? (isPaidStatus(i.status) || i.status === 'đang xử lý') : isCollectableStatus(i.status));
   const selectedInvoice = shownInvoices.find(i => i._id === selectedInvoiceId) || shownInvoices[0] || null;
   // UC-REC-05: mở hóa đơn đang chờ → cập nhật dịch vụ phát sinh (tiền giường...)
   useEffect(() => { if (selectedInvoice) syncInvoice(selectedInvoice); }, [selectedInvoice?._id]);
@@ -1005,11 +1144,11 @@ const NurseReceptionScreen = ({ route, navigation }) => {
       title="Lượt khám hôm nay"
       subtitle="Bảng trạng thái theo thời gian thực — bấm vào thẻ để mở phiếu khám của bệnh nhân."
       right={(
-        <View style={st.bannerChips}>
+        <View style={[st.bannerChips, !isWide && st.bannerChipsNarrow]}>
           {BOARD.map(c => (
-            <View key={c.key} style={st.bannerChip}>
+            <View key={c.key} style={[st.bannerChip, !isWide && st.bannerChipNarrow]}>
               <Text style={st.bannerChipValue}>{visits.filter(v => columnOf(v.status) === c.key).length}</Text>
-              <Text style={st.bannerChipLabel}>{c.title}</Text>
+              <Text style={st.bannerChipLabel} numberOfLines={2}>{c.title}</Text>
             </View>
           ))}
         </View>
@@ -1044,13 +1183,14 @@ const NurseReceptionScreen = ({ route, navigation }) => {
         {banner}
 
         {/* Thanh tab dạng viên thuốc, nổi lên trên banner */}
-        <View style={st.tabBar}>
+        <View style={[st.tabBar, !isWide && st.tabBarNarrow]}>
           {TABS.map(t => {
             const Icon = t.icon;
             const active = activeTab === t.key;
             return (
               <TouchableOpacity
                 key={t.key}
+                accessibilityRole="button"
                 style={[st.tab, active && st.tabActive]}
                 onPress={() => setActiveTab(t.key)}
                 dataSet={active ? undefined : { hover: 'tint' }}
@@ -1371,14 +1511,16 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                       onChangeText={setQueueSearch}
                     />
                   </View>
-                  <TouchableOpacity style={st.toolBtn} onPress={fetchVisits} dataSet={{ hover: 'tint' }}>
+                  <TouchableOpacity style={st.toolBtn} onPress={() => fetchVisits(false)} dataSet={{ hover: 'tint' }}>
                     <RefreshCw size={15} color="#4F46E5" />
                     <Text style={st.toolBtnText}>Làm mới</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity style={[st.toolBtn, st.toolBtnPrimary]} onPress={() => setActiveTab('createVisit')} dataSet={{ hover: 'glow' }}>
-                    <UserPlus size={15} color="#FFFFFF" />
-                    <Text style={[st.toolBtnText, { color: '#FFFFFF' }]}>Tiếp nhận mới</Text>
-                  </TouchableOpacity>
+                  {!isNurseRole && (
+                    <TouchableOpacity style={[st.toolBtn, st.toolBtnPrimary]} onPress={() => setActiveTab('createVisit')} dataSet={{ hover: 'glow' }}>
+                      <UserPlus size={15} color="#FFFFFF" />
+                      <Text style={[st.toolBtnText, { color: '#FFFFFF' }]}>Tiếp nhận mới</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
 
                 {visits.length === 0 ? (
@@ -1388,8 +1530,8 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                       tint="#4F46E5"
                       title="Hôm nay chưa có lượt khám nào"
                       text="Khi bạn tiếp nhận bệnh nhân, thẻ của họ sẽ xuất hiện ở cột 'Chờ khám' và tự di chuyển theo tiến trình khám."
-                      actionLabel="Tiếp nhận bệnh nhân"
-                      onAction={() => setActiveTab('createVisit')}
+                      actionLabel={!isNurseRole ? 'Tiếp nhận bệnh nhân' : undefined}
+                      onAction={!isNurseRole ? () => setActiveTab('createVisit') : undefined}
                     />
                   </View>
                 ) : (
@@ -1432,11 +1574,20 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                               <Text style={st.visitReason} numberOfLines={2}>{v.reason || 'Khám tổng quát'}</Text>
                               {v.clinicRoom ? <Text style={st.visitDoctor} numberOfLines={1}>{v.clinicRoom}</Text> : null}
                               <View style={st.visitFoot}>
-                                <Text style={st.visitDoctor} numberOfLines={1}>BS. {personName(v.doctorId)}</Text>
+                                <Text style={st.visitDoctor} numberOfLines={1}>
+                                  {/^(BS\.?|ThS\.?|TS\.?|PGS\.?|GS\.?)\b/i.test(personName(v.doctorId)) ? personName(v.doctorId) : `BS. ${personName(v.doctorId)}`}
+                                </Text>
                                 <ClinicalStatusBadge status={v.status} size="sm" />
                               </View>
                               {v.status === 'hoàn tất' && (
-                                <TouchableOpacity style={st.closeVisitBtn} onPress={() => handleCloseVisit(v)} dataSet={{ hover: 'glow' }}>
+                                <TouchableOpacity
+                                  style={st.closeVisitBtn}
+                                  onPress={(e) => {
+                                    e?.stopPropagation?.();
+                                    handleCloseVisit(v);
+                                  }}
+                                  dataSet={{ hover: 'glow' }}
+                                >
                                   <Lock size={13} color="#FFFFFF" />
                                   <Text style={st.closeVisitText}>Đóng lượt khám</Text>
                                 </TouchableOpacity>
@@ -1469,7 +1620,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                     </TouchableOpacity>
                   ))}
                   <View style={{ flex: 1 }} />
-                  <TouchableOpacity style={st.toolBtn} onPress={fetchInvoices} dataSet={{ hover: 'tint' }}>
+                  <TouchableOpacity style={st.toolBtn} onPress={() => fetchInvoices(false)} dataSet={{ hover: 'tint' }}>
                     <RefreshCw size={15} color="#B45309" />
                     <Text style={[st.toolBtnText, { color: '#B45309' }]}>Làm mới</Text>
                   </TouchableOpacity>
@@ -1499,9 +1650,13 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                                 <Text style={st.invMeta}>{new Date(inv.createdAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })} · {(inv.items || []).length} dịch vụ</Text>
                               </View>
                               <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                                <Text style={[st.invAmount, paid && { color: '#0F9D6B' }]}>{formatVnd(owedOf(inv))}</Text>
+                                <Text style={[st.invAmount, paid && { color: '#0F9D6B' }]}>
+                                  {formatVnd(isCollectableStatus(inv.status) ? remainingOwedOf(inv) : owedOf(inv))}
+                                </Text>
                                 <View style={[st.invPill, paid ? st.invPillPaid : st.invPillPending]}>
-                                  <Text style={[st.invPillText, { color: paid ? '#0B7A53' : '#B45309' }]}>{paid ? 'Đã thu' : inv.status === 'chờ thanh toán' ? 'Chờ thu' : inv.status === 'đang xử lý' ? 'Đã thu · kẹt kho' : inv.status}</Text>
+                                  <Text style={[st.invPillText, { color: paid ? '#0B7A53' : '#B45309' }]}>
+                                    {paid ? 'Đã thu' : inv.status === 'chờ thanh toán' ? 'Chờ thu' : inv.status === 'thanh toán một phần' ? 'Thu một phần' : inv.status === 'đang xử lý' ? 'Đã thu · kẹt kho' : inv.status}
+                                  </Text>
                                 </View>
                               </View>
                             </TouchableOpacity>
@@ -1514,8 +1669,9 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                     {selectedInvoice && (() => {
                       const inv = selectedInvoice;
                       const bhytCovered = inv.bhytInfo?.bhytAmount > 0;
-                      const mustPay = owedOf(inv);
                       const paid = isPaidStatus(inv.status);
+                      const isPartial = inv.status === 'thanh toán một phần';
+                      const mustPay = isPartial ? remainingOwedOf(inv) : owedOf(inv);
                       return (
                         <Reveal key={inv._id} style={[st.receipt, isWide && { flex: 1.1 }]}>
                           <View style={st.receiptTop}>
@@ -1549,10 +1705,19 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                             ) : (
                               isFeatureEnabled('bhyt') ? <Text style={st.receiptNote}>Chưa khấu trừ BHYT cho hóa đơn này.</Text> : null
                             )}
+                            {isPartial ? (
+                              <View style={st.lineRow}>
+                                <Text style={[st.lineDesc, { color: '#0B7A53' }]}>Đã thanh toán trước</Text>
+                                <View style={st.lineDots} />
+                                <Text style={[st.lineAmount, { color: '#0B7A53' }]}>-{formatVnd(inv.paidAmount || 0)}</Text>
+                              </View>
+                            ) : null}
                           </View>
 
                           <View style={st.dueBox}>
-                            <Text style={st.dueLabel}>{paid ? 'Đã thu' : bhytCovered ? 'Bệnh nhân đồng chi trả' : 'Bệnh nhân cần trả'}</Text>
+                            <Text style={st.dueLabel}>
+                              {paid ? 'Đã thu' : isPartial ? 'Còn phải thu' : bhytCovered ? 'Bệnh nhân đồng chi trả' : 'Bệnh nhân cần trả'}
+                            </Text>
                             <Text style={st.dueValue}>{formatVnd(mustPay)}</Text>
                           </View>
 
@@ -1577,18 +1742,26 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                                   <Text style={[st.hintText, { color: '#1A5FD0', fontWeight: '700', textDecorationLine: 'underline' }]}>Đối soát VietQR ({inv.payosLinks.length} mã đã tạo)</Text>
                                 </TouchableOpacity>
                               )}
-                              <TouchableOpacity onPress={() => openBankTransfer(inv)} style={{ alignSelf: 'center' }}>
-                                <Text style={[st.hintText, { color: '#64748B', fontWeight: '700', textDecorationLine: 'underline' }]}>Sao kê có thêm khoản chuyển khoản cho hóa đơn này?</Text>
-                              </TouchableOpacity>
+                              {can(user?.role, 'invoicePay') && (
+                                <TouchableOpacity onPress={() => openBankTransfer(inv)} style={{ alignSelf: 'center' }}>
+                                  <Text style={[st.hintText, { color: '#64748B', fontWeight: '700', textDecorationLine: 'underline' }]}>Sao kê có thêm khoản chuyển khoản cho hóa đơn này?</Text>
+                                </TouchableOpacity>
+                              )}
                               <View style={st.payRow}>
                                 <TouchableOpacity style={[st.payBtn, { backgroundColor: '#0B2A5B' }]} onPress={() => printReceipt(inv)} dataSet={{ hover: 'glow' }}>
                                   <Printer size={17} color="#FFFFFF" />
                                   <Text style={st.payBtnText}>In biên lai</Text>
                                 </TouchableOpacity>
-                                <TouchableOpacity style={[st.payBtn, st.refundBtn]} onPress={() => { setRefundReason(REFUND_REASONS[0]); setRefundNote(''); setRefundTarget(inv); }} dataSet={{ hover: 'tint' }}>
-                                  <Undo2 size={17} color="#DC2626" />
-                                  <Text style={[st.payBtnText, { color: '#DC2626' }]}>Hoàn tiền</Text>
-                                </TouchableOpacity>
+                                {inv.refundApproval?.approvalStatus === 'pending_second_approval' ? (
+                                  <View style={[st.payBtn, st.refundBtn, { opacity: 0.65 }]}>
+                                    <Text style={[st.payBtnText, { color: '#DC2626' }]}>Đang chờ duyệt hoàn</Text>
+                                  </View>
+                                ) : (
+                                  <TouchableOpacity style={[st.payBtn, st.refundBtn]} onPress={() => { setRefundReason(REFUND_REASONS[0]); setRefundNote(''); setRefundTarget(inv); }} dataSet={{ hover: 'tint' }}>
+                                    <Undo2 size={17} color="#DC2626" />
+                                    <Text style={[st.payBtnText, { color: '#DC2626' }]}>Hoàn tiền</Text>
+                                  </TouchableOpacity>
+                                )}
                               </View>
                             </View>
                           ) : inv.status === 'hoàn trả' ? (
@@ -1602,27 +1775,32 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                                 <Text style={st.dupText}>{inv.dispenseWarning || inv.paymentNotes || 'Hóa đơn đang chờ dược sĩ nhập kho bù hoặc hoàn tiền.'} Không thu thêm tiền của bệnh nhân.</Text>
                               </View>
                             </View>
-                          ) : inv.status === 'chờ thanh toán' ? (
+                          ) : isCollectableStatus(inv.status) ? (
                             <View style={{ gap: 10 }}>
-                              {bhytCovered && owedOf(inv) <= 0 ? (
+                              {bhytCovered && remainingOwedOf(inv) <= 0 ? (
                                 /* BHYT chi trả 100% → không thu tiền, chỉ xác nhận */
-                                <TouchableOpacity style={[st.payBtn, { backgroundColor: '#7C3AED' }]} onPress={() => confirmBhytFullPayment(inv._id, inv.bhytInfo?.bhytAmount)} dataSet={{ hover: 'glow' }}>
+                                <TouchableOpacity
+                                  style={[st.payBtn, { backgroundColor: '#7C3AED' }, payingInvoiceId === inv._id && { opacity: 0.6 }]}
+                                  disabled={payingInvoiceId === inv._id}
+                                  onPress={() => confirmBhytFullPayment(inv._id, inv.bhytInfo?.bhytAmount)}
+                                  dataSet={{ hover: 'glow' }}
+                                >
                                   <ShieldCheck size={18} color="#FFFFFF" />
-                                  <Text style={st.payBtnText}>Xác nhận BHYT chi trả 100%</Text>
+                                  <Text style={st.payBtnText}>{payingInvoiceId === inv._id ? 'Đang xác nhận...' : 'Xác nhận BHYT chi trả 100%'}</Text>
                                 </TouchableOpacity>
                               ) : (
                               <View style={st.payRow}>
-                                <TouchableOpacity style={[st.payBtn, { backgroundColor: '#0F9D6B' }, payingInvoiceId === inv._id && { opacity: 0.6 }]} disabled={payingInvoiceId === inv._id} onPress={() => handlePayInvoice(inv._id)} dataSet={{ hover: 'glow' }}>
+                                <TouchableOpacity style={[st.payBtn, { backgroundColor: '#0F9D6B' }, payingInvoiceId === inv._id && { opacity: 0.6 }]} disabled={payingInvoiceId === inv._id || creatingPayOSId === inv._id} onPress={() => handlePayInvoice(inv._id)} dataSet={{ hover: 'glow' }}>
                                   <Banknote size={18} color="#FFFFFF" />
                                   <Text style={st.payBtnText}>Thu tiền mặt</Text>
                                 </TouchableOpacity>
-                                <TouchableOpacity style={[st.payBtn, { backgroundColor: '#1A5FD0' }]} onPress={() => handlePayOSPayment(inv._id)} dataSet={{ hover: 'glow' }}>
+                                <TouchableOpacity style={[st.payBtn, { backgroundColor: '#1A5FD0' }, creatingPayOSId === inv._id && { opacity: 0.6 }]} disabled={creatingPayOSId === inv._id || payingInvoiceId === inv._id} onPress={() => handlePayOSPayment(inv._id)} dataSet={{ hover: 'glow' }}>
                                   <QrCode size={18} color="#FFFFFF" />
-                                  <Text style={st.payBtnText}>VietQR PayOS</Text>
+                                  <Text style={st.payBtnText}>{creatingPayOSId === inv._id ? 'Đang tạo mã...' : 'VietQR PayOS'}</Text>
                                 </TouchableOpacity>
                               </View>
                               )}
-                              {canApplyBhyt && (
+                              {can(user?.role, 'invoicePay') && (
                                 <TouchableOpacity onPress={() => openBankTransfer(inv)} style={{ alignSelf: 'center' }}>
                                   <Text style={[st.hintText, { color: '#1A5FD0', fontWeight: '700', textDecorationLine: 'underline' }]}>Bệnh nhân đã chuyển khoản (mã QR hết hạn / chuyển trực tiếp)? Ghi nhận theo sao kê</Text>
                                 </TouchableOpacity>
@@ -1773,6 +1951,22 @@ const NurseReceptionScreen = ({ route, navigation }) => {
             </View>
             {expiryError && <Text style={[st.hintText, { color: '#DC2626', marginTop: -4 }]}>{expiryError}</Text>}
             {expiryExpired && <Text style={[st.hintText, { color: '#DC2626', marginTop: -4 }]}>Thẻ đã hết hạn — không thể lưu. Bệnh nhân cần gia hạn thẻ hoặc tự chi trả.</Text>}
+
+            <Text style={[st.fieldLabel, { marginTop: 4 }]}>Hình thức điều trị</Text>
+            <View style={[st.segment, { marginBottom: 8 }]}>
+              {[
+                { key: 'outpatient', label: 'Ngoại trú' },
+                { key: 'inpatient', label: 'Nội trú' },
+              ].map((opt) => (
+                <TouchableOpacity
+                  key={opt.key}
+                  style={[st.segmentItem, bhytTreatmentType === opt.key && st.segmentItemActive]}
+                  onPress={() => setBhytTreatmentType(opt.key)}
+                >
+                  <Text style={[st.segmentText, bhytTreatmentType === opt.key && st.segmentTextActive]}>{opt.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
 
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
               {[
@@ -1959,7 +2153,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                   ['Bệnh nhân', queueTicket.patientName],
                   ['Mã y tế', queueTicket.medicalId || '—'],
                   ['Phòng khám', queueTicket.clinicRoom],
-                  ['Bác sĩ', `BS. ${queueTicket.doctorName}`],
+                  ['Bác sĩ', /^(BS\.?|ThS\.?|TS\.?|PGS\.?|GS\.?)\b/i.test(String(queueTicket.doctorName || '')) ? queueTicket.doctorName : `BS. ${queueTicket.doctorName}`],
                   ['Ưu tiên', queueTicket.priority === 'khẩn cấp' ? 'CẤP CỨU' : 'Thường'],
                 ].map(([k, val]) => (
                   <View key={k} style={st.ticketRow}>
@@ -1998,7 +2192,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
               </View>
               {qrPayment.image ? (
                 <View style={st.qrFrame}>
-                  {React.createElement('img', { src: qrPayment.image, alt: 'VietQR', style: { width: 260, height: 260, display: 'block' } })}
+                  <Image source={{ uri: qrPayment.image }} style={{ width: 260, height: 260 }} resizeMode="contain" />
                 </View>
               ) : (
                 <View style={[st.qrFrame, { width: 260, height: 160, alignItems: 'center', justifyContent: 'center' }]}>
@@ -2018,7 +2212,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                 </Text>
               ) : null}
               {qrPayment.checkoutUrl ? (
-                <TouchableOpacity onPress={() => (typeof window !== 'undefined' ? window.open(qrPayment.checkoutUrl, '_blank') : Linking.openURL(qrPayment.checkoutUrl))}>
+                <TouchableOpacity onPress={() => (typeof window !== 'undefined' ? window.open(qrPayment.checkoutUrl, '_blank', 'noopener,noreferrer') : Linking.openURL(qrPayment.checkoutUrl))}>
                   <Text style={[st.hintText, { color: '#1A5FD0', textDecorationLine: 'underline' }]}>Mở trang thanh toán PayOS</Text>
                 </TouchableOpacity>
               ) : null}
@@ -2040,7 +2234,9 @@ const NurseReceptionScreen = ({ route, navigation }) => {
               </View>
               <Text style={st.hintText}>
                 {personName(bankTarget.patientId)} · HĐ #{String(bankTarget._id).slice(-8).toUpperCase()}
-                {bankTarget.status === 'chờ thanh toán' ? ` · phải trả ${formatVnd(owedOf(bankTarget))}` : ' · hóa đơn ĐÃ thanh toán (khoản này sẽ được gắn cờ thu trùng)'}
+                {isCollectableStatus(bankTarget.status)
+                  ? ` · còn cần thu ${formatVnd(remainingOwedOf(bankTarget))}`
+                  : ' · hóa đơn ĐÃ thanh toán (khoản này sẽ được gắn cờ thu trùng)'}
               </Text>
               <Text style={st.hintText}>Chỉ ghi nhận khi đã thấy khoản tiền trên sao kê tài khoản ngân hàng của bệnh viện (nội dung "Thanh toan HD …").</Text>
               <Text style={[st.fieldLabel, { marginTop: 8 }]}>Mã giao dịch / số bút toán trên sao kê *</Text>
@@ -2077,7 +2273,7 @@ const NurseReceptionScreen = ({ route, navigation }) => {
                 </TouchableOpacity>
               </View>
               <Text style={st.hintText}>
-                {personName(refundTarget.patientId)} · HĐ #{String(refundTarget._id).slice(-8).toUpperCase()} · hoàn {formatVnd(owedOf(refundTarget))}
+                {personName(refundTarget.patientId)} · HĐ #{String(refundTarget._id).slice(-8).toUpperCase()} · hoàn {formatVnd(Math.max(0, owedOf(refundTarget) - (Number(refundTarget.refundAmount) || 0)))}
               </Text>
               <Text style={[st.fieldLabel, { marginTop: 10 }]}>Lý do hoàn trả</Text>
               <View style={{ gap: 8 }}>
@@ -2146,13 +2342,16 @@ const st = StyleSheet.create({
   bannerStatLabel: { color: 'rgba(255,255,255,0.8)', fontSize: 12, fontWeight: '600' },
   bannerProgress: { height: 6, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.2)', marginTop: 10, overflow: 'hidden' },
   bannerProgressFill: { height: '100%', borderRadius: 3, backgroundColor: '#6FDDB2' },
-  bannerChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
+  bannerChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, maxWidth: '100%' },
+  bannerChipsNarrow: { width: '100%', gap: 8 },
   bannerChip: { backgroundColor: 'rgba(255,255,255,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)', borderRadius: 14, paddingVertical: 10, paddingHorizontal: 14, minWidth: 96 },
+  bannerChipNarrow: { flexBasis: '46%', flexGrow: 1, minWidth: 120, paddingHorizontal: 12 },
   bannerChipValue: { color: '#FFFFFF', fontSize: 22, fontWeight: '800' },
   bannerChipLabel: { color: 'rgba(255,255,255,0.8)', fontSize: 11, fontWeight: '600' },
 
   // Thanh tab
-  tabBar: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignSelf: 'flex-start', backgroundColor: '#FFFFFF', padding: 6, borderRadius: 999, marginTop: -44, marginLeft: 24, zIndex: 3, ...(isWebPlatform ? { boxShadow: '0 14px 30px -14px rgba(11,42,91,0.45)' } : { elevation: 4 }) },
+  tabBar: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignSelf: 'flex-start', maxWidth: '100%', backgroundColor: '#FFFFFF', padding: 6, borderRadius: 999, marginTop: -32, marginLeft: 24, zIndex: 3, ...(isWebPlatform ? { boxShadow: '0 14px 30px -14px rgba(11,42,91,0.45)' } : { elevation: 4 }) },
+  tabBarNarrow: { marginTop: 12, marginLeft: 0, width: '100%', borderRadius: 18 },
   tab: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10, paddingHorizontal: 18, borderRadius: 999 },
   tabActive: { backgroundColor: '#0B2A5B' },
   tabText: { fontSize: 13, fontWeight: '700', color: '#475569' },

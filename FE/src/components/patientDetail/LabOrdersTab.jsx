@@ -27,6 +27,7 @@ const LabOrdersTab = ({
   getAbnormalDirection,
   renderManualLabForm,
   advanceLabOrder,
+  labActionBusy = false,
   styles,
 }) => {
   return (
@@ -60,13 +61,21 @@ const LabOrdersTab = ({
                     </View>
                     <View style={[styles.statusBadgeSmall, ['VERIFIED', 'COMPLETED'].includes(order.status) ? styles.badgeSuccess : styles.badgePending]}>
                       <Text style={styles.badgeTextSmall}>
-                        {['VERIFIED', 'COMPLETED'].includes(order.status) ? 'Đã trả KQ' : 'Chờ KQ'}
+                        {['VERIFIED', 'COMPLETED'].includes(order.status)
+                          ? 'Đã trả KQ'
+                          : order.status === 'RESULTED'
+                            ? 'Chờ duyệt'
+                            : order.status === 'REJECTED'
+                              ? 'Từ chối mẫu'
+                              : ['COLLECTED', 'PROCESSING'].includes(order.status)
+                                ? 'Đang XN'
+                                : 'Chờ lấy mẫu'}
                       </Text>
                     </View>
                   </View>
-                  <Text style={styles.orderBarcodeText}>Mã vạch: {order.barcode}</Text>
+                  <Text style={styles.orderBarcodeText}>Mã vạch: {order.barcode || '—'}</Text>
                   <Text style={styles.orderDateText}>
-                    Yêu cầu: {date.getHours()}:{date.getMinutes()} - {date.getDate()}/{date.getMonth() + 1}
+                    Yêu cầu: {String(date.getHours()).padStart(2, '0')}:{String(date.getMinutes()).padStart(2, '0')} - {String(date.getDate()).padStart(2, '0')}/{String(date.getMonth() + 1).padStart(2, '0')}
                   </Text>
                 </TouchableOpacity>
               );
@@ -77,13 +86,14 @@ const LabOrdersTab = ({
             )}
           </View>
 
-          {/* Bác sĩ/Admin có quyền chỉ định xét nghiệm mới */}
-          {currentUser?.role !== 'patient' && (
+          {/* Bác sĩ/Điều dưỡng/KTV XN có quyền chỉ định xét nghiệm mới */}
+          {['doctor', 'department_head', 'nurse', 'lab_technician', 'technician'].includes(currentUser?.role) && (
             <View style={styles.createOrderActions}>
               <Text style={styles.actionSectionTitle}>Yêu cầu xét nghiệm mới</Text>
               <View style={styles.buttonRow}>
                 <TouchableOpacity
-                  style={[styles.actionBtnOutline, { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderColor: Colors.brandGreen }]}
+                  disabled={labActionBusy}
+                  style={[styles.actionBtnOutline, { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderColor: Colors.brandGreen }, labActionBusy && { opacity: 0.6 }]}
                   onPress={() => handleCreateLabOrder('HOA_SINH')}
                 >
                   <FlaskConical size={14} color={Colors.brandGreen} />
@@ -91,7 +101,8 @@ const LabOrdersTab = ({
                 </TouchableOpacity>
                 
                 <TouchableOpacity
-                  style={[styles.actionBtnOutline, { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderColor: '#B91C1C' }]}
+                  disabled={labActionBusy}
+                  style={[styles.actionBtnOutline, { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderColor: '#B91C1C' }, labActionBusy && { opacity: 0.6 }]}
                   onPress={() => handleCreateLabOrder('HUYET_HOC')}
                 >
                   <Droplets size={14} color="#B91C1C" />
@@ -117,7 +128,7 @@ const LabOrdersTab = ({
                 </View>
                 <View style={styles.reportHeaderRight}>
                   <Text style={styles.departmentName}>KHOA XÉT NGHIỆM CHI NHÁNH 1</Text>
-                  <Text style={styles.barcodeLabel}>Barcode: {selectedOrder.barcode}</Text>
+                  <Text style={styles.barcodeLabel}>Barcode: {selectedOrder.barcode || '—'}</Text>
                 </View>
               </View>
 
@@ -133,11 +144,19 @@ const LabOrdersTab = ({
                   <Text style={styles.demoVal}>{patient?.profile?.name || 'N/A'}</Text>
                   
                   <Text style={styles.demoLabel}>Giới tính:</Text>
-                  <Text style={styles.demoVal}>{selectedOrder.patient_gender}</Text>
+                  <Text style={styles.demoVal}>{selectedOrder.patient_gender || patient?.profile?.gender || '—'}</Text>
                 </View>
                 <View style={styles.demoRow}>
                   <Text style={styles.demoLabel}>Số điện thoại:</Text>
-                  <Text style={styles.demoVal}>{patient?.phone || 'Chưa cập nhật'}</Text>
+                  <Text style={styles.demoVal}>
+                    {(() => {
+                      const rawPhone = patient?.profile?.phone || patient?.phone || '';
+                      if (typeof rawPhone === 'string' && /^[a-f0-9]{64}$/i.test(rawPhone.trim())) {
+                        return patient?.profile?.phoneLast4 ? `•••• ${patient.profile.phoneLast4}` : 'Chưa cập nhật';
+                      }
+                      return rawPhone || (patient?.profile?.phoneLast4 ? `•••• ${patient.profile.phoneLast4}` : 'Chưa cập nhật');
+                    })()}
+                  </Text>
 
                   <Text style={styles.demoLabel}>Thời gian chỉ định:</Text>
                   <Text style={styles.demoVal}>
@@ -155,7 +174,7 @@ const LabOrdersTab = ({
               </View>
 
               {selectedOrder.status === 'PENDING' && ['nurse', 'technician', 'lab_technician', 'doctor', 'department_head', 'hospital_admin'].includes(currentUser?.role) && (
-                <TouchableOpacity style={styles.saveManualBtn} onPress={() => advanceLabOrder(selectedOrder, 'collect', 'Đã ghi nhận lấy mẫu.')}>
+                <TouchableOpacity disabled={labActionBusy} style={[styles.saveManualBtn, labActionBusy && { opacity: 0.6 }]} onPress={() => advanceLabOrder(selectedOrder, 'collect', 'Đã ghi nhận lấy mẫu.')}>
                   <Text style={{ color: '#FFFFFF', fontWeight: '700', fontSize: 13 }}>Ghi nhận đã lấy mẫu</Text>
                 </TouchableOpacity>
               )}
@@ -163,7 +182,7 @@ const LabOrdersTab = ({
                 <Text style={styles.emptyText}>Bạn đã nhập kết quả phiếu này nên không tự duyệt được. Cần bác sĩ khác duyệt.</Text>
               )}
               {selectedOrder.status === 'RESULTED' && ['doctor', 'department_head'].includes(currentUser?.role) && !enteredByMe(selectedOrder, currentUser) && (
-                <TouchableOpacity style={styles.saveManualBtn} onPress={() => advanceLabOrder(selectedOrder, 'verify', 'Đã duyệt kết quả xét nghiệm.')}>
+                <TouchableOpacity disabled={labActionBusy} style={[styles.saveManualBtn, labActionBusy && { opacity: 0.6 }]} onPress={() => advanceLabOrder(selectedOrder, 'verify', 'Đã duyệt kết quả xét nghiệm.')}>
                   <Text style={{ color: '#FFFFFF', fontWeight: '700', fontSize: 13 }}>Duyệt kết quả xét nghiệm</Text>
                 </TouchableOpacity>
               )}
@@ -175,6 +194,14 @@ const LabOrdersTab = ({
                   <Edit2 size={14} color={Colors.brandGreen} />
                   <Text style={[styles.editLabResultsBtnText, { color: Colors.brandGreen }]}>Chỉnh sửa kết quả xét nghiệm</Text>
                 </TouchableOpacity>
+              )}
+
+              {(selectedOrder.hasCriticalValue || (selectedOrder.results || []).some((r) => r.is_critical)) && (
+                <View style={{ backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#DC2626', borderRadius: 8, padding: 10, marginBottom: 12 }}>
+                  <Text style={{ color: '#991B1B', fontWeight: '700', fontSize: 12 }}>
+                    ⚠️ CẢNH BÁO GIÁ TRỊ NGUY KỊCH (CRITICAL VALUE): Cần thông báo bác sĩ điều trị xử trí ngay.
+                  </Text>
+                </View>
               )}
 
               {/* Bảng kết quả chi tiết */}
@@ -236,7 +263,9 @@ const LabOrdersTab = ({
 
               <View style={styles.signatureRow}>
                 <Text style={styles.signatureTitle}>TRƯỞNG KHOA XÉT NGHIỆM</Text>
-                <Text style={styles.signatureSigned}>Đã phê duyệt điện tử</Text>
+                <Text style={styles.signatureSigned}>
+                  {['VERIFIED', 'COMPLETED'].includes(selectedOrder.status) ? 'Đã phê duyệt điện tử' : 'Chờ bác sĩ duyệt kết quả'}
+                </Text>
               </View>
             </View>
           </View>

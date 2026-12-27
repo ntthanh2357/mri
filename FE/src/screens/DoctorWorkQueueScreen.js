@@ -1,11 +1,13 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  StyleSheet, View, Text, ScrollView, TouchableOpacity,
+  StyleSheet, View, Text, ScrollView, FlatList, TouchableOpacity,
   ActivityIndicator, TextInput, Modal, Alert, Image, Platform, Pressable, useWindowDimensions,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import { get, put, post, postFormData } from '../services/api.service';
+import { markDomainDirty, useRefreshOnFocus } from '../utils/dataInvalidation';
+import { portalLoginRoute } from '../utils/navigationRef';
 import { isRateLimitError } from '../utils/apiErrors';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import Config from '../constants/config';
@@ -26,7 +28,7 @@ import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../compone
 import { Hourglass as QStatWait, ScanLine as QStatMri, Siren as QStatEmergency, LayoutList as QStatAll, RefreshCw as QBtnRefresh } from 'lucide-react';
 import PageContainer from '../components/layout/PageContainer';
 import Layout from '../constants/layout';
-import { isFeatureEnabled } from '../constants/featureScope';
+import { getPaymentGateState } from '../utils/paymentGate';
 import { 
   Scan, 
   RotateCcw, 
@@ -104,6 +106,8 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
   const { width: winWidth } = useWindowDimensions();
   const tableLayout = winWidth >= Layout.wide;
   const [menuFor, setMenuFor] = useState(null); // id ca đang mở menu "⋯"
+  const [busyVisitId, setBusyVisitId] = useState(null);
+  const busyVisitRef = useRef(null);
 
   useEffect(() => {
     if (route?.params?.tab) {
@@ -218,7 +222,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
             Alert.alert(
               'Phiên làm việc hết hạn',
               'Không thể xác thực thông tin tài khoản hoặc phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
-              [{ text: 'Đăng nhập', onPress: () => navigation?.navigate?.('Welcome') }]
+              [{ text: 'Đăng nhập', onPress: () => navigation?.navigate?.(portalLoginRoute()) }]
             );
           }
         });
@@ -227,7 +231,9 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
 
   useEffect(() => {
     fetchData();
-  }, [fetchData, currentMode, route.params?.refresh]);
+  }, [fetchData, route.params?.refresh]);
+
+  useRefreshOnFocus(navigation, fetchData, { domains: ['visits', 'imaging', 'beds'] });
 
   // Emergency Modal states
   const [emergencyModal, setEmergencyModal] = useState(false);
@@ -261,9 +267,10 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
       }
     } catch (err) {
       console.error('Trigger emergency error:', err);
-      Alert.alert('Thông báo', 'Đã gửi tín hiệu cảnh báo cấp cứu toàn hệ thống.');
-      setEmergencyModal(false);
-      fetchData();
+      Alert.alert(
+        'Lỗi kích hoạt cấp cứu',
+        err?.message || 'Không thể gửi tín hiệu cảnh báo cấp cứu. Vui lòng thử lại hoặc liên hệ trực tiếp kíp trực.'
+      );
     } finally {
       setTriggeringEmergency(false);
     }
@@ -304,6 +311,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
         requestAiAnalysis: requestAi,
         withContrast,
       });
+      markDomainDirty('visits', 'imaging');
       Alert.alert('Thành công', withContrast
         ? 'Đã ra y lệnh chụp MRI. Bệnh nhân sẽ nhận phiếu đồng thuận tiêm cản quang trên ứng dụng.'
         : `Đã ra y lệnh chụp MRI và phân công KTV thực hiện.`);
@@ -537,18 +545,29 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
       return;
     }
 
+    if (!visit?._id || busyVisitRef.current === visit._id) return;
+    busyVisitRef.current = visit._id;
+    setBusyVisitId(visit._id);
     try {
       await put(`/api/v1/visits/${visit._id}/status`, { status: 'đang chụp' });
+      markDomainDirty('visits', 'imaging');
       fetchData();
     } catch (e) {
       if (Platform.OS === 'web') alert('Lỗi: ' + e.message);
       else Alert.alert('Lỗi', e.message);
+    } finally {
+      busyVisitRef.current = null;
+      setBusyVisitId(null);
     }
   };
 
   const handleAutoScheduleRoom = async (visit) => {
+    if (!visit?._id || busyVisitRef.current === visit._id) return;
+    busyVisitRef.current = visit._id;
+    setBusyVisitId(visit._id);
     try {
       const res = await post('/api/v1/mri-rooms/schedule/auto', { visitId: visit._id });
+      markDomainDirty('visits', 'imaging');
       const roomName = res?.data?.room?.name || 'phòng MRI';
       const msg = res?.message || `Đã xếp ca chụp vào ${roomName}.`;
       if (Platform.OS === 'web') alert(msg);
@@ -558,6 +577,9 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
       const msg = e?.message || 'Chưa xếp được phòng chụp MRI.';
       if (Platform.OS === 'web') alert(msg);
       else Alert.alert('Không xếp được phòng', msg);
+    } finally {
+      busyVisitRef.current = null;
+      setBusyVisitId(null);
     }
   };
 
@@ -785,15 +807,8 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
         requestAiAnalysis: activeVisit.mriOrder?.requestAiAnalysis || false,
       });
 
-      // Đồng bộ trạng thái lượt khám sang 'chờ kết quả AI' (nếu chưa có AI) hoặc 'chờ bác sĩ đọc'
-      try {
-        const nextStatus = (activeVisit.mriOrder?.requestAiAnalysis && !uploadAiPreview)
-          ? 'chờ kết quả AI'
-          : 'chờ bác sĩ đọc';
-        await put(`/api/v1/visits/${activeVisit._id}/status`, { status: nextStatus });
-      } catch (statusErr) {
-        console.warn('Lưu ý cập nhật status lượt khám:', statusErr?.message);
-      }
+      // BE createKtvImagingResult đã cập nhật trạng thái visit + đồng bộ MriSlot nguyên tử
+      markDomainDirty('visits', 'imaging');
 
       if (Platform.OS === 'web') {
         alert('Hoàn thành: Đã nộp ảnh phim chụp & lưu trữ Mini-PACS thành công. Bác sĩ sẽ nhận thông báo đọc kết quả.');
@@ -830,19 +845,19 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
   const effectiveMode = isTechnician ? 'mriQueue' : currentMode;
 
   const activeVisits = visits.filter(v => {
-    if (['hoàn tất', 'đã đóng', 'đã hủy'].includes(v.status)) return false;
+    if (['hoàn tất', 'đã đóng', 'đã hủy', 'no_show'].includes(v.status)) return false;
     if (effectiveMode === 'all') {
-      return ['đang chờ', 'chờ khám bệnh', 'đang khám', 'chờ chụp', 'chờ chụp lại', 'chờ chụp sau phẫu thuật', 'đang chụp', 'chờ kết quả AI', 'lỗi AI', 'chờ bác sĩ đọc', 'chờ hội chẩn', 'chờ nhập viện'].includes(v.status);
+      return ['đang chờ', 'chờ khám bệnh', 'đang khám', 'chờ chụp', 'chờ chụp lại', 'chờ chụp sau phẫu thuật', 'đang chụp', 'chờ kết quả AI', 'lỗi AI', 'chờ bác sĩ đọc', 'chờ hội chẩn', 'chờ nhập viện', 'tái khám định kỳ'].includes(v.status);
     }
     if (effectiveMode === 'mriQueue') {
       return ['chờ chụp', 'chờ chụp lại', 'chờ chụp sau phẫu thuật', 'đang chụp', 'chờ kết quả AI', 'lỗi AI', 'chờ bác sĩ đọc', 'chờ hội chẩn'].includes(v.status);
     } else {
-      return ['đang chờ', 'chờ khám bệnh', 'đang khám'].includes(v.status);
+      return ['đang chờ', 'chờ khám bệnh', 'đang khám', 'chờ nhập viện', 'tái khám định kỳ'].includes(v.status);
     }
   });
 
   const doneVisits = visits.filter(v => {
-    if (v.status === 'đã hủy') return true;
+    if (v.status === 'đã hủy' || v.status === 'no_show') return true;
     if (!['hoàn tất', 'đã đóng'].includes(v.status)) return false;
     if (effectiveMode === 'all') {
       return true;
@@ -861,12 +876,24 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
   const shownList = activeTab === 'queue' ? queueList : doneVisits;
   const emergencyCount = activeVisits.filter(isEmergency).length;
 
-  // [THỰC TẾ BV: NGHỊCH LÝ 1] Viện phí & BHYT/Cấp cứu trước khi chụp MRI
+  // [THỰC TẾ BV: NGHỊCH LÝ 1] Viện phí & BHYT/Cấp cứu trước khi chụp MRI (dùng chung 1 helper với Mobile Card & FeeStatusBadge)
+  const GATE_ICONS = {
+    exempt_emergency: Flame,
+    exempt_inpatient: ShieldCheck,
+    paid: CreditCard,
+    debt_approved: ShieldCheck,
+    voided: XCircle,
+    partial: AlertTriangle,
+    bhyt_copay_unpaid: AlertTriangle,
+    unpaid: AlertTriangle,
+  };
   const feeFlagOf = (v) => {
-    if (isEmergency(v)) return { tone: 'danger', icon: Flame, label: 'Cấp cứu · thu phí sau' };
-    if (v.patientId?.profile?.hasBhyt || v.visitType === 'BHYT') return { tone: 'success', icon: ShieldCheck, label: 'BHYT bảo lãnh' };
-    if (v.invoiceId?.status === 'đã thanh toán') return { tone: 'info', icon: CreditCard, label: 'Đã đóng phí MRI' };
-    return { tone: 'warning', icon: AlertTriangle, label: 'Chưa đóng phí MRI' };
+    const gate = getPaymentGateState(v);
+    return {
+      tone: gate.tone === 'success' ? 'info' : gate.tone,
+      icon: GATE_ICONS[gate.status] || AlertTriangle,
+      label: gate.label,
+    };
   };
   const safetyFlagOf = (v) => {
     if (v.mriSafetyChecklist?.passed) return { tone: 'success', icon: CheckCircle2, label: 'An toàn MRI: đạt' };
@@ -912,10 +939,19 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
   };
 
   const startExam = async (v) => {
+    if (!v?._id || busyVisitRef.current === v._id) return;
+    busyVisitRef.current = v._id;
+    setBusyVisitId(v._id);
     try {
       await put(`/api/v1/visits/${v._id}/status`, { status: 'đang khám' });
+      markDomainDirty('visits');
       fetchData();
-    } catch (e) { Alert.alert('Lỗi', e.message); }
+    } catch (e) {
+      Alert.alert('Lỗi', e.message);
+    } finally {
+      busyVisitRef.current = null;
+      setBusyVisitId(null);
+    }
   };
 
   const finishExam = (v) => {
@@ -928,6 +964,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
           onPress: async () => {
             try {
               await put(`/api/v1/visits/${v._id}/status`, { status: 'hoàn tất', visitType: 'Ngoại trú' });
+              markDomainDirty('visits');
               fetchData();
               Alert.alert('Thành công', 'Đã hoàn tất ca khám (Ngoại trú).');
             } catch (e) { Alert.alert('Lỗi', e.message); }
@@ -937,9 +974,18 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
           text: 'Nội trú (Nhập viện)',
           onPress: async () => {
             try {
-              await put(`/api/v1/visits/${v._id}/status`, { status: 'hoàn tất', visitType: 'Nội trú' });
+              const nextStatus = ['đang khám', 'chờ bác sĩ đọc', 'chờ hội chẩn'].includes(v.status)
+                ? 'chờ nhập viện'
+                : 'hoàn tất';
+              await put(`/api/v1/visits/${v._id}/status`, { status: nextStatus, visitType: 'Nội trú' });
+              markDomainDirty('visits', 'beds');
               fetchData();
-              Alert.alert('Thành công', 'Đã hoàn tất ca khám và chỉ định Nhập viện (Nội trú).');
+              Alert.alert(
+                'Thành công',
+                nextStatus === 'chờ nhập viện'
+                  ? 'Đã chuyển ca khám sang Chờ nhập viện (Nội trú).'
+                  : 'Đã hoàn tất ca khám và chỉ định Nhập viện (Nội trú).'
+              );
             } catch (e) { Alert.alert('Lỗi', e.message); }
           }
         },
@@ -954,19 +1000,20 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
     const canStartMri = v.status === 'chờ chụp' || v.status === 'chờ chụp lại' || v.status === 'chờ chụp sau phẫu thuật';
     const canUploadMri = v.status === 'đang chụp';
     const hasReadResult = v.status === 'chờ bác sĩ đọc' || v.status === 'chờ kết quả AI' || v.status === 'lỗi AI' || Boolean(v.mriOrder?.imagingResultId);
+    const isRowBusy = busyVisitId === v._id;
     const list = [];
-    if ((isDoctor || isAdmin) && (v.status === 'đang chờ' || v.status === 'chờ khám bệnh')) list.push({ key: 'start', variant: 'primary', icon: Stethoscope, label: 'Bắt đầu khám', onPress: () => startExam(v) });
-    if ((isDoctor || isAdmin) && ['đang khám', 'chờ bác sĩ đọc', 'chờ hội chẩn', 'chờ nhập viện'].includes(v.status)) list.push({ key: 'exam', variant: 'primary', icon: Pill, label: 'Khám & kê đơn', onPress: () => navigation.navigate('PatientDetail', { patientId: v.patientId?._id || v.patientId, visitId: v._id, defaultTab: 'prescription' }) });
+    if (isDoctor && (v.status === 'đang chờ' || v.status === 'chờ khám bệnh')) list.push({ key: 'start', variant: 'primary', icon: Stethoscope, label: 'Bắt đầu khám', disabled: isRowBusy, onPress: () => startExam(v) });
+    if (isDoctor && ['đang khám', 'chờ bác sĩ đọc', 'chờ hội chẩn', 'chờ nhập viện', 'tái khám định kỳ'].includes(v.status)) list.push({ key: 'exam', variant: 'primary', icon: Pill, label: 'Khám & kê đơn', onPress: () => navigation.navigate('PatientDetail', { patientId: v.patientId?._id || v.patientId, visitId: v._id, defaultTab: 'prescription' }) });
 
-    if ((isDoctor || isAdmin) && canOrderMri) list.push({ key: 'mri', variant: 'secondary', icon: Scan, label: 'Ra y lệnh MRI', onPress: () => openMriModal(v) });
-    if ((isDoctor || isAdmin) && ['đang khám', 'chờ bác sĩ đọc', 'chờ hội chẩn', 'chờ nhập viện'].includes(v.status)) list.push({ key: 'finish', variant: 'secondary', icon: CheckCircle2, label: 'Kết thúc khám', onPress: () => finishExam(v) });
+    if (isDoctor && canOrderMri) list.push({ key: 'mri', variant: 'secondary', icon: Scan, label: 'Ra y lệnh MRI', onPress: () => openMriModal(v) });
+    if (isDoctor && ['đang khám', 'chờ bác sĩ đọc', 'chờ hội chẩn', 'chờ nhập viện', 'tái khám định kỳ'].includes(v.status)) list.push({ key: 'finish', variant: 'secondary', icon: CheckCircle2, label: 'Kết thúc khám', onPress: () => finishExam(v) });
     // Bảng kiểm đã làm nhưng chưa đạt: bác sĩ xác nhận ca cần duyệt; ca có kim loại chỉ Bác sĩ CĐHA (trừ máy tạo nhịp bệnh nhân tự khai)
     const awaitingConfirm = canStartMri && v.mriSafetyChecklist?.isScreened && !v.mriSafetyChecklist?.passed;
     if (awaitingConfirm && !v.mriSafetyChecklist?.hasPacemakerOrMetal && (isDoctor || isRadiologist)) list.push({ key: 'confirm', variant: 'primary', icon: ShieldCheck, label: 'Xác nhận an toàn MRI', onPress: () => openConfirmModal(v, 'review') });
     if (awaitingConfirm && v.mriSafetyChecklist?.hasPacemakerOrMetal && isRadiologist && v.patientMriScreening?.answers?.pacemaker !== 'yes') list.push({ key: 'confirm', variant: 'primary', icon: ShieldCheck, label: 'Xác nhận an toàn MRI', onPress: () => openConfirmModal(v, 'override') });
-    if (canStartMri && !v.mriSlot && (isTechnician || isDoctor || isRadiologist || isAdmin)) list.push({ key: 'scheduleRoom', variant: 'secondary', icon: Scan, label: 'Xếp phòng MRI', onPress: () => handleAutoScheduleRoom(v) });
-    if (isTechnician && canStartMri) list.push({ key: 'scan', variant: 'primary', icon: Camera, label: v.mriOrder?.withContrast && !v.contrastConsent?.patientSigned ? 'Chờ BN ký phiếu' : v.mriSafetyChecklist?.passed ? 'Vào buồng chụp' : 'Kiểm tra an toàn & chụp', onPress: () => handleStartScan(v) });
-    if ((isTechnician || isAdmin) && canUploadMri) list.push({ key: 'upload', variant: 'primary', icon: Upload, label: 'Nộp ảnh phim', onPress: () => openUploadModal(v) });
+    if (canStartMri && !v.mriSlot && (isTechnician || isDoctor || isRadiologist || isAdmin)) list.push({ key: 'scheduleRoom', variant: 'secondary', icon: Scan, label: 'Xếp phòng MRI', disabled: isRowBusy, onPress: () => handleAutoScheduleRoom(v) });
+    if (isTechnician && canStartMri) list.push({ key: 'scan', variant: 'primary', icon: Camera, label: v.mriOrder?.withContrast && !v.contrastConsent?.patientSigned ? 'Chờ BN ký phiếu' : v.mriSafetyChecklist?.passed ? 'Vào buồng chụp' : 'Kiểm tra an toàn & chụp', disabled: isRowBusy, onPress: () => handleStartScan(v) });
+    if ((isTechnician || isDoctor || isRadiologist) && canUploadMri) list.push({ key: 'upload', variant: 'primary', icon: Upload, label: 'Nộp ảnh phim', onPress: () => openUploadModal(v) });
     if ((isDoctor || isRadiologist || isTechnician || isAdmin) && hasReadResult) {
       const readLabel = v.status === 'lỗi AI' ? 'Xem phim / Thử lại AI' : (v.status === 'chờ kết quả AI' ? 'Xem tiến độ AI' : isTechnician ? 'Xem ảnh chụp & AI' : 'Đọc kết quả phim');
       list.push({ key: 'read', variant: 'primary', icon: Eye, label: readLabel, onPress: () => openReadResult(v) });
@@ -976,8 +1023,8 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
       list.push({ key: 'rescan', variant: 'secondary', icon: RotateCcw, label: 'Chụp lại', onPress: () => openRescanModal(v) });
       list.push({ key: 'cancel', variant: 'danger', icon: XCircle, label: 'Hủy ca', onPress: () => openCancelModal(v) });
     }
-    if ((isTechnician || isDoctor || isAdmin) && v.mriOrder?.withContrast) list.push({ key: 'consent', variant: 'secondary', icon: FileText, label: 'Phiếu cản quang', onPress: () => setConsentVisit(v) });
-    if (isDoctor || isAdmin) list.push({ key: 'emergency', variant: 'danger', icon: Flame, label: 'Chuyển cấp cứu', onPress: () => openEmergencyModal(v) });
+    if ((isTechnician || isDoctor || isRadiologist || isAdmin) && v.mriOrder?.withContrast) list.push({ key: 'consent', variant: 'secondary', icon: FileText, label: 'Phiếu cản quang', onPress: () => setConsentVisit(v) });
+    if (isDoctor) list.push({ key: 'emergency', variant: 'danger', icon: Flame, label: 'Chuyển cấp cứu', onPress: () => openEmergencyModal(v) });
     return list;
   };
 
@@ -991,7 +1038,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
     const s = btnStyleOf(a.variant);
     const Icon = a.icon;
     return (
-      <TouchableOpacity key={a.key} style={[styles.btnBase, s.box]} onPress={a.onPress} accessibilityRole="button">
+      <TouchableOpacity key={a.key} disabled={Boolean(a.disabled)} style={[styles.btnBase, s.box, a.disabled && { opacity: 0.6 }]} onPress={a.onPress} accessibilityRole="button">
         <Icon size={14} color={s.icon} strokeWidth={2.2} />
         <Text style={s.text}>{a.label}</Text>
       </TouchableOpacity>
@@ -1032,8 +1079,9 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
                       <Pressable
                         key={a.key}
                         accessibilityRole="menuitem"
-                        onPress={() => { setMenuFor(null); a.onPress(); }}
-                        style={({ hovered }) => [styles.menuItem, hovered && styles.menuItemHover]}
+                        disabled={Boolean(a.disabled)}
+                        onPress={() => { if (a.disabled) return; setMenuFor(null); a.onPress(); }}
+                        style={({ hovered }) => [styles.menuItem, hovered && !a.disabled && styles.menuItemHover, a.disabled && { opacity: 0.6 }]}
                       >
                         <Icon size={15} color={danger ? Colors.errorText : Colors.slateMuted} strokeWidth={2.2} />
                         <Text style={[styles.menuText, danger && styles.menuTextDanger]}>{a.label}</Text>
@@ -1087,7 +1135,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 2 }}>
               <Brain size={12} color={v.mriOrder.imagingResultId.aiReport.class_name === 'notumor' ? '#059669' : '#DC2626'} />
               <Text style={{ fontSize: 11, fontWeight: '700', color: v.mriOrder.imagingResultId.aiReport.class_name === 'notumor' ? '#059669' : '#DC2626' }}>
-                AI: {v.mriOrder.imagingResultId.aiReport.class_name.toUpperCase()} ({v.mriOrder.imagingResultId.aiReport.confidence}%)
+                AI: {v.mriOrder.imagingResultId.aiReport.class_name.toUpperCase()} ({Number(v.mriOrder.imagingResultId.aiReport.confidence) <= 1 ? Math.round(Number(v.mriOrder.imagingResultId.aiReport.confidence) * 100) : Math.round(Number(v.mriOrder.imagingResultId.aiReport.confidence))}%)
               </Text>
             </View>
           ) : null}
@@ -1133,27 +1181,23 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
         {/* [THỰC TẾ BV: NGHỊCH LÝ 1] Trạng thái Viện phí & Quy chuẩn BHYT/Cấp cứu */}
         {Boolean(v.mriOrder?.region) && (
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-            {v.priority === 'khẩn cấp' ? (
-              <View style={{ backgroundColor: '#FEE2E2', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#FCA5A5', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <Flame size={12} color="#DC2626" strokeWidth={2.5} />
-                <Text style={{ color: '#DC2626', fontSize: 11, fontWeight: 'bold' }}>CẤP CỨU: Chụp trước, thu sau</Text>
-              </View>
-            ) : isFeatureEnabled('bhyt') && (v.patientId?.profile?.hasBhyt || v.visitType === 'BHYT') ? (
-              <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#86EFAC', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <ShieldCheck size={12} color="#166534" strokeWidth={2.4} />
-                <Text style={{ color: '#166534', fontSize: 11, fontWeight: 'bold' }}>Có thẻ BHYT</Text>
-              </View>
-            ) : v.invoiceId?.status === 'đã thanh toán' ? (
-              <View style={{ backgroundColor: '#E0F2FE', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#BAE6FD', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <CreditCard size={12} color="#0369A1" strokeWidth={2.2} />
-                <Text style={{ color: '#0369A1', fontSize: 11, fontWeight: 'bold' }}>Đã đóng phí MRI ({v.invoiceId?.totalAmount?.toLocaleString('vi-VN')}đ)</Text>
-              </View>
-            ) : (
-              <View style={{ backgroundColor: '#FEF3C7', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: '#FDE68A', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <AlertTriangle size={12} color="#B45309" strokeWidth={2.2} />
-                <Text style={{ color: '#B45309', fontSize: 11, fontWeight: 'bold' }}>CHƯA ĐÓNG PHÍ MRI ({v.invoiceId?.totalAmount ? `${v.invoiceId.totalAmount.toLocaleString('vi-VN')}đ` : 'Tự trả'})</Text>
-              </View>
-            )}
+            {(() => {
+              const gate = getPaymentGateState(v);
+              const BadgeIcon = GATE_ICONS[gate.status] || AlertTriangle;
+              const palette = gate.tone === 'danger'
+                ? { bg: '#FEE2E2', border: '#FCA5A5', fg: '#DC2626' }
+                : gate.tone === 'success'
+                ? { bg: '#E0F2FE', border: '#BAE6FD', fg: '#0369A1' }
+                : gate.tone === 'info'
+                ? { bg: '#EDE9FE', border: '#DDD6FE', fg: '#5B21B6' }
+                : { bg: '#FEF3C7', border: '#FDE68A', fg: '#B45309' };
+              return (
+                <View style={{ backgroundColor: palette.bg, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: palette.border, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                  <BadgeIcon size={12} color={palette.fg} strokeWidth={2.4} />
+                  <Text style={{ color: palette.fg, fontSize: 11, fontWeight: 'bold' }}>{gate.badgeLabel}</Text>
+                </View>
+              );
+            })()}
 
             {/* Bảng kiểm an toàn MRI status badge */}
             {v.mriSafetyChecklist?.passed ? (
@@ -1181,24 +1225,24 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
         )}
 
         {/* Thông báo chụp lại nếu có */}
-        {v.status === 'chờ chụp lại' && v.mriRescanReason && (
+        {v.status === 'chờ chụp lại' && Boolean(v.mriRescanReason) ? (
           <View style={{ backgroundColor: '#FFF7ED', borderWidth: 1, borderColor: '#FFEDD5', padding: 8, borderRadius: 6, marginBottom: 8, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <RotateCcw size={14} color="#C2410C" />
             <Text style={{ color: '#C2410C', fontSize: 12 }}>
               <Text style={{ fontWeight: 'bold' }}>Yêu cầu chụp lại: </Text>{v.mriRescanReason}
             </Text>
           </View>
-        )}
+        ) : null}
 
         {/* Thông báo hủy ca nếu có */}
-        {v.status === 'đã hủy' && v.mriCancelReason && (
+        {v.status === 'đã hủy' && Boolean(v.mriCancelReason) ? (
           <View style={{ backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FECACA', padding: 8, borderRadius: 6, marginBottom: 8, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             <XCircle size={14} color="#991B1B" />
             <Text style={{ color: '#991B1B', fontSize: 12 }}>
               <Text style={{ fontWeight: 'bold' }}>Lý do hủy ca: </Text>{v.mriCancelReason}
             </Text>
           </View>
-        )}
+        ) : null}
 
         {/* Vitals */}
         {!isTechnician && Boolean(v.vitals?.bloodPressure) && (
@@ -1226,7 +1270,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: v.mriOrder.imagingResultId.aiReport.class_name === 'notumor' ? '#ECFDF5' : '#FEF2F2', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6, marginBottom: 8, borderWidth: 1, borderColor: v.mriOrder.imagingResultId.aiReport.class_name === 'notumor' ? '#A7F3D0' : '#FECACA' }}>
             <Brain size={14} color={v.mriOrder.imagingResultId.aiReport.class_name === 'notumor' ? '#059669' : '#DC2626'} strokeWidth={2.4} />
             <Text style={{ fontSize: 12, fontWeight: '700', color: v.mriOrder.imagingResultId.aiReport.class_name === 'notumor' ? '#065F46' : '#991B1B' }}>
-              Kết quả AI: {v.mriOrder.imagingResultId.aiReport.class_name.toUpperCase()} ({v.mriOrder.imagingResultId.aiReport.confidence}%)
+              Kết quả AI: {v.mriOrder.imagingResultId.aiReport.class_name.toUpperCase()} ({Number(v.mriOrder.imagingResultId.aiReport.confidence) <= 1 ? Math.round(Number(v.mriOrder.imagingResultId.aiReport.confidence) * 100) : Math.round(Number(v.mriOrder.imagingResultId.aiReport.confidence))}%)
             </Text>
           </View>
         ) : null}
@@ -1255,8 +1299,8 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
   };
 
   const examActiveCount = visits.filter(v => 
-    !['hoàn tất', 'đã đóng', 'đã hủy'].includes(v.status) &&
-    ['đang chờ', 'chờ khám bệnh', 'đang khám'].includes(v.status)
+    !['hoàn tất', 'đã đóng', 'đã hủy', 'no_show'].includes(v.status) &&
+    ['đang chờ', 'chờ khám bệnh', 'đang khám', 'chờ nhập viện', 'tái khám định kỳ'].includes(v.status)
   ).length;
 
   const mriActiveCount = visits.filter(v => 
@@ -1392,10 +1436,27 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
                 <Text style={[styles.th, styles.colTime]}>Tiếp nhận</Text>
                 <Text style={[styles.th, styles.colActions, styles.thRight]}>Thao tác</Text>
               </View>
-              {shownList.map(renderVisitRow)}
+              <FlatList
+                data={shownList}
+                keyExtractor={(item, idx) => String(item._id || idx)}
+                scrollEnabled={false}
+                initialNumToRender={12}
+                maxToRenderPerBatch={12}
+                windowSize={7}
+                renderItem={({ item, index }) => renderVisitRow(item, index)}
+              />
             </View>
           ) : (
-            <View style={styles.list}>{shownList.map(renderVisitCard)}</View>
+            <FlatList
+              data={shownList}
+              keyExtractor={(item, idx) => String(item._id || idx)}
+              scrollEnabled={false}
+              initialNumToRender={12}
+              maxToRenderPerBatch={12}
+              windowSize={7}
+              contentContainerStyle={styles.list}
+              renderItem={({ item, index }) => renderVisitCard(item, index)}
+            />
           )}
         </PageContainer>
       </ScrollView>
@@ -1571,7 +1632,7 @@ const DoctorWorkQueueScreen = ({ navigation, route }) => {
                       sliceSeriesMeta,
                       aiReportData: uploadAiPreview,
                       patientName: activeVisit?.patientId?.profile?.fullName || activeVisit?.patientId?.profile?.name || 'Bệnh nhân',
-                      medicalId: activeVisit?.patientId?.profile?.patientId || '',
+                      medicalId: activeVisit?.patientId?.profile?.medicalId || activeVisit?.patientId?.profile?.patientId || '',
                       procedure: `MRI vùng ${activeVisit?.mriOrder?.region || 'Não bộ'}`,
                       visitId: activeVisit?._id || null,
                     });

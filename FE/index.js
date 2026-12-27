@@ -1,6 +1,8 @@
 import './src/tailwind-built.css';
 import { registerRootComponent } from 'expo';
+import { StatusBar } from 'expo-status-bar';
 import { Alert, Platform } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 // Font icon Feather nhúng base64 cho web — phải nạp TRƯỚC khi app render
 // (xem src/utils/embedFeatherFont.web.js để hiểu vì sao cần thiết).
@@ -31,7 +33,17 @@ if (Platform.OS === 'web') {
     overlay.style.zIndex = '999999';
     overlay.style.fontFamily = 'system-ui, -apple-system, sans-serif';
 
+    const previousFocus = document.activeElement;
+    const dialogId = `ns-alert-${Date.now()}`;
+    const titleId = `${dialogId}-title`;
+    const descId = `${dialogId}-desc`;
+
     const box = document.createElement('div');
+    box.setAttribute('role', 'alertdialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-labelledby', titleId);
+    if (message) box.setAttribute('aria-describedby', descId);
+    box.tabIndex = -1;
     box.style.backgroundColor = '#ffffff';
     box.style.borderRadius = '16px';
     box.style.padding = '24px';
@@ -42,6 +54,7 @@ if (Platform.OS === 'web') {
     box.style.animation = 'fadeIn 0.2s ease-out';
 
     const titleEl = document.createElement('h3');
+    titleEl.id = titleId;
     titleEl.innerText = title || '';
     titleEl.style.fontSize = '16px';
     titleEl.style.fontWeight = 'bold';
@@ -49,9 +62,10 @@ if (Platform.OS === 'web') {
     titleEl.style.margin = '0 0 8px 0';
 
     const msgEl = document.createElement('p');
+    msgEl.id = descId;
     msgEl.innerText = message || '';
     msgEl.style.fontSize = '13px';
-    msgEl.style.color = '#64748B';
+    msgEl.style.color = '#475569';
     msgEl.style.margin = '0 0 20px 0';
     msgEl.style.lineHeight = '1.5';
 
@@ -89,6 +103,9 @@ if (Platform.OS === 'web') {
       button.onclick = () => {
         document.removeEventListener('keydown', onKeyDown, true);
         if (overlay.parentNode) document.body.removeChild(overlay);
+        if (previousFocus && typeof previousFocus.focus === 'function') {
+          try { previousFocus.focus(); } catch { /* ignore */ }
+        }
         if (btn.onPress) btn.onPress();
       };
 
@@ -96,9 +113,20 @@ if (Platform.OS === 'web') {
       buttonEls.push({ el: button, style: btn.style });
     });
 
-    // Phím tắt: popup 1 nút ("Tiếp tục" / "OK") → Enter hoặc Esc = bấm nút đó.
-    // Popup nhiều nút → Esc = nút Hủy; Enter không tự chọn để tránh lỡ tay xác nhận thao tác quan trọng.
+    // Phím tắt & Focus Trap WCAG 2.1.2 / 2.4.3:
     function onKeyDown(e) {
+      if (e.key === 'Tab' && buttonEls.length > 0) {
+        const first = buttonEls[0].el;
+        const last = buttonEls[buttonEls.length - 1].el;
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
       if (e.repeat || e.isComposing) return;
       const single = buttonEls.length === 1 ? buttonEls[0] : null;
       let target = null;
@@ -116,6 +144,10 @@ if (Platform.OS === 'web') {
     box.appendChild(btnContainer);
     overlay.appendChild(box);
     document.body.appendChild(overlay);
+    const initialFocusEl = (buttonEls.find((b) => b.style === 'cancel') || buttonEls[0])?.el || box;
+    if (initialFocusEl && typeof initialFocusEl.focus === 'function') {
+      initialFocusEl.focus();
+    }
   };
 }
 
@@ -125,7 +157,10 @@ if (Platform.OS === 'web') {
 // Bộ bắt lỗi bọc ngoài cùng: 1 màn lỗi khi vẽ không làm trắng cả ứng dụng
 const Root = () => (
   <AppErrorBoundary>
-    <AppNavigator />
+    <SafeAreaProvider>
+      <StatusBar style="auto" />
+      <AppNavigator />
+    </SafeAreaProvider>
   </AppErrorBoundary>
 );
 

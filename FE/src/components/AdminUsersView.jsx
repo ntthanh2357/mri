@@ -22,6 +22,35 @@ import {
 import { apiRequest } from '../utils/apiClient';
 import { localAvatarUri } from '../utils/localAvatar';
 import { passwordPolicyError } from '../utils/passwordPolicy';
+import Config from '../constants/config';
+import { assetUrl } from '../utils/recordShare';
+import { isFeatureEnabled } from '../constants/featureScope';
+
+const HOSPITAL_CENTRIC_ROLES = [
+  'hospital_admin',
+  'department_head',
+  'doctor',
+  'radiologist',
+  'nurse',
+  'technician',
+  'lab_technician',
+  'receptionist',
+  'pharmacist',
+];
+
+const CREATE_ROLE_OPTIONS = [
+  { value: 'doctor', label: 'Bác sĩ Ung Thư Não & Phẫu thuật (Doctor)' },
+  { value: 'department_head', label: 'Trưởng khoa Ung Thư Não (Department Head)' },
+  { value: 'radiologist', label: 'Bác sĩ Chẩn đoán Hình ảnh (Radiologist)' },
+  { value: 'nurse', label: 'Điều dưỡng Hồi sức & Chăm sóc U Não (Nurse)' },
+  { value: 'technician', label: 'Kỹ thuật viên CĐHA & MRI 3.0T (Technician)' },
+  { value: 'lab_technician', label: 'Kỹ thuật viên Xét nghiệm LIS (Lab Technician)' },
+  { value: 'receptionist', label: 'Nhân viên Tiếp đón & Thu ngân (Receptionist)' },
+  ...(isFeatureEnabled('pharmacy') ? [{ value: 'pharmacist', label: 'Dược sĩ Khoa Dược (Pharmacist)' }] : []),
+  { value: 'hospital_admin', label: 'Ban Giám đốc / Quản trị Bệnh viện (Hospital Admin)' },
+  { value: 'system_admin', label: 'Quản trị Hệ thống — Phòng CNTT (System Admin)' },
+  { value: 'patient', label: 'Bệnh nhân & Thân nhân (Patient)' },
+];
 
 // "KS. Huy Hoàng (Quản trị Hệ thống)" → { name: "KS. Huy Hoàng", title: "Quản trị Hệ thống" }
 const splitTitle = (full = '') => {
@@ -30,17 +59,22 @@ const splitTitle = (full = '') => {
 };
 
 // Map an API user to the BackofficeUser list row shape
+const cleanPhoneField = (u) => {
+  const raw = u?.profile?.phone || u?.phone || '';
+  return typeof raw === 'string' && /^[a-f0-9]{64}$/i.test(raw) ? '' : raw;
+};
+
 function mapApiUser(u) {
   return {
     id: u._id || u.id,          // Hỗ trợ cả MongoDB _id và alias id
     name: u.profile?.name || u.email,
     email: u.email,
-    phone: u.profile?.phone || u.phone || '',
+    phone: cleanPhoneField(u),
     role: u.role,
     departmentId: u.departmentId || '',
     specialty: u.profile?.specialty || '',
     avatarUrl:
-      u.profile?.photoUrl ||
+      (u.profile?.photoUrl ? assetUrl(u.profile.photoUrl, Config.API_URL) : '') ||
       localAvatarUri(u.profile?.name || u.email),
     status: u.isLocked ? 'Locked' : 'Active',
     lastActive: u.createdAt,
@@ -52,7 +86,7 @@ function mapApiUserDetail(u) {
   return {
     _id: u._id,
     email: u.email,
-    phone: u.profile?.phone || u.phone || '',
+    phone: cleanPhoneField(u),
     role: u.role,
     departmentId: u.departmentId || '',
     isVerified: u.isVerified,
@@ -67,14 +101,21 @@ function roleLabel(role) {
   switch (role) {
     case 'patient':
       return 'Bệnh nhân & Thân nhân';
+    case 'department_head':
+      return 'Trưởng khoa Ung Thư Não';
     case 'doctor':
       return 'Bác sĩ Ung Thư Não & Phẫu thuật';
+    case 'radiologist':
+      return 'Bác sĩ Chẩn đoán Hình ảnh (CĐHA)';
     case 'admin':
+    case 'system_admin':
       return 'Quản trị viên Hệ thống Y tế';
     case 'hospital_admin':
       return 'Ban Lãnh đạo Khoa / Quản lý BV';
     case 'technician':
       return 'Kỹ thuật viên CĐHA & MRI 3.0T';
+    case 'lab_technician':
+      return 'Kỹ thuật viên Xét nghiệm (LIS)';
     case 'nurse':
       return 'Điều dưỡng Hồi sức & Chăm sóc U Não';
     case 'receptionist':
@@ -160,7 +201,7 @@ function getSpecialtyLabel(spec) {
 // màn này chỉ admin/system_admin dùng, nên không hiện nút khóa với tài khoản quản trị nền tảng (trước đây bấm vào bị 403)
 const canModerate = (targetRole) => !['admin', 'system_admin'].includes(targetRole);
 
-export default function AdminUsersView() {
+export default function AdminUsersView({ initialRoleFilter = 'all' }) {
   // ─── State ────────────────────────────────────────────────────────────────
   const [usersList, setUsersList] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -174,19 +215,33 @@ export default function AdminUsersView() {
   const [actionError, setActionError] = useState(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [roleFilter, setRoleFilter] = useState('');
+  const [roleFilter, setRoleFilter] = useState(initialRoleFilter === 'all' ? '' : initialRoleFilter);
   const [statusFilter, setStatusFilter] = useState('');
+
+  useEffect(() => {
+    setRoleFilter(initialRoleFilter === 'all' ? '' : (initialRoleFilter || ''));
+  }, [initialRoleFilter]);
 
   // ─── Create User Modal State ───────────────────────────────────────────────
   const [showCreateModal, setShowCreateModal] = useState(false);
+
+  useEffect(() => {
+    if (!showCreateModal || typeof window === 'undefined') return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setShowCreateModal(false);
+        resetCreateForm();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showCreateModal]);
   
   const [newEmail, setNewEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState('doctor');
   const [newName, setNewName] = useState('');
   const [newPhone, setNewPhone] = useState('');
-  const [newHospitalName, setNewHospitalName] = useState('');
-  const [newHospitalAddress, setNewHospitalAddress] = useState('');
   const [newDepartmentId, setNewDepartmentId] = useState('KUTN-SURG');
   const [newSpecialty, setNewSpecialty] = useState('');
   
@@ -217,8 +272,6 @@ export default function AdminUsersView() {
     setNewRole('doctor');
     setNewName('');
     setNewPhone('');
-    setNewHospitalName('');
-    setNewHospitalAddress('');
     setNewDepartmentId('KUTN-SURG');
     setNewSpecialty('');
     setCreateError(null);
@@ -237,11 +290,7 @@ export default function AdminUsersView() {
       return;
     }
     
-    const isHospitalCentric = ['hospital_admin', 'doctor', 'nurse', 'technician', 'receptionist'].includes(newRole);
-    if (isHospitalCentric && !newHospitalName.trim()) {
-      setCreateError('Vui lòng nhập tên bệnh viện/cơ sở.');
-      return;
-    }
+    const isHospitalCentric = HOSPITAL_CENTRIC_ROLES.includes(newRole);
 
     setCreateLoading(true);
     try {
@@ -251,8 +300,6 @@ export default function AdminUsersView() {
         role: newRole,
         name: newName,
         phone: newPhone || undefined,
-        hospitalName: isHospitalCentric ? newHospitalName : undefined,
-        hospitalAddress: isHospitalCentric ? newHospitalAddress : undefined,
         departmentId: isHospitalCentric ? newDepartmentId : undefined,
         specialty: newSpecialty || undefined,
       };
@@ -385,7 +432,7 @@ export default function AdminUsersView() {
       <div className="flex flex-col lg:flex-row gap-3">
         {/* Search */}
         <div className="relative flex-1 text-xs">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
+          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-600 w-4 h-4" />
           <input
             type="text"
             placeholder="Tìm theo Mã ID, Tên, Số điện thoại, Email tài khoản..."
@@ -403,12 +450,16 @@ export default function AdminUsersView() {
         >
           <option value="">Tất cả các Chức vụ / Role</option>
           <option value="doctor">Bác sĩ Ung Thư Não & Phẫu thuật</option>
+          <option value="department_head">Trưởng khoa Ung Thư Não</option>
+          <option value="radiologist">Bác sĩ Chẩn đoán Hình ảnh (CĐHA)</option>
           <option value="nurse">Điều dưỡng Hồi sức & Chăm sóc U Não</option>
           <option value="technician">Kỹ thuật viên CĐHA & MRI 3.0T</option>
+          <option value="lab_technician">Kỹ thuật viên Xét nghiệm (LIS)</option>
           <option value="receptionist">Nhân viên Tiếp đón & Thu ngân</option>
           <option value="pharmacist">Dược sĩ Bệnh viện (Khoa Dược)</option>
           <option value="hospital_admin">Ban Lãnh đạo Khoa / Quản lý BV</option>
           <option value="admin">Quản trị viên Hệ thống Y tế</option>
+          <option value="system_admin">Quản trị Nền tảng (System Admin)</option>
           <option value="patient">Bệnh nhân & Thân nhân</option>
         </select>
 
@@ -422,6 +473,15 @@ export default function AdminUsersView() {
           <option value="Active">Đang hoạt động (Active)</option>
           <option value="Locked">Đã bị Khóa (Locked)</option>
         </select>
+
+        <button
+          type="button"
+          onClick={() => { resetCreateForm(); setShowCreateModal(true); }}
+          className="bg-blue-600 hover:bg-blue-700 text-white rounded-xl px-4 py-2 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+        >
+          <Plus className="w-4 h-4" />
+          <span>Tạo tài khoản mới</span>
+        </button>
       </div>
 
       {/* Main table and details flex */}
@@ -447,7 +507,7 @@ export default function AdminUsersView() {
                 {loading ? (
                   <tr>
                     <td colSpan={6} className="py-10 text-center">
-                      <div className="flex items-center justify-center gap-2 text-slate-400">
+                      <div className="flex items-center justify-center gap-2 text-slate-600">
                         <Loader2 className="w-4 h-4 animate-spin" />
                         <span className="text-xs font-semibold">Đang tải danh sách người dùng…</span>
                       </div>
@@ -461,7 +521,7 @@ export default function AdminUsersView() {
                   </tr>
                 ) : filteredUsers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-400 font-bold">
+                    <td colSpan={6} className="py-8 text-center text-slate-600 font-bold">
                       Không tìm thấy người dùng nào phù hợp.
                     </td>
                   </tr>
@@ -531,11 +591,11 @@ export default function AdminUsersView() {
                       <td className="py-3.5 px-3 text-slate-500 font-sans">
                         <div className="flex flex-col text-xs leading-tight">
                           <span className="flex items-center gap-1 font-semibold text-slate-700">
-                            <Mail className="w-3 h-3 text-slate-400" />
+                            <Mail className="w-3 h-3 text-slate-600" />
                             {user.email}
                           </span>
                           <span className="flex items-center gap-1 text-xs text-slate-500 mt-1">
-                            <Phone className="w-3 h-3 text-slate-400" />
+                            <Phone className="w-3 h-3 text-slate-600" />
                             {user.phone || '—'}
                           </span>
                         </div>
@@ -560,7 +620,7 @@ export default function AdminUsersView() {
                             <button
                               onClick={() => handleLockUser(user.id)}
                               title="Khóa tài khoản này"
-                              className="w-7 h-7 hover:bg-rose-50 text-slate-400 hover:text-rose-600 bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer flex items-center justify-center shadow-3xs"
+                              className="w-7 h-7 hover:bg-rose-50 text-slate-600 hover:text-rose-600 bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer flex items-center justify-center shadow-3xs"
                             >
                               <Lock className="w-3.5 h-3.5" />
                             </button>
@@ -568,7 +628,7 @@ export default function AdminUsersView() {
                             <button
                               onClick={() => handleUnlockUser(user.id)}
                               title="Mở khóa tài khoản"
-                              className="w-7 h-7 hover:bg-emerald-50 text-slate-400 hover:text-emerald-600 bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer flex items-center justify-center shadow-3xs"
+                              className="w-7 h-7 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 bg-slate-50 border border-slate-200 rounded-lg transition-colors cursor-pointer flex items-center justify-center shadow-3xs"
                             >
                               <Unlock className="w-3.5 h-3.5" />
                             </button>
@@ -600,7 +660,7 @@ export default function AdminUsersView() {
 
           {/* Loading state for detail panel */}
           {detailLoading && (
-            <div className="h-72 flex flex-col items-center justify-center gap-2 text-slate-400">
+            <div className="h-72 flex flex-col items-center justify-center gap-2 text-slate-600">
               <Loader2 className="w-6 h-6 animate-spin" />
               <span className="text-xs font-semibold">Đang tải thông tin…</span>
             </div>
@@ -618,7 +678,7 @@ export default function AdminUsersView() {
             <div className="h-72 flex flex-col items-center justify-center border border-dashed border-slate-200 rounded-xl bg-slate-50 text-center p-4">
               <User className="w-10 h-10 text-slate-350 stroke-[1.5] mb-2" />
               <p className="text-xs font-bold text-slate-500">Chưa Chọn Hồ sơ</p>
-              <p className="text-[10px] text-slate-400 mt-1 max-w-[200px]">Click chọn bất kỳ người dùng nào bên bảng danh sách để tra cứu sâu thông tin bảo mật chuẩn HIPAA.</p>
+              <p className="text-[11px] text-slate-600 mt-1 max-w-[200px]">Click chọn bất kỳ người dùng nào bên bảng danh sách để tra cứu sâu thông tin bảo mật chuẩn HIPAA.</p>
             </div>
           )}
 
@@ -637,7 +697,7 @@ export default function AdminUsersView() {
               <div className="flex items-center gap-3 bg-slate-50/60 p-3 rounded-xl border border-slate-100">
                 <img
                   src={
-                    selectedUserDetail.profile?.photoUrl ||
+                    (selectedUserDetail.profile?.photoUrl ? assetUrl(selectedUserDetail.profile.photoUrl, Config.API_URL) : '') ||
                     localAvatarUri(selectedUserDetail.profile?.name || selectedUserDetail.email)
                   }
                   alt={selectedUserDetail.profile?.name || selectedUserDetail.email}
@@ -647,7 +707,7 @@ export default function AdminUsersView() {
                   <h4 className="text-sm font-extrabold text-slate-850 leading-tight">
                     {selectedUserDetail.profile?.name || selectedUserDetail.email}
                   </h4>
-                  <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider mt-0.5">
+                  <p className="text-[11px] text-slate-600 font-bold uppercase tracking-wider mt-0.5">
                     {roleLabel(selectedUserDetail.role)}
                   </p>
                 </div>
@@ -656,22 +716,22 @@ export default function AdminUsersView() {
               {/* Detail rows */}
               <div className="space-y-2.5 text-xs">
                 <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                  <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Email liên hệ</span>
+                  <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Email liên hệ</span>
                   <span className="text-slate-700 font-bold truncate max-w-[160px]" title={selectedUserDetail.email}>{selectedUserDetail.email}</span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                  <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Số điện thoại</span>
+                  <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Số điện thoại</span>
                   <span className="text-slate-700 font-bold">{selectedUserDetail.phone || '—'}</span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                  <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Địa chỉ</span>
+                  <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Địa chỉ</span>
                   <span className="text-slate-700 font-bold truncate max-w-[160px]" title={selectedUserDetail.profile?.address || '—'}>
                     {selectedUserDetail.profile?.address || '—'}
                   </span>
                 </div>
                 {selectedUserDetail.role !== 'patient' && (
                   <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Đơn nguyên / Khoa</span>
+                    <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Đơn nguyên / Khoa</span>
                     <span className="text-slate-700 font-bold truncate max-w-[170px]" title={getDepartmentLabel(selectedUserDetail.departmentId)}>
                       {getDepartmentLabel(selectedUserDetail.departmentId)}
                     </span>
@@ -679,15 +739,15 @@ export default function AdminUsersView() {
                 )}
                 {selectedUserDetail.profile?.specialty && (
                   <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                    <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Chuyên môn</span>
+                    <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Chuyên môn</span>
                     <span className="text-slate-700 font-bold truncate max-w-[170px]" title={getSpecialtyLabel(selectedUserDetail.profile?.specialty)}>
                       {getSpecialtyLabel(selectedUserDetail.profile?.specialty)}
                     </span>
                   </div>
                 )}
                 <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                  <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Trạng thái khóa</span>
-                  <span className={`font-black uppercase text-[10px] px-2 py-0.5 rounded-full ${
+                  <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Trạng thái khóa</span>
+                  <span className={`font-black uppercase text-[11px] px-2 py-0.5 rounded-full ${
                     selectedUserDetail.isLocked
                       ? 'text-rose-600 bg-rose-50 border border-rose-100'
                       : 'text-emerald-600 bg-emerald-50 border border-emerald-100'
@@ -696,8 +756,8 @@ export default function AdminUsersView() {
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                  <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Xác minh danh tính</span>
-                  <span className={`inline-flex items-center gap-1 font-black uppercase text-[10px] px-2 py-0.5 rounded-full ${
+                  <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Xác minh danh tính</span>
+                  <span className={`inline-flex items-center gap-1 font-black uppercase text-[11px] px-2 py-0.5 rounded-full ${
                     selectedUserDetail.isVerified
                       ? 'text-blue-600 bg-blue-50 border border-blue-100'
                       : 'text-slate-500 bg-slate-50 border border-slate-200'
@@ -709,7 +769,7 @@ export default function AdminUsersView() {
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5 border-b border-dashed border-slate-100">
-                  <span className="text-slate-400 font-semibold uppercase text-[10px] tracking-wider">Ngày tạo tài khoản</span>
+                  <span className="text-slate-600 font-semibold uppercase text-[11px] tracking-wider">Ngày tạo tài khoản</span>
                   <span className="text-slate-600 font-semibold">
                     {new Date(selectedUserDetail.createdAt).toLocaleDateString('vi-VN', {
                       day: '2-digit',
@@ -742,28 +802,31 @@ export default function AdminUsersView() {
                   )}
                 </div>
 
-                {/* Nút Duyệt / Hủy duyệt chỉ hiện với hospital_admin (Quản lý bệnh viện cần xác nhận) */}
-                {selectedUserDetail.role === 'hospital_admin' && (
-                  <div className="flex">
-                    {selectedUserDetail.isVerified ? (
-                      <button
-                        onClick={() => handleVerifyUser(selectedUserDetail._id, false)}
-                        className="flex-1 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs"
-                      >
-                        <ShieldAlert className="w-4 h-4 shrink-0 text-amber-600" />
-                        <span>Hủy duyệt Quản lý bệnh viện</span>
-                      </button>
-                    ) : (
-                      <button
-                        onClick={() => handleVerifyUser(selectedUserDetail._id, true)}
-                        className="flex-1 bg-blue-600 text-white hover:bg-blue-700 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-blue-500/10"
-                      >
-                        <ShieldCheck className="w-4 h-4 shrink-0 text-white" />
-                        <span>Duyệt Quản lý bệnh viện</span>
-                      </button>
-                    )}
-                  </div>
-                )}
+                {/* Nút Duyệt / Hủy duyệt cho hospital_admin (Quản lý bệnh viện) và doctor (CCHN Bác sĩ) */}
+                {['hospital_admin', 'doctor'].includes(selectedUserDetail.role) && (() => {
+                  const subjectLabel = selectedUserDetail.role === 'doctor' ? 'CCHN Bác sĩ' : 'Quản lý bệnh viện';
+                  return (
+                    <div className="flex">
+                      {selectedUserDetail.isVerified ? (
+                        <button
+                          onClick={() => handleVerifyUser(selectedUserDetail._id, false)}
+                          className="flex-1 bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-3xs"
+                        >
+                          <ShieldAlert className="w-4 h-4 shrink-0 text-amber-600" />
+                          <span>Hủy duyệt {subjectLabel}</span>
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => handleVerifyUser(selectedUserDetail._id, true)}
+                          className="flex-1 bg-blue-600 text-white hover:bg-blue-700 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm shadow-blue-500/10"
+                        >
+                          <ShieldCheck className="w-4 h-4 shrink-0 text-white" />
+                          <span>Duyệt {subjectLabel}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -774,7 +837,12 @@ export default function AdminUsersView() {
 
       {/* Create User Modal Dialog */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4 animate-fade-in">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Tạo tài khoản mới"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-xs p-4 animate-fade-in"
+        >
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-6 animate-in fade-in zoom-in-95 duration-200">
             
             {/* Modal Header */}
@@ -785,12 +853,14 @@ export default function AdminUsersView() {
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-800">Tạo tài khoản mới</h3>
-                  <p className="text-[10px] text-slate-450 font-medium">Cấp quyền quản trị bệnh viện hoặc y bác sĩ</p>
+                  <p className="text-[11px] text-slate-450 font-medium">Cấp quyền quản trị bệnh viện hoặc y bác sĩ</p>
                 </div>
               </div>
               <button 
+                type="button"
+                aria-label="Đóng hộp thoại tạo tài khoản"
                 onClick={() => { setShowCreateModal(false); resetCreateForm(); }}
-                className="text-slate-450 hover:text-slate-700 font-bold p-1 cursor-pointer transition-colors"
+                className="text-slate-600 hover:text-slate-900 font-bold p-1 cursor-pointer transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -868,18 +938,14 @@ export default function AdminUsersView() {
                   onChange={(e) => setNewRole(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-blue-500 font-bold text-slate-750"
                 >
-                  <option value="doctor">Bác sĩ Ung Thư Não & Phẫu thuật (Doctor)</option>
-                  <option value="nurse">Điều dưỡng Hồi sức & Chăm sóc U Não (Nurse)</option>
-                  <option value="technician">Kỹ thuật viên CĐHA & MRI 3.0T (Technician)</option>
-                  <option value="receptionist">Nhân viên Tiếp đón & Thu ngân (Receptionist)</option>
-                  <option value="hospital_admin">Ban Lãnh đạo Khoa / Quản lý Bệnh viện (Hospital Admin)</option>
-                  <option value="admin">Quản trị viên Hệ thống Y tế (Global Admin)</option>
-                  <option value="patient">Bệnh nhân B2C & Thân nhân (Patient)</option>
+                  {CREATE_ROLE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                  ))}
                 </select>
               </div>
 
               {/* Department Selection for Hospital Roles */}
-              {['hospital_admin', 'doctor', 'nurse', 'technician', 'receptionist'].includes(newRole) && (
+              {HOSPITAL_CENTRIC_ROLES.includes(newRole) && (
                 <div>
                   <label className="block font-bold text-slate-700 mb-1.5">Đơn nguyên / Khoa phòng lâm sàng *</label>
                   <select 
@@ -898,32 +964,6 @@ export default function AdminUsersView() {
                     <option value="KUTN">Khoa Ung Thư Não - Văn phòng Khoa & Lãnh đạo (KUTN)</option>
                   </select>
                 </div>
-              )}
-
-              {/* Hospital Inputs - Conditionally displayed */}
-              {['hospital_admin', 'doctor', 'nurse', 'technician', 'receptionist'].includes(newRole) && (
-                <>
-                  <div>
-                    <label className="block font-bold text-slate-700 mb-1.5">Tên bệnh viện / cơ sở *</label>
-                    <input 
-                      type="text"
-                      placeholder="Nhập tên bệnh viện (ví dụ: Bệnh viện Bạch Mai)..."
-                      value={newHospitalName}
-                      onChange={(e) => setNewHospitalName(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-700 mb-1.5">Địa chỉ bệnh viện / cơ sở</label>
-                    <input 
-                      type="text"
-                      placeholder="Nhập địa chỉ bệnh viện..."
-                      value={newHospitalAddress}
-                      onChange={(e) => setNewHospitalAddress(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
-                    />
-                  </div>
-                </>
               )}
             </div>
 

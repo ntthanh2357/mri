@@ -1,12 +1,20 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import {
-  StyleSheet, View, Text, ScrollView, TouchableOpacity,
-  SafeAreaView, TextInput, Alert, ActivityIndicator, useWindowDimensions,
+  StyleSheet,
+  View,
+  Text,
+  ScrollView,
+  TouchableOpacity,
+  TextInput,
+  Alert,
+  ActivityIndicator,
+  useWindowDimensions,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import ResponsiveLayout from '../components/ResponsiveLayout';
-import { useDocumentVault } from '../controllers/useDocumentVault';
-import { DOC_TYPE_INFO, VAULT_KEY, createEmptyFormData } from '../models/documentVault.model';
+import { useDocumentVault, loadVaultFromStorage } from '../controllers/useDocumentVault';
+import { DOC_TYPE_INFO, createEmptyFormData } from '../models/documentVault.model';
 import { Check, X } from 'lucide-react';
 import DocTypeIcon from '../components/DocTypeIcon';
 
@@ -655,20 +663,17 @@ const DocumentFormScreen = ({ route, navigation }) => {
   const [saving, setSaving] = useState(false);
   const [initialLoaded, setInitialLoaded] = useState(!docId);
 
-  // Load existing doc directly from AsyncStorage to avoid timing issue
+  // Load existing doc directly from per-user vault storage to avoid timing issue
   useEffect(() => {
     if (!docId) return;
     (async () => {
       try {
-        const raw = await AsyncStorage.getItem(VAULT_KEY);
-        if (raw) {
-          const vault = JSON.parse(raw);
-          const doc = (vault[type] || []).find((d) => d.id === docId);
-          if (doc) {
-            setFormData({ ...createEmptyFormData(type), ...doc.formData });
-            setHospitalName(doc.hospitalName || '');
-            setVisitDate(doc.visitDate || '');
-          }
+        const vault = await loadVaultFromStorage();
+        const doc = (vault[type] || []).find((d) => d.id === docId);
+        if (doc) {
+          setFormData({ ...createEmptyFormData(type), ...doc.formData });
+          setHospitalName(doc.hospitalName || '');
+          setVisitDate(doc.visitDate || '');
         }
       } catch (e) {
         console.error('Load doc error:', e);

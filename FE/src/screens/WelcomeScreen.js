@@ -5,7 +5,6 @@ import {
   Text,
   TouchableOpacity,
   ScrollView,
-  SafeAreaView,
   useWindowDimensions,
   Image,
   Platform,
@@ -16,9 +15,10 @@ import {
   Modal,
   Linking,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Config from '../constants/config';
 import Colors from '../constants/colors';
-import { get, post, setAuthToken } from '../services/api.service';
+import { get, post, setAuthToken, getToken } from '../services/api.service';
 import { signInWithGoogleWeb } from '../firebase';
 import { Eye, EyeOff, CheckCircle2, AlertCircle, Info, ShieldCheck, Sparkles, Check, Brain, Microscope, Stethoscope, RefreshCw } from 'lucide-react';
 import ForgotPasswordModal from '../components/ForgotPasswordModal';
@@ -27,6 +27,11 @@ import HeroScanOverlay from '../components/HeroScanOverlay';
 import useWelcomeAnimations from '../controllers/useWelcomeAnimations';
 import styles from './WelcomeScreen.styles';
 import { useDialogKeys } from '../utils/useDialogKeys';
+import safeStorage from '../utils/safeStorage';
+import { performLogout } from '../utils/logout';
+import { passwordPolicyError } from '../utils/passwordPolicy';
+import { PRIVACY_POLICY_VERSION } from './PrivacyPolicyScreen';
+import { defaultRouteForRole } from '../utils/navigationRef';
 
 // Ảnh hero desktop (Welcome): banner thương hiệu + 2 ảnh tạo bằng Gemini (nguồn ở assets/brand-src).
 const HERO_SLIDES = [
@@ -42,7 +47,7 @@ const servicesData = [
   { id: 3, title: 'Chẩn đoán hình ảnh Ung thư Não', icon: 'Microscope' },
 ];
 
-const WelcomeScreen = ({ navigation }) => {
+const WelcomeScreen = ({ navigation, route }) => {
   const { width } = useWindowDimensions();
   const isDesktop = width > 768;
   // Cổng bệnh nhân (B2C): trên Web chỉ dành cho đăng nhập Bệnh nhân —
@@ -57,7 +62,7 @@ const WelcomeScreen = ({ navigation }) => {
   const sectionOffsets = useRef({});
 
   // Form toggles & field states
-  const [activeForm, setActiveForm] = useState('login'); // 'login' | 'register'
+  const [activeForm, setActiveForm] = useState(route?.params?.mode === 'register' ? 'register' : 'login'); // 'login' | 'register'
   const [loginRole, setLoginRole] = useState('patient'); // 'patient' | 'staff'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -65,7 +70,7 @@ const WelcomeScreen = ({ navigation }) => {
   const [phone, setPhone] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
   const [focusedInput, setFocusedInput] = useState(null);
 
   // Validation states
@@ -73,12 +78,15 @@ const WelcomeScreen = ({ navigation }) => {
   const [passwordError, setPasswordError] = useState('');
   const [nameError, setNameError] = useState('');
   const [phoneError, setPhoneError] = useState('');
+  const [privacyConsentAccepted, setPrivacyConsentAccepted] = useState(false);
+  const [consentError, setConsentError] = useState('');
 
   // 2FA states — xác thực 2 lớp phía SERVER qua /auth/verify-2fa
   const [showTwoFactor, setShowTwoFactor] = useState(false);
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const [twoFactorError, setTwoFactorError] = useState('');
   const [twoFactorEmail, setTwoFactorEmail] = useState('');
+  const [pending2FAToken, setPending2FAToken] = useState('');
   const [resendingOtp, setResendingOtp] = useState(false);
 
   // [FIX] OTP debug (ENABLE_DEBUG_OTP=true) hiển thị INLINE trong form OTP,
@@ -130,11 +138,11 @@ const WelcomeScreen = ({ navigation }) => {
   useEffect(() => {
     const checkAuth = async () => {
       try {
+        const token = await getToken();
+        if (!token) return;
         const data = await get('/auth/me');
         if (data && data.user) {
-          const destination = (data.user.role === 'admin' || data.user.role === 'system_admin')
-            ? 'AdminBackoffice'
-            : (data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+          const destination = defaultRouteForRole(data.user.role);
           navigation.reset({
             index: 0,
             routes: [{ name: destination }],
@@ -151,6 +159,39 @@ const WelcomeScreen = ({ navigation }) => {
     };
     checkAuth();
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadRememberedEmail = async () => {
+      try {
+        const saved = await safeStorage.getItemAsync('remembered_login_email');
+        if (active && saved) {
+          setEmail((prev) => prev || saved);
+          setRememberMe(true);
+        }
+      } catch (_) { }
+    };
+    loadRememberedEmail();
+    return () => { active = false; };
+  }, []);
+
+  const persistRememberedEmail = async (targetEmail) => {
+    try {
+      const normalized = String(targetEmail || '').trim();
+      if (rememberMe && normalized) {
+        await safeStorage.setItemAsync('remembered_login_email', normalized);
+      } else if (!rememberMe) {
+        await safeStorage.removeItemAsync('remembered_login_email');
+      }
+    } catch (_) { }
+  };
+
+  useEffect(() => {
+    const mode = route?.params?.mode;
+    if (mode === 'register' || mode === 'login') {
+      setActiveForm(mode);
+    }
+  }, [route?.params?.mode]);
 
   const handleLogin = async () => {
     setEmailError('');
@@ -177,8 +218,8 @@ const WelcomeScreen = ({ navigation }) => {
 
     setLoading(true);
     try {
-      const data = await post('/auth/login', { 
-        email, 
+      const data = await post('/auth/login', {
+        email,
         password,
         roleType: loginRole,
         otp: showVerification ? verificationCode : undefined
@@ -204,7 +245,8 @@ const WelcomeScreen = ({ navigation }) => {
       // Nhân viên chưa kích hoạt → bắt buộc đặt mật khẩu mới
       if (data.requiresActivation) {
         // Lưu kèm refreshToken để gia hạn phiên ngầm (silent refresh)
-      await setAuthToken(data.accessToken, data.refreshToken);
+        await setAuthToken(data.accessToken, data.refreshToken);
+        await persistRememberedEmail(data.user?.email || email);
         navigation.replace('ActivateAccount', { user: data.user, accessToken: data.accessToken });
         return;
       }
@@ -214,6 +256,9 @@ const WelcomeScreen = ({ navigation }) => {
       // đúng mã OTP qua /auth/verify-2fa (kiểm định phía server).
       if (data.requires2FA) {
         setTwoFactorEmail((data.twoFactorEmail || email).trim());
+        setPending2FAToken(data.pending2FAToken || '');
+        setTwoFactorCode('');
+        setTwoFactorError('');
         setShowTwoFactor(true);
         // [FIX] form 2FA đã tự mô tả "mã đã được gửi tới email" — bỏ modal chặn,
         // OTP debug (nếu có) hiển thị inline ngay trong form.
@@ -248,9 +293,8 @@ const WelcomeScreen = ({ navigation }) => {
       // ngay ở bước đăng nhập) — server xác nhận email nên cấp token luôn.
       // Lưu kèm refreshToken để gia hạn phiên ngầm (silent refresh)
       await setAuthToken(data.accessToken, data.refreshToken);
-      const destination = data.user && (data.user.role === 'admin' || data.user.role === 'system_admin')
-        ? 'AdminBackoffice'
-        : (data.user && data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+      await persistRememberedEmail(data.user?.email || email);
+      const destination = defaultRouteForRole(data.user?.role);
       showAlert('success', 'Đăng nhập thành công', 'Chào mừng bạn quay trở lại với NeuroScan AI!', () => {
         setShowVerification(false);
         setVerificationCode('');
@@ -264,9 +308,13 @@ const WelcomeScreen = ({ navigation }) => {
       let errMsg = error.message || 'Không thể kết nối đến máy chủ.';
       // BE trả message chung theo kiểu "tab" (cho app di động) — trên web cổng /
       // dành riêng Bệnh nhân, diễn đạt lại thành chỉ dẫn tới Cổng nội bộ /staff.
-      if (Platform.OS === 'web' && errMsg.includes('thuộc phân hệ Bác sĩ')) {
-        errMsg = 'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng đăng nhập qua Cổng nội bộ tại địa chỉ /staff.';
-        showAlert('error', 'Sai phân hệ đăng nhập', errMsg);
+      if (Platform.OS === 'web' && (error?.code === 'WRONG_PORTAL_STAFF' || errMsg.includes('thuộc phân hệ Bác sĩ'))) {
+        errMsg = 'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Bấm "Tiếp tục" để chuyển sang Cổng nội bộ (/staff).';
+        showAlert('info', 'Chuyển sang Cổng Nội bộ', errMsg, () => {
+          if (typeof window !== 'undefined' && window.location) {
+            window.location.assign('/staff');
+          }
+        });
         return;
       }
       if (showVerification && (errMsg.includes('OTP') || errMsg.includes('xác thực') || errMsg.includes('Kích hoạt'))) {
@@ -286,6 +334,7 @@ const WelcomeScreen = ({ navigation }) => {
     setEmailError('');
     setPhoneError('');
     setPasswordError('');
+    setConsentError('');
 
     let hasError = false;
 
@@ -316,8 +365,16 @@ const WelcomeScreen = ({ navigation }) => {
     if (!password) {
       setPasswordError('Vui lòng nhập Mật khẩu.');
       hasError = true;
-    } else if (password.length < 6) {
-      setPasswordError('Mật khẩu phải chứa ít nhất 6 ký tự.');
+    } else {
+      const pwErr = passwordPolicyError(password);
+      if (pwErr) {
+        setPasswordError(pwErr);
+        hasError = true;
+      }
+    }
+
+    if (!privacyConsentAccepted) {
+      setConsentError('Vui lòng đánh dấu đồng ý xử lý dữ liệu cá nhân trước khi đăng ký.');
       hasError = true;
     }
 
@@ -333,9 +390,11 @@ const WelcomeScreen = ({ navigation }) => {
         name: name.trim(),
         role: 'patient',
         phone: phone.trim() || undefined,
+        privacyConsentAccepted: true,
+        privacyPolicyVersion: PRIVACY_POLICY_VERSION,
       };
       const data = await post('/auth/register', payload);
-      
+
       if (data.requiresVerification) {
         setVerificationEmail(email.trim());
         setShowVerification(true);
@@ -359,6 +418,7 @@ const WelcomeScreen = ({ navigation }) => {
           setPassword('');
           setName('');
           setPhone('');
+          setPrivacyConsentAccepted(false);
         });
       }
     } catch (error) {
@@ -446,24 +506,45 @@ const WelcomeScreen = ({ navigation }) => {
       const data = await post('/auth/verify-2fa', {
         email: twoFactorEmail,
         otp: twoFactorCode.trim(),
+        roleType: loginRole,
+        pending2FAToken,
       });
 
-      // [Tách luồng] Nếu tài khoản là nhân viên lâm sàng → KHÔNG lưu token vào
-      // Cổng bệnh nhân (đề phòng xác thực OTP cho phiên đăng nhập sai cổng).
+      // [Tách luồng] Trên Web luôn chặn nhân viên lâm sàng ở Cổng bệnh nhân (/);
+      // trên Mobile Native cho phép đăng nhập khi đang ở đúng tab "Bác sĩ / Nhân viên".
       const verifiedRole = data.user ? data.user.role : null;
       const clinicalStaff =
         verifiedRole && !['patient', 'admin', 'system_admin', 'hospital_admin'].includes(verifiedRole);
-      if (clinicalStaff) {
+      if (clinicalStaff && (Platform.OS === 'web' || loginRole === 'patient')) {
+        performLogout().catch(() => { });
         showAlert(
           'error',
           'Sai phân hệ đăng nhập',
           Platform.OS === 'web'
             ? 'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng đăng nhập qua Cổng nội bộ tại địa chỉ /staff.'
-            : 'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng sử dụng Cổng nội bộ của bệnh viện.',
+            : 'Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng chuyển sang tab "Bác sĩ / Nhân viên" để đăng nhập.',
           () => {
             setShowTwoFactor(false);
             setTwoFactorCode('');
+            setTwoFactorError('');
             setTwoFactorEmail('');
+            setPending2FAToken('');
+          }
+        );
+        return;
+      }
+      if (Platform.OS !== 'web' && loginRole === 'staff' && verifiedRole === 'patient') {
+        performLogout().catch(() => { });
+        showAlert(
+          'error',
+          'Sai phân hệ đăng nhập',
+          'Tài khoản của bạn thuộc phân hệ Bệnh nhân. Vui lòng chuyển sang tab "Bệnh nhân" để đăng nhập.',
+          () => {
+            setShowTwoFactor(false);
+            setTwoFactorCode('');
+            setTwoFactorError('');
+            setTwoFactorEmail('');
+            setPending2FAToken('');
           }
         );
         return;
@@ -471,14 +552,14 @@ const WelcomeScreen = ({ navigation }) => {
 
       // Lưu kèm refreshToken để gia hạn phiên ngầm (silent refresh)
       await setAuthToken(data.accessToken, data.refreshToken);
-      const destination = data.user && (data.user.role === 'admin' || data.user.role === 'system_admin')
-        ? 'AdminBackoffice'
-        : (data.user && data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+      await persistRememberedEmail(data.user?.email || twoFactorEmail || email);
+      const destination = defaultRouteForRole(data.user?.role);
 
       showAlert('success', 'Đăng nhập thành công', 'Xác thực 2 lớp thành công!', () => {
         setShowTwoFactor(false);
         setTwoFactorCode('');
         setTwoFactorEmail('');
+        setPending2FAToken('');
         navigation.reset({
           index: 0,
           routes: [{ name: destination }],
@@ -496,7 +577,8 @@ const WelcomeScreen = ({ navigation }) => {
     setTwoFactorError('');
     setResendingOtp(true);
     try {
-      const data = await post('/auth/resend-2fa', { email: twoFactorEmail });
+      const data = await post('/auth/resend-2fa', { email: twoFactorEmail, pending2FAToken });
+      if (data.pending2FAToken) setPending2FAToken(data.pending2FAToken);
       // [FIX] OTP debug hiển thị inline (mã mới) thay vì modal chặn form
       if (data.otp2FA) {
         setDebugOtp(data.otp2FA);
@@ -544,6 +626,9 @@ const WelcomeScreen = ({ navigation }) => {
       // [2FA] SSO Google giờ cũng yêu cầu OTP email — response KHÔNG có token/user.
       if (data.requires2FA) {
         setTwoFactorEmail((data.twoFactorEmail || '').trim());
+        setPending2FAToken(data.pending2FAToken || '');
+        setTwoFactorCode('');
+        setTwoFactorError('');
         setShowTwoFactor(true);
         // [FIX] bỏ modal chặn — OTP debug hiển thị inline trong form 2FA
         setDebugOtp(data.otp2FA || '');
@@ -565,7 +650,8 @@ const WelcomeScreen = ({ navigation }) => {
 
       // Lưu kèm refreshToken để gia hạn phiên ngầm (silent refresh)
       await setAuthToken(data.accessToken, data.refreshToken);
-      const destination = data.user && (data.user.role === 'admin' || data.user.role === 'system_admin') ? 'AdminBackoffice' : (data.user && data.user.role === 'hospital_admin' ? 'ClinicDashboard' : 'Home');
+      await persistRememberedEmail(data.user?.email || email);
+      const destination = defaultRouteForRole(data.user?.role);
       showAlert('success', 'Đăng nhập thành công', 'Đăng nhập bằng tài khoản Google thành công.', () => {
         navigation.reset({
           index: 0,
@@ -743,6 +829,7 @@ const WelcomeScreen = ({ navigation }) => {
                     onPress={() => {
                       setShowTwoFactor(false);
                       setTwoFactorCode('');
+                      setTwoFactorError('');
                       setDebugOtp('');
                     }}
                   >
@@ -757,32 +844,32 @@ const WelcomeScreen = ({ navigation }) => {
                   {/* Role Tabs — chỉ hiển thị trên app di động (một ứng dụng duy nhất).
                       Trên Web: cổng / dành riêng Bệnh nhân, không có tab nhân viên. */}
                   {!isWeb && (
-                  <View style={styles.roleTabsContainer}>
-                    <TouchableOpacity
-                      style={[styles.roleTab, loginRole === 'patient' ? styles.roleTabActive : null]}
-                      onPress={() => {
-                        setLoginRole('patient');
-                        setEmailError('');
-                        setPasswordError('');
-                      }}
-                    >
-                      <Text style={[styles.roleTabText, loginRole === 'patient' ? styles.roleTabTextActive : null]}>
-                        Bệnh nhân
-                      </Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={[styles.roleTab, loginRole === 'staff' ? styles.roleTabActive : null]}
-                      onPress={() => {
-                        setLoginRole('staff');
-                        setEmailError('');
-                        setPasswordError('');
-                      }}
-                    >
-                      <Text style={[styles.roleTabText, loginRole === 'staff' ? styles.roleTabTextActive : null]}>
-                        Bác sĩ / Nhân viên
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+                    <View style={styles.roleTabsContainer}>
+                      <TouchableOpacity
+                        style={[styles.roleTab, loginRole === 'patient' ? styles.roleTabActive : null]}
+                        onPress={() => {
+                          setLoginRole('patient');
+                          setEmailError('');
+                          setPasswordError('');
+                        }}
+                      >
+                        <Text style={[styles.roleTabText, loginRole === 'patient' ? styles.roleTabTextActive : null]}>
+                          Bệnh nhân
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.roleTab, loginRole === 'staff' ? styles.roleTabActive : null]}
+                        onPress={() => {
+                          setLoginRole('staff');
+                          setEmailError('');
+                          setPasswordError('');
+                        }}
+                      >
+                        <Text style={[styles.roleTabText, loginRole === 'staff' ? styles.roleTabTextActive : null]}>
+                          Bác sĩ / Nhân viên
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
                   )}
 
                   <Text style={styles.formLabel}>
@@ -1042,6 +1129,38 @@ const WelcomeScreen = ({ navigation }) => {
                   </View>
                   {passwordError ? <Text style={styles.inlineErrorText}>{passwordError}</Text> : null}
 
+                  {/* Đồng ý xử lý dữ liệu cá nhân — không tích sẵn (khoản 3 Điều 6 NĐ 356/2025/NĐ-CP) */}
+                  <View style={styles.rememberRow}>
+                    <TouchableOpacity
+                      style={styles.checkboxContainer}
+                      onPress={() => {
+                        setPrivacyConsentAccepted((v) => !v);
+                        if (consentError) setConsentError('');
+                      }}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: privacyConsentAccepted }}
+                      activeOpacity={0.7}
+                    >
+                      <View style={[styles.checkbox, privacyConsentAccepted && styles.checkboxChecked]}>
+                        {privacyConsentAccepted ? <Check size={12} color="#FFFFFF" strokeWidth={3} /> : null}
+                      </View>
+                      <Text style={styles.rememberText}>
+                        Tôi đồng ý xử lý họ tên, email, số điện thoại để tạo tài khoản và khám chữa bệnh theo{' '}
+                        <Text
+                          style={styles.supportLink}
+                          onPress={(e) => {
+                            e?.stopPropagation?.();
+                            navigation.navigate('PrivacyPolicy');
+                          }}
+                        >
+                          Chính sách bảo vệ dữ liệu cá nhân
+                        </Text>
+                        .
+                      </Text>
+                    </TouchableOpacity>
+                    {consentError ? <Text style={[styles.inlineErrorText, { marginTop: 4, marginBottom: 0 }]}>{consentError}</Text> : null}
+                  </View>
+
                   <PressableScale
                     style={styles.formButton}
                     hoverStyle={styles.formButtonHover}
@@ -1087,7 +1206,12 @@ const WelcomeScreen = ({ navigation }) => {
                     support@neuroscan.com
                   </Text>
                 </Text>
-                <Text style={styles.footerCopyrightInline}>© 2026 NeuroScan AI</Text>
+                <Text style={styles.footerCopyrightInline}>
+                  © 2026 NeuroScan AI ·{' '}
+                  <Text style={styles.supportLink} onPress={() => navigation.navigate('PrivacyPolicy')}>
+                    Chính sách bảo vệ dữ liệu cá nhân
+                  </Text>
+                </Text>
               </View>
             </Animated.View>
           </View>
@@ -1207,6 +1331,7 @@ const WelcomeScreen = ({ navigation }) => {
                     onPress={() => {
                       setShowTwoFactor(false);
                       setTwoFactorCode('');
+                      setTwoFactorError('');
                       setDebugOtp('');
                     }}
                   >
@@ -1221,32 +1346,32 @@ const WelcomeScreen = ({ navigation }) => {
                   {/* Role Tabs — chỉ hiển thị trên app di động (một ứng dụng duy nhất).
                       Trên Web: cổng / dành riêng Bệnh nhân, không có tab nhân viên. */}
                   {!isWeb && (
-                  <View style={styles.roleTabsContainer}>
-                    <TouchableOpacity
-                      style={[styles.roleTab, loginRole === 'patient' ? styles.roleTabActive : null]}
-                      onPress={() => {
-                        setLoginRole('patient');
-                        setEmailError('');
-                        setPasswordError('');
-                      }}
-                    >
-                      <Text style={[styles.roleTabText, loginRole === 'patient' ? styles.roleTabTextActive : null]}>
-                        Bệnh nhân
-                      </Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={[styles.roleTab, loginRole === 'staff' ? styles.roleTabActive : null]}
-                      onPress={() => {
-                        setLoginRole('staff');
-                        setEmailError('');
-                        setPasswordError('');
-                      }}
-                    >
-                      <Text style={[styles.roleTabText, loginRole === 'staff' ? styles.roleTabTextActive : null]}>
-                        Bác sĩ / Nhân viên
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+                    <View style={styles.roleTabsContainer}>
+                      <TouchableOpacity
+                        style={[styles.roleTab, loginRole === 'patient' ? styles.roleTabActive : null]}
+                        onPress={() => {
+                          setLoginRole('patient');
+                          setEmailError('');
+                          setPasswordError('');
+                        }}
+                      >
+                        <Text style={[styles.roleTabText, loginRole === 'patient' ? styles.roleTabTextActive : null]}>
+                          Bệnh nhân
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.roleTab, loginRole === 'staff' ? styles.roleTabActive : null]}
+                        onPress={() => {
+                          setLoginRole('staff');
+                          setEmailError('');
+                          setPasswordError('');
+                        }}
+                      >
+                        <Text style={[styles.roleTabText, loginRole === 'staff' ? styles.roleTabTextActive : null]}>
+                          Bác sĩ / Nhân viên
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
                   )}
 
                   <Text style={styles.formLabel}>
@@ -1506,6 +1631,38 @@ const WelcomeScreen = ({ navigation }) => {
                   </View>
                   {passwordError ? <Text style={styles.inlineErrorText}>{passwordError}</Text> : null}
 
+                  {/* Đồng ý xử lý dữ liệu cá nhân — không tích sẵn (khoản 3 Điều 6 NĐ 356/2025/NĐ-CP) */}
+                  <View style={styles.rememberRow}>
+                    <TouchableOpacity
+                      style={styles.checkboxContainer}
+                      onPress={() => {
+                        setPrivacyConsentAccepted((v) => !v);
+                        if (consentError) setConsentError('');
+                      }}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: privacyConsentAccepted }}
+                      activeOpacity={0.7}
+                    >
+                      <View style={[styles.checkbox, privacyConsentAccepted && styles.checkboxChecked]}>
+                        {privacyConsentAccepted ? <Check size={12} color="#FFFFFF" strokeWidth={3} /> : null}
+                      </View>
+                      <Text style={styles.rememberText}>
+                        Tôi đồng ý xử lý họ tên, email, số điện thoại để tạo tài khoản và khám chữa bệnh theo{' '}
+                        <Text
+                          style={styles.supportLink}
+                          onPress={(e) => {
+                            e?.stopPropagation?.();
+                            navigation.navigate('PrivacyPolicy');
+                          }}
+                        >
+                          Chính sách bảo vệ dữ liệu cá nhân
+                        </Text>
+                        .
+                      </Text>
+                    </TouchableOpacity>
+                    {consentError ? <Text style={[styles.inlineErrorText, { marginTop: 4, marginBottom: 0 }]}>{consentError}</Text> : null}
+                  </View>
+
                   <PressableScale
                     style={styles.formButton}
                     hoverStyle={styles.formButtonHover}
@@ -1549,7 +1706,12 @@ const WelcomeScreen = ({ navigation }) => {
                     support@neuroscan.com
                   </Text>
                 </Text>
-                <Text style={styles.footerCopyrightInline}>© 2026 NeuroScan AI</Text>
+                <Text style={styles.footerCopyrightInline}>
+                  © 2026 NeuroScan AI ·{' '}
+                  <Text style={styles.supportLink} onPress={() => navigation.navigate('PrivacyPolicy')}>
+                    Chính sách bảo vệ dữ liệu cá nhân
+                  </Text>
+                </Text>
               </View>
             </Animated.View>
           </View>

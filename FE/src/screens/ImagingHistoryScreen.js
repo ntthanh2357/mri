@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, Image, Animated, ScrollView, SafeAreaView, useWindowDimensions } from 'react-native';
+import { View, Text, Image, Animated, ScrollView, useWindowDimensions } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PressableScale from '../components/PressableScale';
@@ -9,15 +9,16 @@ import Colors from '../constants/colors';
 import Config from '../constants/config';
 import { useImagingHistory } from '../controllers/useImagingHistory';
 import { useLoop } from '../controllers/useMotion';
+import { assetUrl } from '../utils/recordShare';
 import styles from './ImagingHistoryScreen.styles';
 
 const formatDate = (iso) =>
   iso ? new Date(iso).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '';
 
 const thumbSource = (item) => {
-  const first = item?.images?.[0];
+  const first = item?.images?.[0] || item?.representativeSliceUrl;
   if (!first) return require('../../assets/nero3.png');
-  return { uri: first.startsWith('http') ? first : `${Config.API_URL}${first}` };
+  return { uri: assetUrl(first, Config.API_URL) };
 };
 
 // Hướng dẫn chung trước khi chụp MRI (thông tin an toàn phổ biến, không phải chỉ định riêng cho từng người).
@@ -154,8 +155,8 @@ const ImagingHistoryScreen = ({ route, navigation }) => {
 
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="ImagingHistory">
-      <SafeAreaView style={styles.container}>
-        <ScrollView contentContainerStyle={[styles.page, isDesktop && styles.pageDesktop]}>
+      <View style={styles.container}>
+        <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.page, isDesktop && styles.pageDesktop]}>
           <PageHeroBanner
             source={require('../../assets/images/patient-imaging-header.jpg')}
             title={title}
@@ -182,7 +183,7 @@ const ImagingHistoryScreen = ({ route, navigation }) => {
             )}
           </View>
         </ScrollView>
-      </SafeAreaView>
+      </View>
     </ResponsiveLayout>
   );
 };

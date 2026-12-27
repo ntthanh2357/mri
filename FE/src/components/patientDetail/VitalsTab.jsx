@@ -97,7 +97,7 @@ const VitalsTab = ({
       </View>
 
       {/* Cột phải: Form nhập sinh hiệu mới */}
-      {currentUser?.role !== 'patient' && (
+      {['doctor', 'department_head', 'nurse', 'receptionist', 'hospital_admin'].includes(currentUser?.role) && (
         <View style={isDesktop ? styles.sideCol : styles.fullWidth}>
           <View style={styles.card}>
             <Text style={styles.cardTitleText}>Ghi nhận sinh hiệu mới</Text>

@@ -6,11 +6,11 @@
  */
 export const PERMS = Object.freeze({
   emrRead: ['doctor', 'radiologist', 'department_head', 'nurse', 'technician', 'lab_technician', 'pharmacist', 'receptionist', 'hospital_admin'],
-  emrCreate: ['doctor', 'department_head', 'nurse', 'receptionist', 'hospital_admin'],
-  emrSign: ['doctor', 'department_head', 'hospital_admin'],
-  emrAddendum: ['doctor', 'department_head', 'hospital_admin'],
+  emrCreate: ['doctor', 'department_head', 'nurse', 'receptionist'],
+  emrSign: ['doctor', 'department_head'],
+  emrAddendum: ['doctor', 'department_head'],
   careRead: ['doctor', 'radiologist', 'department_head', 'nurse', 'receptionist', 'hospital_admin'],
-  careCreate: ['doctor', 'department_head', 'nurse', 'hospital_admin'],
+  careCreate: ['doctor', 'department_head', 'nurse'],
   consultRead: ['doctor', 'radiologist', 'department_head', 'hospital_admin'],
   consentRead: ['doctor', 'department_head', 'patient', 'hospital_admin'],
   versionsRead: ['doctor', 'radiologist', 'department_head', 'hospital_admin'],

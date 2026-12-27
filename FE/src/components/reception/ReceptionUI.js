@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, Image, TouchableOpacity, StyleSheet, Platform, ScrollView } from 'react-native';
+import { View, Text, Image, TouchableOpacity, StyleSheet, Platform, ScrollView, useWindowDimensions } from 'react-native';
 import { CalendarClock, ChevronLeft, ChevronRight } from 'lucide-react';
 import { FloatingOrb } from '../ui/Motion';
 
@@ -60,20 +60,26 @@ export const Avatar = ({ name, size = 40, ring = false }) => {
 
 /** Banner đầu trang có ảnh nền + gradient theo tông màu. */
 export const ReceptionBanner = ({ image, tone = 'navy', eyebrow, title, subtitle, children, right, compact = false }) => {
+  const { width } = useWindowDimensions();
+  const isNarrow = width < 768;
   const t = TONES[tone] || TONES.navy;
   return (
     <View style={[s.banner, compact && s.bannerCompact]} dataSet={{ anim: 'fade-up' }}>
       <Image source={image} style={s.bannerImage} resizeMode="cover" />
       <View style={[s.bannerOverlay, { backgroundColor: t.mid }]} dataSet={{ tone }} />
       <FloatingOrb size={260} color="rgba(255,255,255,0.10)" style={{ top: -110, right: '22%' }} slow />
-      <View style={s.bannerContent}>
-        <View style={{ flex: 1, minWidth: 260 }}>
+      <View style={[s.bannerContent, isNarrow && s.bannerContentNarrow]}>
+        <View style={{ flex: 1, minWidth: isNarrow ? 0 : 260, width: isNarrow ? '100%' : undefined }}>
           {eyebrow ? <Text style={[s.bannerEyebrow, { color: t.accent }]}>{eyebrow}</Text> : null}
-          <Text style={[s.bannerTitle, compact && { fontSize: 26 }]}>{title}</Text>
+          <Text style={[s.bannerTitle, (compact || isNarrow) && { fontSize: isNarrow ? 24 : 26 }]}>{title}</Text>
           {subtitle ? <Text style={s.bannerSub}>{subtitle}</Text> : null}
           {children}
         </View>
-        {right}
+        {right ? (
+          <View style={{ maxWidth: '100%', flexShrink: 1, ...(isNarrow ? { width: '100%' } : {}) }}>
+            {right}
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -112,30 +118,46 @@ export const LiveClock = ({ label = 'Đang làm việc', shift }) => {
 };
 
 /** Ô số liệu kính mờ trên banner: [{ icon, value, label }]. */
-export const BannerStats = ({ items = [] }) => (
-  <View style={s.bStats}>
-    {items.map((it) => {
-      const Icon = it.icon;
-      return (
-        <View key={it.label} style={s.bStat}>
-          {Icon ? <Icon size={15} color="rgba(255,255,255,0.85)" /> : null}
-          <Text style={s.bStatValue}>{it.value}</Text>
-          <Text style={s.bStatLabel}>{it.label}</Text>
-        </View>
-      );
-    })}
-  </View>
-);
+export const BannerStats = ({ items = [] }) => {
+  const { width } = useWindowDimensions();
+  const isNarrow = width < 768;
+  return (
+    <View style={[s.bStats, isNarrow && { width: '100%' }]}>
+      {items.map((it) => {
+        const Icon = it.icon;
+        return (
+          <View key={it.label} style={[s.bStat, isNarrow && s.bStatNarrow]}>
+            {Icon ? <Icon size={15} color="rgba(255,255,255,0.85)" /> : null}
+            <Text style={s.bStatValue}>{it.value}</Text>
+            <Text style={s.bStatLabel} numberOfLines={2}>{it.label}</Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+};
 
 /** Thanh tab dạng viên nổi lên mép dưới banner: tabs = [{ key, label, icon?, count?, warn? }]. */
 export const PillTabs = ({ tabs = [], value, onChange, overlap = true }) => {
+  const { width } = useWindowDimensions();
+  const isNarrow = width < 768;
   // Luôn 1 dòng: nhiều tab thì cuộn ngang (nút ‹ › ở 2 đầu) — không xuống dòng tràn khỏi banner
   const ref = useRef(null);
   const [edge, setEdge] = useState({ left: false, right: false });
   const measure = (e) => {
-    const el = e?.nativeEvent?.target || ref.current?.getScrollableNode?.() || ref.current;
-    if (!el || el.scrollWidth == null) return;
-    setEdge({ left: el.scrollLeft > 4, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4 });
+    let nextLeft = false;
+    let nextRight = false;
+    const ne = e?.nativeEvent;
+    if (ne?.contentOffset && ne?.layoutMeasurement && ne?.contentSize) {
+      nextLeft = ne.contentOffset.x > 4;
+      nextRight = ne.contentOffset.x + ne.layoutMeasurement.width < ne.contentSize.width - 4;
+    } else {
+      const el = ne?.target || ref.current?.getScrollableNode?.() || ref.current;
+      if (!el || el.scrollWidth == null) return;
+      nextLeft = el.scrollLeft > 4;
+      nextRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    }
+    setEdge((prev) => (prev.left === nextLeft && prev.right === nextRight ? prev : { left: nextLeft, right: nextRight }));
   };
   const scrollBy = (dx) => {
     const el = ref.current?.getScrollableNode?.() || ref.current;
@@ -149,9 +171,9 @@ export const PillTabs = ({ tabs = [], value, onChange, overlap = true }) => {
     if (el?.querySelector) el.querySelector('[data-pill-active="1"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [value, tabs.length]);
   return (
-    <View style={[s.tabBar, overlap && s.tabBarOverlap]}>
+    <View style={[s.tabBar, overlap && (isNarrow ? s.tabBarOverlapNarrow : s.tabBarOverlap)]}>
       {edge.left ? (
-        <TouchableOpacity style={[s.tabArrow, { left: 4 }]} onPress={() => scrollBy(-260)}><ChevronLeft size={16} color="#0B2A5B" /></TouchableOpacity>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Cuộn tab sang trái" style={[s.tabArrow, { left: 4 }]} onPress={() => scrollBy(-260)}><ChevronLeft size={16} color="#0B2A5B" /></TouchableOpacity>
       ) : null}
       <ScrollView
         ref={ref}
@@ -166,7 +188,7 @@ export const PillTabs = ({ tabs = [], value, onChange, overlap = true }) => {
           const Icon = t.icon;
           const active = value === t.key;
           return (
-            <TouchableOpacity key={t.key} style={[s.tab, active && s.tabActive]} onPress={() => onChange?.(t.key)} dataSet={active ? { pillActive: '1' } : { hover: 'tint' }}>
+            <TouchableOpacity key={t.key} accessibilityRole="button" style={[s.tab, active && s.tabActive]} onPress={() => onChange?.(t.key)} dataSet={active ? { pillActive: '1' } : { hover: 'tint' }}>
               {Icon ? <Icon size={16} color={active ? '#FFFFFF' : '#475569'} /> : null}
               <Text style={[s.tabText, active && s.tabTextActive]} numberOfLines={1}>{t.label}</Text>
               {t.count > 0 ? (
@@ -179,7 +201,7 @@ export const PillTabs = ({ tabs = [], value, onChange, overlap = true }) => {
         })}
       </ScrollView>
       {edge.right ? (
-        <TouchableOpacity style={[s.tabArrow, { right: 4 }]} onPress={() => scrollBy(260)}><ChevronRight size={16} color="#0B2A5B" /></TouchableOpacity>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Cuộn tab sang phải" style={[s.tabArrow, { right: 4 }]} onPress={() => scrollBy(260)}><ChevronRight size={16} color="#0B2A5B" /></TouchableOpacity>
       ) : null}
     </View>
   );
@@ -208,7 +230,8 @@ const s = StyleSheet.create({
   bannerCompact: { minHeight: 170 },
   bannerImage: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, width: '100%', height: '100%' },
   bannerOverlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
-  bannerContent: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', gap: 20, padding: 32 },
+  bannerContent: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', gap: 20, padding: 32, paddingBottom: 52 },
+  bannerContentNarrow: { flexDirection: 'column', alignItems: 'stretch', gap: 14, padding: 20, paddingBottom: 22 },
   bannerEyebrow: { fontSize: 12, fontWeight: '800', letterSpacing: 1.6, marginBottom: 8, textTransform: 'uppercase' },
   bannerTitle: { color: '#FFFFFF', fontSize: 32, fontWeight: '800', letterSpacing: -0.5 },
   bannerSub: { color: '#D3EFE4', fontSize: 15, marginTop: 8, lineHeight: 22, maxWidth: 560 },
@@ -222,13 +245,15 @@ const s = StyleSheet.create({
   clockShift: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.18)' },
   clockShiftText: { color: '#FFFFFF', fontSize: 12, fontWeight: '600' },
 
-  bStats: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
-  bStat: { backgroundColor: 'rgba(255,255,255,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.22)', borderRadius: 16, paddingVertical: 12, paddingHorizontal: 16, minWidth: 104, ...(isWeb ? { backdropFilter: 'blur(8px)' } : {}) },
+  bStats: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, maxWidth: '100%' },
+  bStat: { backgroundColor: 'rgba(255,255,255,0.12)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.22)', borderRadius: 16, paddingVertical: 10, paddingHorizontal: 12, minWidth: 88, flexGrow: 1, ...(isWeb ? { backdropFilter: 'blur(8px)' } : {}) },
+  bStatNarrow: { flexBasis: '46%', minWidth: 120 },
   bStatValue: { color: '#FFFFFF', fontSize: 26, fontWeight: '800', marginTop: 4, fontVariant: ['tabular-nums'] },
   bStatLabel: { color: 'rgba(255,255,255,0.82)', fontSize: 11, fontWeight: '600' },
 
   tabBar: { position: 'relative', alignSelf: 'flex-start', maxWidth: '100%', backgroundColor: '#FFFFFF', padding: 6, borderRadius: 999, overflow: 'hidden', zIndex: 3, ...(isWeb ? { boxShadow: '0 14px 30px -14px rgba(11,42,91,0.45)' } : { elevation: 4 }) },
-  tabBarOverlap: { marginTop: -44, marginLeft: 24, maxWidth: isWeb ? 'calc(100% - 48px)' : '92%' },
+  tabBarOverlap: { marginTop: -32, marginLeft: 24, maxWidth: isWeb ? 'calc(100% - 48px)' : '92%' },
+  tabBarOverlapNarrow: { marginTop: 12, marginLeft: 0, width: '100%', maxWidth: '100%', borderRadius: 18 },
   tabRow: { flexDirection: 'row', gap: 6 },
   tabArrow: { position: 'absolute', top: 6, bottom: 6, width: 34, zIndex: 5, borderRadius: 999, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center', ...(isWeb ? { boxShadow: '0 0 12px 6px #FFFFFF' } : {}) },
   tab: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 10, paddingHorizontal: 18, borderRadius: 999 },

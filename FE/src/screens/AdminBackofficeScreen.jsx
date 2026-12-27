@@ -1,20 +1,22 @@
 import React, { useState, useEffect } from 'react';
-import { Platform, View, Text, ScrollView, StyleSheet } from 'react-native';
+import { Platform, View, Text, ScrollView, StyleSheet, ActivityIndicator } from 'react-native';
 import '../tailwind-built.css';
+import { get } from '../services/api.service';
+import { portalLoginRoute } from '../utils/navigationRef';
+import { isRateLimitError } from '../utils/apiErrors';
 
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageContainer from '../components/layout/PageContainer';
 import { StaffBanner, RECEPTION_IMAGES, LiveClock, PillTabs } from '../components/reception/ReceptionUI';
-import { LayoutDashboard, Users, Building2, Database, ClipboardList, Sliders, Brain } from 'lucide-react';
+import { LayoutDashboard, Users, Database, ClipboardList, Sliders, Brain } from 'lucide-react';
 
 // Banner từng mục quản trị: ảnh & tông màu riêng, cùng phong cách các trang nhân viên
 const ADMIN_BANNER = {
   metrics: { image: 'office', tone: 'navy', eyebrow: 'Quản trị hệ thống', icon: LayoutDashboard, short: 'Tổng quan' },
   users: { image: 'lobby', tone: 'indigo', eyebrow: 'Tài khoản', icon: Users, short: 'Người dùng' },
-  hospitals: { image: 'corridor', tone: 'ocean', eyebrow: 'Mạng lưới bệnh viện', icon: Building2, short: 'Bệnh viện' },
   datasets: { image: 'mriFilms', tone: 'teal', eyebrow: 'Dữ liệu huấn luyện', icon: Database, short: 'Dataset' },
   'audit-logs': { image: 'doctorDesk', tone: 'plum', eyebrow: 'Kiểm toán', icon: ClipboardList, short: 'Nhật ký' },
-  'saas-suite': { image: 'support', tone: 'amber', eyebrow: 'Vận hành SaaS', icon: Sliders, short: 'SaaS Suite' },
+  'system-ops': { image: 'support', tone: 'amber', eyebrow: 'Vận hành hệ thống', icon: Sliders, short: 'Vận hành' },
   'ai-config': { image: 'mriDiscuss', tone: 'indigo', eyebrow: 'Trí tuệ nhân tạo', icon: Brain, short: 'AI & Chatbot' },
 };
 import AdminMetricsView from '../components/AdminMetricsView';
@@ -22,24 +24,50 @@ import AdminUsersView from '../components/AdminUsersView';
 import AdminDatasetsView from '../components/AdminDatasetsView';
 import AdminAuditLogsView from '../components/AdminAuditLogsView';
 import AdminAIConfigView from '../components/AdminAIConfigView';
-import AdminHospitalsView from '../components/AdminHospitalsView';
-import AdminSaaSSuiteView from '../components/AdminSaaSSuiteView';
+import SystemOpsView from '../components/SystemOpsView';
 
 // Các mục quản trị nằm trong menu chung (ResponsiveLayout) dưới dạng AdminBackoffice?tab=…
-const ADMIN_TABS = ['metrics', 'users', 'hospitals', 'datasets', 'audit-logs', 'saas-suite', 'ai-config'];
+const ADMIN_TABS = ['metrics', 'users', 'datasets', 'audit-logs', 'system-ops', 'ai-config'];
 const ADMIN_HEADERS = {
-  metrics: ['Tổng quan hệ thống', 'Người dùng, bệnh viện, lượt quét AI và doanh thu trên toàn hệ thống.'],
+  metrics: ['Tổng quan hệ thống', 'Tài khoản, lượt quét AI và tình trạng hạ tầng của bệnh viện.'],
   users: ['Người dùng', 'Tra cứu tài khoản, xem chi tiết và khóa hoặc mở khóa đăng nhập.'],
-  hospitals: ['Bệnh viện', 'Cấp tài khoản tạm, theo dõi onboarding và xác thực bệnh viện.'],
   datasets: ['Dataset', 'Tạo, định giá và quản lý dữ liệu huấn luyện.'],
   'audit-logs': ['Nhật ký hệ thống', 'Theo dõi hoạt động trên hệ thống và ẩn danh dữ liệu.'],
-  'saas-suite': ['SaaS Suite', 'Gói dịch vụ, giám sát SLA, sao lưu, phiên bản mô hình AI và thông báo hệ thống.'],
+  'system-ops': ['Vận hành hệ thống', 'Giám sát SLA, sao lưu mã hóa, phiên bản mô hình AI và thông báo toàn viện.'],
   'ai-config': ['Huấn luyện & Chatbot AI', 'Thống kê ca AI đúng/sai, kích hoạt học lại và cấu hình trợ lý AI.'],
 };
 
+const normalizeAdminTab = (tab) => (tab === 'saas-suite' ? 'system-ops' : tab);
+
 const AdminBackofficeScreen = ({ navigation, route }) => {
-  const paramTab = route?.params?.tab;
+  const paramTab = normalizeAdminTab(route?.params?.tab);
   const [activeTab, setActiveTab] = useState(ADMIN_TABS.includes(paramTab) ? paramTab : 'metrics');
+  const [usersRoleFilter, setUsersRoleFilter] = useState('all');
+  const [authorized, setAuthorized] = useState(null);
+
+  useEffect(() => {
+    let mounted = true;
+    get('/auth/me')
+      .then((res) => {
+        if (!mounted) return;
+        const role = res?.user?.role;
+        if (role === 'admin' || role === 'system_admin') {
+          setAuthorized(true);
+        } else {
+          setAuthorized(false);
+          navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
+        }
+      })
+      .catch((err) => {
+        if (!mounted) return;
+        if (isRateLimitError(err)) return;
+        setAuthorized(false);
+        navigation.reset({ index: 0, routes: [{ name: portalLoginRoute() }] });
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [navigation]);
 
   // Bấm mục trong menu chung → params đổi → đổi view
   useEffect(() => {
@@ -47,7 +75,10 @@ const AdminBackofficeScreen = ({ navigation, route }) => {
   }, [paramTab]);
 
   // Lối tắt từ Dashboard sang mục khác: giữ URL khớp mục đang xem
-  const selectTab = (tab) => {
+  const selectTab = (tab, opts = {}) => {
+    if (tab === 'users' && opts?.roleFilter !== undefined) {
+      setUsersRoleFilter(opts.roleFilter);
+    }
     setActiveTab(tab);
     navigation.setParams({ tab });
   };
@@ -61,6 +92,17 @@ const AdminBackofficeScreen = ({ navigation, route }) => {
     return (
       <View style={styles.nativeContainer}>
         <Text style={styles.nativeText}>Bảng điều khiển Admin Console chỉ được tối ưu hóa cho giao diện Web.</Text>
+      </View>
+    );
+  }
+
+  if (authorized !== true) {
+    return (
+      <View style={styles.nativeContainer}>
+        <ActivityIndicator size="large" color="#10B981" />
+        <Text style={[styles.nativeText, { marginTop: 12, fontWeight: '500' }]}>
+          {authorized === false ? 'Không có quyền truy cập trang Quản trị hệ thống.' : 'Đang xác thực quyền Quản trị hệ thống...'}
+        </Text>
       </View>
     );
   }
@@ -88,11 +130,10 @@ const AdminBackofficeScreen = ({ navigation, route }) => {
             />
           </View>
           {safeTab === 'metrics' && <AdminMetricsView onSelectTab={selectTab} />}
-          {safeTab === 'users' && <AdminUsersView />}
-          {safeTab === 'hospitals' && <AdminHospitalsView />}
+          {safeTab === 'users' && <AdminUsersView initialRoleFilter={usersRoleFilter} />}
           {safeTab === 'datasets' && <AdminDatasetsView />}
           {safeTab === 'audit-logs' && <AdminAuditLogsView />}
-          {safeTab === 'saas-suite' && <AdminSaaSSuiteView />}
+          {safeTab === 'system-ops' && <SystemOpsView />}
           {safeTab === 'ai-config' && <AdminAIConfigView />}
         </PageContainer>
       </ScrollView>

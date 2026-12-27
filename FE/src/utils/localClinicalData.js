@@ -7,7 +7,7 @@ import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // Khóa lưu trên máy có dữ liệu bệnh nhân: bản nháp form bệnh án, bản nháp phiếu khám điều dưỡng, thông tin người dùng
-export const LOCAL_CLINICAL_KEY_PREFIXES = ['@neuroscan_medical_record_form', 'emr_detail_'];
+export const LOCAL_CLINICAL_KEY_PREFIXES = ['@neuroscan_medical_record_form', 'emr_detail_', '@neuroscan_doc_vault', 'queue_ticket_hospital_'];
 export const LOCAL_CLINICAL_KEYS = ['user'];
 export const isLocalClinicalKey = (k) => LOCAL_CLINICAL_KEYS.includes(k) || LOCAL_CLINICAL_KEY_PREFIXES.some((p) => String(k).startsWith(p));
 

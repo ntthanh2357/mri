@@ -5,6 +5,7 @@ import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageHeader, { HeaderAction } from '../components/layout/PageHeader';
 import PageContainer from '../components/layout/PageContainer';
 import Colors from '../constants/colors';
+import { isFeatureEnabled } from '../constants/featureScope';
 import { formatCurrency } from '../utils/format';
 import { usePatientInvoices } from '../controllers/usePatientInvoices';
 
@@ -15,12 +16,13 @@ const fmtDate = (d) => (d ? new Date(d).toLocaleDateString('vi-VN') : '');
 const fmtTime = (d) => (d ? new Date(d).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric' }) : '');
 const STATUS = {
   'chờ thanh toán': { label: 'Chờ thanh toán', bg: Colors.warningBg, fg: Colors.warningText, icon: 'clock' },
+  'thanh toán một phần': { label: 'Thanh toán một phần', bg: '#FFF7ED', fg: '#C2410C', icon: 'clock' },
   'đang xử lý': { label: 'Đang xử lý', bg: Colors.infoBg, fg: Colors.infoText, icon: 'loader' },
   'đã thanh toán': { label: 'Đã thanh toán', bg: Colors.successBg, fg: Colors.successText, icon: 'check-circle' },
   'hoàn trả': { label: 'Đã hoàn tiền', bg: Colors.infoBg, fg: Colors.infoText, icon: 'rotate-ccw' },
   'hủy': { label: 'Đã hủy', bg: Colors.background, fg: Colors.slateMuted, icon: 'x-circle' },
 };
-const METHOD = { 'tiền mặt': 'tiền mặt', 'chuyển khoản': 'chuyển khoản', vietqr: 'VietQR' };
+const METHOD = { 'tiền mặt': 'tiền mặt', 'chuyển khoản': 'chuyển khoản', vietqr: 'VietQR', 'BHYT chi trả': 'BHYT chi trả' };
 
 const Money = ({ label, value, strong, tone }) => (
   <View style={styles.money}>
@@ -33,6 +35,9 @@ const InvoiceCard = ({ inv }) => {
   const [open, setOpen] = useState(false);
   const st = STATUS[inv.status] || STATUS['chờ thanh toán'];
   const title = inv.visitReason ? `Lượt khám: ${inv.visitReason}` : 'Hóa đơn viện phí';
+  const isPartial = inv.status === 'thanh toán một phần';
+  const remaining = inv.remainingAmount ?? Math.max(0, (inv.patientAmount || 0) - (inv.paidAmount || 0));
+  const showBhyt = isFeatureEnabled('bhyt') || (inv.insuranceAmount || 0) > 0 || Boolean(inv.bhyt?.cardLast4);
   return (
     <View style={styles.card}>
       <View style={styles.head}>
@@ -48,12 +53,23 @@ const InvoiceCard = ({ inv }) => {
 
       <View style={styles.moneys}>
         <Money label="Tổng chi phí" value={inv.totalAmount} />
-        <Money label={inv.bhyt?.coverageRate ? `BHYT chi trả (${inv.bhyt.coverageRate}%)` : 'BHYT chi trả'} value={inv.insuranceAmount} tone={inv.insuranceAmount > 0 ? 'ok' : null} />
-        <Money label={inv.status === 'đã thanh toán' ? 'Bạn đã trả' : 'Bạn cần trả'} value={inv.patientAmount} strong />
+        {showBhyt ? (
+          <Money label={inv.bhyt?.coverageRate ? `BHYT chi trả (${inv.bhyt.coverageRate}%)` : 'BHYT chi trả'} value={inv.insuranceAmount} tone={inv.insuranceAmount > 0 ? 'ok' : null} />
+        ) : null}
+        {isPartial ? (
+          <>
+            <Money label="Đã trả" value={inv.paidAmount || 0} tone="ok" />
+            <Money label="Còn cần trả" value={remaining} strong />
+          </>
+        ) : (
+          <Money label={['đã thanh toán', 'đang xử lý'].includes(inv.status) ? 'Bạn đã trả' : 'Bạn cần trả'} value={inv.patientAmount} strong />
+        )}
       </View>
       {inv.bhyt?.cardLast4 ? <Text style={styles.note}>Thẻ BHYT đuôi {inv.bhyt.cardLast4}.</Text> : null}
       {inv.status === 'đã thanh toán' && inv.paidAt ? (
         <Text style={styles.note}>Đã thanh toán lúc {fmtTime(inv.paidAt)}{METHOD[inv.paymentMethod] ? ` bằng ${METHOD[inv.paymentMethod]}` : ''}.</Text>
+      ) : isPartial ? (
+        <Text style={styles.note}>Đã thu trước {formatCurrency(inv.paidAmount || 0)}. Vui lòng thanh toán phần còn lại ({formatCurrency(remaining)}) tại quầy thu ngân.</Text>
       ) : inv.status === 'chờ thanh toán' ? (
         <Text style={styles.note}>Vui lòng thanh toán tại quầy thu ngân của bệnh viện.</Text>
       ) : null}
@@ -75,7 +91,7 @@ const InvoiceCard = ({ inv }) => {
                 <Text style={styles.itemName}>{it.description}</Text>
                 <Text style={styles.meta}>
                   {it.quantity > 1 ? `${it.quantity}${it.unit ? ` ${it.unit}` : ''} × ${formatCurrency(it.unitPrice)}. ` : ''}
-                  {it.covered ? `BHYT trả ${formatCurrency(it.insuranceAmount)}, bạn trả ${formatCurrency(it.patientAmount)}` : 'Không thuộc BHYT'}
+                  {showBhyt ? (it.covered ? `BHYT trả ${formatCurrency(it.insuranceAmount)}, bạn trả ${formatCurrency(it.patientAmount)}` : 'Không thuộc BHYT') : null}
                 </Text>
               </View>
               <Text style={styles.itemAmount}>{formatCurrency(it.amount)}</Text>
@@ -128,7 +144,7 @@ const MyInvoicesScreen = ({ navigation }) => {
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="MyInvoices">
       <View style={styles.container}>
-        <PageHeader bar title="Hóa đơn viện phí" subtitle="Chi phí từng lượt khám, phần BHYT chi trả và phần bạn trả."
+        <PageHeader bar title="Hóa đơn viện phí" subtitle={isFeatureEnabled('bhyt') ? 'Chi phí từng lượt khám, phần BHYT chi trả và phần bạn trả.' : 'Chi phí từng lượt khám và số tiền bạn cần thanh toán.'}
           actions={<HeaderAction icon="refresh-cw" label="Tải lại" onPress={reload} />} />
         <ScrollView>
           <PageContainer width="reading" style={styles.page}>{body}</PageContainer>

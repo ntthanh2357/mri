@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, ActivityIndicator, Pressable, StyleSheet, useWindowDimensions } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import ResponsiveLayout from '../components/ResponsiveLayout';
@@ -13,6 +13,7 @@ const RANGES = [
   { label: 'BMI', value: '18,5 – 22,9 (người châu Á)' },
 ];
 import Colors from '../constants/colors';
+import { isFeatureEnabled } from '../constants/featureScope';
 import { useMyHealth } from '../controllers/useMyHealth';
 import IdentityForm from '../components/patient/IdentityForm';
 import ReminderTimesCard from '../components/patient/ReminderTimesCard';
@@ -21,7 +22,19 @@ import VitalsChart from '../components/patient/VitalsChart';
 
 const TABS = ['vitals', 'labs', 'prescriptions', 'profile'];
 const LAB_CATEGORY = { HOA_SINH: 'Hóa sinh máu', HUYET_HOC: 'Huyết học' };
+const LAB_DONE_STATUSES = ['VERIFIED', 'COMPLETED'];
 const fmtDate = (d) => (d ? new Date(d).toLocaleDateString('vi-VN') : '—');
+const formatBpText = (bp) =>
+  bp && bp.systolic != null && bp.diastolic != null ? `${bp.systolic}/${bp.diastolic}` : null;
+const formatVitalSummary = (v) => {
+  const bpText = formatBpText(v?.blood_pressure);
+  return [
+    bpText ? `Huyết áp ${bpText} mmHg` : null,
+    v?.pulse != null ? `mạch ${v.pulse}` : null,
+    v?.spo2 != null ? `SpO₂ ${v.spo2}%` : null,
+    typeof v?.temperature === 'number' ? `thân nhiệt ${v.temperature} °C` : null,
+  ].filter(Boolean).join(', ') || 'Đã ghi nhận chỉ số';
+};
 
 // Lệch mức thường gặp: màu cam + chữ (không đỏ — trang bệnh nhân giữ giọng bình tĩnh)
 const StatusPill = ({ status }) => {
@@ -82,15 +95,16 @@ const VitalsTab = ({ state, onRetry }) => {
   const history = [...state.items].reverse(); // BE trả cũ → mới
   const latest = history[0];
   const bp = latest.blood_pressure;
+  const bpText = formatBpText(bp);
   return (
     <View style={styles.stack}>
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Lần đo gần nhất</Text>
         <Text style={styles.cardSub}>Ngày {fmtDate(latest.recorded_at)}</Text>
         <View style={styles.metrics}>
-          <Metric label="Huyết áp" value={bp ? `${bp.systolic}/${bp.diastolic}` : '—'} unit="mmHg" status={bpStatus(bp)} />
-          <Metric label="Mạch" value={latest.pulse ?? '—'} unit="lần/phút" status={pulseStatus(latest.pulse)} />
-          <Metric label="SpO₂" value={latest.spo2 ?? '—'} unit="%" status={spo2Status(latest.spo2)} />
+          <Metric label="Huyết áp" value={bpText || '—'} unit={bpText ? 'mmHg' : undefined} status={bpText ? bpStatus(bp) : null} />
+          <Metric label="Mạch" value={latest.pulse ?? '—'} unit={latest.pulse != null ? 'lần/phút' : undefined} status={pulseStatus(latest.pulse)} />
+          <Metric label="SpO₂" value={latest.spo2 ?? '—'} unit={latest.spo2 != null ? '%' : undefined} status={spo2Status(latest.spo2)} />
           {typeof latest.temperature === 'number' ? <Metric label="Thân nhiệt" value={latest.temperature} unit="°C" status={temperatureStatus(latest.temperature)} /> : null}
           {latest.weight ? <Metric label="Cân nặng" value={latest.weight} unit="kg" /> : null}
           {latest.bmi ? <Metric label="BMI" value={Number(latest.bmi).toFixed(1)} /> : null}
@@ -105,9 +119,7 @@ const VitalsTab = ({ state, onRetry }) => {
           {history.slice(1).map((v) => (
             <View key={v._id} style={styles.historyRow}>
               <Text style={styles.historyDate}>{fmtDate(v.recorded_at)}</Text>
-              <Text style={styles.historyText}>
-                Huyết áp {v.blood_pressure?.systolic}/{v.blood_pressure?.diastolic}, mạch {v.pulse}, SpO₂ {v.spo2}%{typeof v.temperature === 'number' ? `, thân nhiệt ${v.temperature} °C` : ''}
-              </Text>
+              <Text style={styles.historyText}>{formatVitalSummary(v)}</Text>
             </View>
           ))}
         </View>
@@ -130,33 +142,52 @@ const LabsTab = ({ state, onRetry }) => {
   return (
     <View style={styles.stack}>
       {state.items.map((o) => {
-        const done = o.status === 'COMPLETED';
+        const isVerified = LAB_DONE_STATUSES.includes(o.status);
+        const hasResults = (o.results || []).length > 0 && isVerified;
         const abnormal = (o.results || []).filter((r) => r.is_abnormal).length;
+        const resultDate = o.verified_at || o.resulted_at;
+        const pillStyle = isVerified ? styles.pillOk : o.status === 'REJECTED' ? styles.pillWarn : styles.pillInfo;
+        const pillColor = isVerified ? Colors.successText : o.status === 'REJECTED' ? Colors.warningText : Colors.infoText;
+        const pillIcon = isVerified ? 'check-circle' : o.status === 'REJECTED' ? 'alert-circle' : 'clock';
+        const pillLabel = isVerified
+          ? 'Đã có kết quả'
+          : o.status === 'RESULTED'
+            ? 'Chờ BS duyệt kết quả'
+            : o.status === 'REJECTED'
+              ? 'Mẫu cần lấy lại'
+              : 'Đang chờ kết quả';
         return (
           <View key={o._id} style={styles.card}>
             <View style={styles.cardHead}>
               <View style={styles.grow}>
                 <Text style={styles.cardTitle}>{LAB_CATEGORY[o.category] || 'Xét nghiệm'}</Text>
-                <Text style={styles.cardSub}>Chỉ định ngày {fmtDate(o.ordered_at)}{done ? `, có kết quả ngày ${fmtDate(o.resulted_at)}` : ''}</Text>
+                <Text style={styles.cardSub}>Chỉ định ngày {fmtDate(o.ordered_at)}{hasResults && resultDate ? `, có kết quả ngày ${fmtDate(resultDate)}` : ''}</Text>
               </View>
-              <View style={[styles.pill, done ? styles.pillOk : styles.pillInfo]}>
-                <Feather name={done ? 'check-circle' : 'clock'} size={13} color={done ? Colors.successText : Colors.infoText} />
-                <Text style={[styles.pillText, { color: done ? Colors.successText : Colors.infoText }]}>{done ? 'Đã có kết quả' : 'Đang chờ kết quả'}</Text>
+              <View style={[styles.pill, pillStyle]}>
+                <Feather name={pillIcon} size={13} color={pillColor} />
+                <Text style={[styles.pillText, { color: pillColor }]}>{pillLabel}</Text>
               </View>
             </View>
-            {done ? (
+            {o.status === 'RESULTED' ? (
+              <Text style={styles.summary}>
+                Phòng xét nghiệm đã có kết quả, đang chờ bác sĩ điều trị ký duyệt chính thức trước khi hiển thị chi tiết.
+              </Text>
+            ) : null}
+            {hasResults ? (
               <>
                 <Text style={styles.summary}>
-                  {abnormal === 0 ? 'Tất cả chỉ số nằm trong khoảng tham chiếu.' : `${abnormal} chỉ số nằm ngoài khoảng tham chiếu, bác sĩ sẽ giải thích khi tái khám.`}
+                  {abnormal === 0
+                    ? 'Tất cả chỉ số nằm trong khoảng tham chiếu.'
+                    : `${abnormal} chỉ số nằm ngoài khoảng tham chiếu, bác sĩ sẽ giải thích khi tái khám.`}
                 </Text>
-                {(o.results || []).map((r) => (
-                  <View key={r.biomarker_code} style={styles.resultRow}>
+                {(o.results || []).map((r, rIdx) => (
+                  <View key={`${r.biomarker_code || r.biomarker_name}-${rIdx}`} style={styles.resultRow}>
                     <View style={styles.grow}>
                       <Text style={styles.resultName}>{r.biomarker_name}</Text>
-                      {r.reference_range_display ? <Text style={styles.resultRef}>Tham chiếu: {r.reference_range_display} {r.unit !== 'N/A' ? r.unit : ''}</Text> : null}
+                      {r.reference_range_display ? <Text style={styles.resultRef}>Tham chiếu: {r.reference_range_display} {r.unit && r.unit !== 'N/A' ? r.unit : ''}</Text> : null}
                     </View>
                     <View style={styles.resultRight}>
-                      <Text style={styles.resultValue}>{r.value_result} <Text style={styles.metricUnit}>{r.unit !== 'N/A' ? r.unit : ''}</Text></Text>
+                      <Text style={styles.resultValue}>{r.value_result} <Text style={styles.metricUnit}>{r.unit && r.unit !== 'N/A' ? r.unit : ''}</Text></Text>
                       <StatusPill status={labResultFlag(r)} />
                     </View>
                   </View>
@@ -205,12 +236,17 @@ const PrescriptionsTab = ({ state, onRetry }) => {
 const MyHealthScreen = ({ navigation, route }) => {
   const initial = TABS.includes(route?.params?.tab) ? route.params.tab : 'vitals';
   const [tab, setTab] = useState(initial);
+  useEffect(() => {
+    if (TABS.includes(route?.params?.tab)) {
+      setTab(route.params.tab);
+    }
+  }, [route?.params?.tab]);
   const { vitals, labs, prescriptions, reload, identity, reloadIdentity, saveIdentity } = useMyHealth();
   const reloadAll = () => { reload(); reloadIdentity(); };
   const { width } = useWindowDimensions();
   const isWide = width > 1100;
   const lastVital = vitals.items.length ? vitals.items[vitals.items.length - 1] : null;
-  const pendingLabs = labs.items.filter((o) => o.status !== 'COMPLETED').length;
+  const pendingLabs = labs.items.filter((o) => !LAB_DONE_STATUSES.includes(o.status) && o.status !== 'REJECTED').length;
 
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="MyHealth">
@@ -234,7 +270,7 @@ const MyHealthScreen = ({ navigation, route }) => {
             { key: 'vitals', label: 'Sinh hiệu', icon: HeartPulse },
             { key: 'labs', label: 'Xét nghiệm', icon: FlaskConical, count: labs.items.length },
             { key: 'prescriptions', label: 'Đơn thuốc', icon: Pill, count: prescriptions.items.length },
-            { key: 'profile', label: 'Hồ sơ & BHYT', icon: IdCard },
+            { key: 'profile', label: isFeatureEnabled('bhyt') ? 'Hồ sơ & BHYT' : 'Hồ sơ cá nhân', icon: IdCard },
           ]}
           value={tab}
           onChange={setTab}

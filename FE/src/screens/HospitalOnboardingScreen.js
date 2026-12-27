@@ -1,16 +1,27 @@
 import React, { useState, useEffect } from 'react';
 import {
-  StyleSheet, View, Text, ScrollView, TextInput,
-  TouchableOpacity, SafeAreaView, ActivityIndicator, Platform, Alert, Modal,
+  StyleSheet,
+  View,
+  Text,
+  ScrollView,
+  TextInput,
+  TouchableOpacity,
+  ActivityIndicator,
+  Platform,
+  Alert,
+  Modal,
+  Linking,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { get, put, post, postFormData } from '../services/api.service';
+import Config from '../constants/config';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import PageHeader from '../components/layout/PageHeader';
 import { StaffBanner, RECEPTION_IMAGES, BannerStats, PillTabs } from '../components/reception/ReceptionUI';
 import PageContainer from '../components/layout/PageContainer';
 import * as DocumentPicker from 'expo-document-picker';
 import Colors from '../constants/colors';
-import { FileText, Upload, CheckCircle2, Clock } from 'lucide-react';
+import { FileText, Upload, CheckCircle2 } from 'lucide-react';
 
 const FIELD = (label, key, opts = {}) => ({ label, key, ...opts });
 
@@ -21,13 +32,6 @@ const SECTIONS = [
       FIELD('Tên bệnh viện (đầy đủ)', 'name', { required: true }),
       FIELD('Tên viết tắt (nếu có)', 'nameShort'),
       FIELD('Mã số thuế', 'taxCode', { required: true, keyboard: 'numeric' }),
-    ],
-  },
-  {
-    title: 'Thông tin đăng nhập hệ thống',
-    note: 'Email này sẽ trở thành tên đăng nhập chính thức sau khi được xác thực.',
-    fields: [
-      FIELD('Email đăng nhập chính thức', 'loginEmail', { required: true, keyboard: 'email-address' }),
     ],
   },
   {
@@ -66,6 +70,7 @@ export default function HospitalOnboardingScreen({ navigation }) {
   const [hospital, setHospital] = useState(null);
   const [form, setForm] = useState({});
   const [licenseFile, setLicenseFile] = useState(null);
+  const [licenseViewUrl, setLicenseViewUrl] = useState(null);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -81,11 +86,11 @@ export default function HospitalOnboardingScreen({ navigation }) {
         setHospital(h);
         if (h) {
           setLicenseFile(h.licenseFile || null);
+          setLicenseViewUrl(h.licenseViewUrl || h.licenseFile || null);
           setForm({
             name: h.name || '',
             nameShort: h.nameShort || '',
             taxCode: h.taxCode || '',
-            loginEmail: h.loginEmail || '',
             addressStreet: h.address?.street || '',
             addressWard: h.address?.ward || '',
             addressDistrict: h.address?.district || '',
@@ -139,6 +144,7 @@ export default function HospitalOnboardingScreen({ navigation }) {
 
         const uploadRes = await postFormData('/api/v1/hospital/onboarding/license', formData);
         setLicenseFile(uploadRes.licenseFile);
+        setLicenseViewUrl(uploadRes.licenseViewUrl || uploadRes.licenseFile || null);
       }
     } catch (err) {
       setError(err?.message || 'Tải lên Giấy phép hoạt động thất bại.');
@@ -177,17 +183,10 @@ export default function HospitalOnboardingScreen({ navigation }) {
   const handleSubmit = async () => {
     setError('');
 
-    // Check license file
-    if (!licenseFile) {
-      setError('Vui lòng tải lên Giấy phép hoạt động (ảnh hoặc file PDF).');
-      return;
-    }
-
     // Required fields check
     const requiredFields = [
       { key: 'name', label: 'Tên bệnh viện (đầy đủ)' },
       { key: 'taxCode', label: 'Mã số thuế' },
-      { key: 'loginEmail', label: 'Email đăng nhập chính thức' },
       { key: 'addressStreet', label: 'Số nhà, đường' },
       { key: 'addressWard', label: 'Phường/Xã' },
       { key: 'addressDistrict', label: 'Quận/Huyện' },
@@ -223,10 +222,6 @@ export default function HospitalOnboardingScreen({ navigation }) {
     }
 
     // 3. Email validations
-    if (!validateEmail(form.loginEmail)) {
-      setError('Email đăng nhập chính thức không đúng định dạng.');
-      return;
-    }
     if (!validateEmail(form.contactEmail)) {
       setError('Email liên hệ không đúng định dạng.');
       return;
@@ -237,16 +232,6 @@ export default function HospitalOnboardingScreen({ navigation }) {
     }
     if (!validateEmail(form.itEmail)) {
       setError('Email IT không đúng định dạng.');
-      return;
-    }
-
-    // Email overlap checks
-    if (form.loginEmail.toLowerCase() === form.contactEmail.toLowerCase()) {
-      setError('Email đăng nhập chính thức không được trùng với Email liên hệ chung.');
-      return;
-    }
-    if (form.loginEmail.toLowerCase() === form.itEmail.toLowerCase()) {
-      setError('Email đăng nhập chính thức không được trùng với Email IT phụ trách.');
       return;
     }
 
@@ -305,41 +290,28 @@ export default function HospitalOnboardingScreen({ navigation }) {
                 tone="ocean"
                 eyebrow="Hồ sơ bệnh viện"
                 title="Thông tin bệnh viện"
-                subtitle={hospital?.status === 'provisioned'
-            ? 'Điền đầy đủ để hoàn tất đăng ký tài khoản bệnh viện.'
-            : 'Thông tin pháp lý, liên hệ và giấy phép hoạt động của bệnh viện.'}
+                subtitle="Quản lý hồ sơ pháp lý, địa chỉ liên hệ và giấy phép hoạt động của bệnh viện."
               >
               </StaffBanner>
             </View>
           {/* Status Banner */}
-          {(hospital?.status === 'submitted' || hospital?.status === 'active' || success) && (
-            <View style={[
-              styles.statusBanner,
-              hospital?.status === 'active' ? styles.statusBannerActive : styles.statusBannerPending
-            ]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                {hospital?.status === 'active' ? <CheckCircle2 size={18} color="#059669" /> : <Clock size={18} color="#D97706" />}
-                <Text style={[
-                  styles.statusBannerTitle,
-                  hospital?.status === 'active' ? styles.statusBannerTitleActive : styles.statusBannerTitlePending,
-                  { marginBottom: 0 }
-                ]}>
-                  {hospital?.status === 'active' ? 'Tài khoản đã hoạt động' : 'Hồ sơ đang chờ phê duyệt'}
-                </Text>
-              </View>
-              <Text style={styles.statusBannerText}>
-                {hospital?.status === 'active'
-                  ? 'Thông tin bệnh viện đã được xác thực chính thức. Bạn vẫn có thể cập nhật thông tin khi cần thiết.'
-                  : 'Thông tin của bệnh viện đã được gửi lên hệ thống và đang chờ Admin duyệt. Bạn vẫn có thể chỉnh sửa và cập nhật lại.'}
+          <View style={[styles.statusBanner, styles.statusBannerActive]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+              <CheckCircle2 size={18} color="#059669" />
+              <Text style={[styles.statusBannerTitle, styles.statusBannerTitleActive, { marginBottom: 0 }]}>
+                Hồ sơ bệnh viện đang hoạt động
               </Text>
             </View>
-          )}
+            <Text style={styles.statusBannerText}>
+              Ban Giám đốc có thể cập nhật thông tin pháp lý, người đại diện và giấy phép hoạt động của bệnh viện bất kỳ lúc nào.
+            </Text>
+          </View>
 
-          {/* Hospital name (read-only from system) */}
+          {/* Hospital name & code */}
           <View style={styles.infoBox}>
-            <Text style={styles.infoLabel}>Bệnh viện</Text>
+            <Text style={styles.infoLabel}>Cơ sở y tế</Text>
             <Text style={styles.infoValue}>{hospital?.name || '—'}</Text>
-            <Text style={styles.infoLabel} numberOfLines={1}>Mã tài khoản tạm: {hospital?.code || '—'}</Text>
+            <Text style={styles.infoLabel} numberOfLines={1}>Mã cơ sở: {hospital?.code || '—'}</Text>
           </View>
 
           {SECTIONS.map((section) => (
@@ -376,7 +348,25 @@ export default function HospitalOnboardingScreen({ navigation }) {
                 <Text style={styles.uploadedFileName} numberOfLines={1}>
                   {licenseFile.split('?')[0].split('/').pop() || 'Giấy phép hoạt động'}
                 </Text>
-                <TouchableOpacity onPress={() => setLicenseFile(null)} style={styles.removeFileBtn}>
+                {(licenseViewUrl || licenseFile) ? (
+                  <TouchableOpacity
+                    onPress={() => {
+                      const raw = String(licenseViewUrl || licenseFile || '');
+                      const resolvedUrl = raw.startsWith('http') ? raw : `${Config.API_URL}${raw}`;
+                      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+                        window.open(resolvedUrl, '_blank', 'noopener,noreferrer');
+                      } else {
+                        Linking.openURL(resolvedUrl).catch(() =>
+                          Alert.alert('Không mở được tệp', 'Vui lòng thử mở giấy phép trên trình duyệt Web.')
+                        );
+                      }
+                    }}
+                    style={[styles.removeFileBtn, { backgroundColor: '#EFF6FF', borderColor: '#BFDBFE', borderWidth: 1, marginRight: 6 }]}
+                  >
+                    <Text style={[styles.removeFileText, { color: '#1D4ED8' }]}>Xem giấy phép</Text>
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity onPress={() => { setLicenseFile(null); setLicenseViewUrl(null); }} style={styles.removeFileBtn}>
                   <Text style={styles.removeFileText}>Xóa</Text>
                 </TouchableOpacity>
               </View>
@@ -406,11 +396,7 @@ export default function HospitalOnboardingScreen({ navigation }) {
           >
             {submitting
               ? <ActivityIndicator color="#fff" size="small" />
-              : <Text style={styles.submitBtnText}>
-                  {hospital?.status === 'submitted' || hospital?.status === 'active'
-                    ? 'Cập nhật thông tin bệnh viện'
-                    : 'Gửi thông tin xác thực'}
-                </Text>
+              : <Text style={styles.submitBtnText}>Lưu thông tin bệnh viện</Text>
             }
           </TouchableOpacity>
 
@@ -418,16 +404,16 @@ export default function HospitalOnboardingScreen({ navigation }) {
           </PageContainer>
         </ScrollView>
 
-        {/* Success Redirect Modal */}
+        {/* Success Modal */}
         <Modal visible={showSuccessModal} transparent animationType="fade">
           <View style={styles.modalOverlay}>
             <View style={styles.successCard}>
               <View style={[styles.successIconCircle, { backgroundColor: Colors.brandGreenSoft }]}>
                 <CheckCircle2 size={36} color="#059669" />
               </View>
-              <Text style={styles.successModalTitle}>Gửi hồ sơ thành công!</Text>
+              <Text style={styles.successModalTitle}>Cập nhật hồ sơ thành công!</Text>
               <Text style={styles.successModalMessage}>
-                Thông tin đăng ký của bệnh viện đã được ghi nhận và đang chờ ban quản trị hệ thống phê duyệt chính thức. Bạn hiện có thể truy cập ngay vào Dashboard quản trị phòng khám.
+                Hồ sơ thông tin bệnh viện đã được lưu cập nhật và đồng bộ trên toàn bộ phiếu in, báo cáo và hệ thống.
               </Text>
               <TouchableOpacity
                 style={styles.successBtn}

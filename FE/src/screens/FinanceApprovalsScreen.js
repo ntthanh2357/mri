@@ -18,6 +18,7 @@ const ADMIN_THRESHOLD = 50_000_000;
 const FinanceApprovalsScreen = ({ navigation }) => {
   const { dialog, notify } = useAppDialog();
   const [me, setMe] = useState(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [tab, setTab] = useState('refunds');
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
@@ -39,6 +40,7 @@ const FinanceApprovalsScreen = ({ navigation }) => {
 
   const isAdmin = me?.role === 'hospital_admin';
   const isPharmacist = me?.role === 'pharmacist';
+  const canAccessFinance = ['hospital_admin', 'receptionist', 'pharmacist'].includes(me?.role);
   const canResolveStuck = isAdmin || isPharmacist;
   const myId = String(me?._id || me?.id || '');
 
@@ -81,14 +83,14 @@ const FinanceApprovalsScreen = ({ navigation }) => {
     get('/auth/me').then((res) => {
       setMe(res?.user || null);
       if (res?.user?.role === 'pharmacist') setTab('stuck');
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => setAuthChecked(true));
   }, []);
 
   useFocusEffect(useCallback(() => {
-    if (!me) return;
+    if (!me || !canAccessFinance) return;
     if (!isPharmacist) loadRefunds();
     loadStuck();
-  }, [me, isPharmacist, loadRefunds, loadStuck]));
+  }, [me, canAccessFinance, isPharmacist, loadRefunds, loadStuck]));
 
   useEffect(() => {
     if (isAdmin) loadAdminData();
@@ -104,7 +106,10 @@ const FinanceApprovalsScreen = ({ navigation }) => {
       if (res?.debugOtp) setOtp(res.debugOtp);
     } catch (err) {
       // 429: mã gửi trước đó còn dùng được, vẫn cho nhập
-      if (err.status !== 429) notify('Không gửi được mã', err.message || 'Vui lòng thử lại.', 'error');
+      if (err.status !== 429) {
+        setStepUpFor(null);
+        notify('Không gửi được mã', err.message || 'Vui lòng thử lại.', 'error');
+      }
     }
   };
 
@@ -113,13 +118,13 @@ const FinanceApprovalsScreen = ({ navigation }) => {
     try {
       const res = await post(`/api/v1/invoices/${invoice._id}/refund/approve`, {});
       notify('Đã duyệt hoàn tiền', `Đã hoàn ${money(res?.data?.refundedAmount)} cho bệnh nhân.`, 'success');
-      await loadRefunds();
+      await Promise.all([loadRefunds(), loadStuck()]);
     } catch (err) {
       if (err.code === 'STEP_UP_REQUIRED') {
         await requestStepUp(invoice);
       } else {
         notify('Chưa duyệt được', err.message || 'Vui lòng thử lại.', 'error');
-        await loadRefunds();
+        await Promise.all([loadRefunds(), loadStuck()]);
       }
     } finally {
       setBusyId(null);
@@ -148,7 +153,7 @@ const FinanceApprovalsScreen = ({ navigation }) => {
       await post(`/api/v1/invoices/${invoice._id}/refund/reject`, { rejectReason: formText.trim() || undefined });
       notify('Đã từ chối', 'Yêu cầu hoàn tiền đã được từ chối.', 'success');
       closeForm();
-      await loadRefunds();
+      await Promise.all([loadRefunds(), loadStuck()]);
     } catch (err) {
       notify('Chưa từ chối được', err.message || 'Vui lòng thử lại.', 'error');
     } finally {
@@ -157,9 +162,14 @@ const FinanceApprovalsScreen = ({ navigation }) => {
   };
 
   const submitReview = async (invoice) => {
+    const cleanNote = formText.trim();
+    if (cleanNote.length < 10) {
+      notify('Thiếu thông tin', 'Nội dung kiểm tra khoản hoàn lớn phải có ít nhất 10 ký tự.', 'error');
+      return;
+    }
     setBusyId(invoice._id);
     try {
-      await put(`/api/v1/invoices/${invoice._id}/refund/large-review`, { note: formText.trim() });
+      await put(`/api/v1/invoices/${invoice._id}/refund/large-review`, { note: cleanNote });
       notify('Đã ghi nhận', 'Khoản hoàn đã được kiểm tra. Một Ban Giám đốc khác có thể phê duyệt.', 'success');
       closeForm();
       await loadRefunds();
@@ -171,9 +181,19 @@ const FinanceApprovalsScreen = ({ navigation }) => {
   };
 
   const submitDebt = async (visit) => {
+    const maxNum = Number(debtLimit);
+    const cleanReason = formText.trim();
+    if (!Number.isFinite(maxNum) || maxNum <= 0) {
+      notify('Số tiền không hợp lệ', 'Hạn mức bảo lãnh phải lớn hơn 0 đồng.', 'error');
+      return;
+    }
+    if (cleanReason.length < 10) {
+      notify('Thiếu lý do', 'Lý do bảo lãnh cần có ít nhất 10 ký tự.', 'error');
+      return;
+    }
     setBusyId(visit._id);
     try {
-      await post(`/api/v1/visits/${visit._id}/debt-approval`, { reason: formText.trim(), maxAmount: Number(debtLimit) });
+      await post(`/api/v1/visits/${visit._id}/debt-approval`, { reason: cleanReason, maxAmount: maxNum });
       notify('Đã bảo lãnh', 'Ca chụp được qua cổng viện phí trong 48 giờ và trong hạn mức đã duyệt.', 'success');
       closeForm();
       await loadAdminData();
@@ -204,7 +224,11 @@ const FinanceApprovalsScreen = ({ navigation }) => {
       const res = await post(`/api/v1/invoices/${invoice._id}/resolve-processing`, { action, note: formText.trim() || undefined });
       notify('Đã xử lý', res?.message || 'Đã xử lý hóa đơn.', 'success');
       closeForm();
-      await loadStuck();
+      if (isPharmacist) {
+        await loadStuck();
+      } else {
+        await Promise.all([loadStuck(), loadRefunds()]);
+      }
     } catch (err) {
       notify('Chưa xử lý được', err.message || 'Vui lòng thử lại.', 'error');
     } finally {
@@ -215,6 +239,7 @@ const FinanceApprovalsScreen = ({ navigation }) => {
   const renderStuck = (invoice) => {
     const busy = busyId === invoice._id;
     const form = activeForm?.id === invoice._id;
+    const pendingRefundApproval = invoice.refundApproval?.approvalStatus === 'pending_second_approval';
     return (
       <View key={invoice._id} style={styles.card}>
         <View style={styles.cardHead}>
@@ -223,7 +248,9 @@ const FinanceApprovalsScreen = ({ navigation }) => {
         </View>
         <Text style={styles.meta}>Tiền đã về nhưng chưa trừ được kho thuốc.</Text>
         {invoice.dispenseWarning ? <Text style={styles.warn}>{invoice.dispenseWarning}</Text> : null}
-        {canResolveStuck ? (
+        {pendingRefundApproval ? (
+          <Text style={styles.meta}>Hóa đơn đang chờ người thứ hai duyệt hoàn tiền ở mục 'Duyệt hoàn tiền'.</Text>
+        ) : canResolveStuck ? (
           form ? (
             <View style={styles.formBox}>
               <TextInput style={styles.input} placeholder="Ghi chú xử lý" placeholderTextColor={Colors.secondary} value={formText} onChangeText={setFormText} />
@@ -254,10 +281,14 @@ const FinanceApprovalsScreen = ({ navigation }) => {
   const renderRefund = (invoice) => {
     const approval = invoice.refundApproval || {};
     const review = invoice.largeRefundReview || {};
-    const amount = approval.requestedAmount || invoice.totalAmount;
+    const patientPaid = invoice.patientPayAmount ?? invoice.totalAmount;
+    const amount = Math.min(approval.requestedAmount || patientPaid, patientPaid);
     const makerId = String(approval.firstApproverId?._id || approval.firstApproverId || '');
     const isMaker = makerId === myId;
-    const needsAdmin = amount >= ADMIN_THRESHOLD;
+    const needsAdmin =
+      approval.requiredRole === 'hospital_admin' ||
+      approval.requiredRole === 'admin' ||
+      Math.max(Number(invoice.totalAmount) || 0, Number(patientPaid) || 0, Number(amount) || 0) >= ADMIN_THRESHOLD;
     const canDecide = !isMaker && (isAdmin || !needsAdmin);
     const reviewPending = review.required && !review.reviewedBy;
     const isReviewer = String(review.reviewedBy || '') === myId;
@@ -402,8 +433,8 @@ const FinanceApprovalsScreen = ({ navigation }) => {
           bar
           title="Duyệt hoàn tiền và bảo lãnh"
           subtitle="Khoản từ 10 triệu đồng cần người thứ hai duyệt, từ 50 triệu đồng cần Ban Giám đốc."
-          actions={<HeaderAction icon="refresh-cw" label="Tải lại" onPress={() => { if (!isPharmacist) loadRefunds(); loadStuck(); if (isAdmin) loadAdminData(); }} />}
-          below={(
+          actions={canAccessFinance ? <HeaderAction icon="refresh-cw" label="Tải lại" onPress={() => { if (!isPharmacist) loadRefunds(); loadStuck(); if (isAdmin) loadAdminData(); }} /> : null}
+          below={canAccessFinance ? (
             <View style={styles.tabs} accessibilityRole="tablist">
               {TABS.map((t) => (
                 <Pressable key={t.key} onPress={() => { closeForm(); setTab(t.key); }} accessibilityRole="tab" accessibilityState={{ selected: tab === t.key }}
@@ -412,23 +443,37 @@ const FinanceApprovalsScreen = ({ navigation }) => {
                 </Pressable>
               ))}
             </View>
-          )}
+          ) : null}
         />
         <ScrollView>
           <PageContainer style={styles.page}>
-            {tab === 'refunds' ? (
-              loading ? <ActivityIndicator color={Colors.brandGreen} />
-                : refunds.length === 0 ? <Text style={styles.empty}>Không có yêu cầu hoàn tiền nào đang chờ duyệt.</Text>
-                  : refunds.map(renderRefund)
-            ) : null}
-            {tab === 'stuck' ? (
-              stuck.length === 0 ? <Text style={styles.empty}>Không có hóa đơn nào bị kẹt.</Text> : stuck.map(renderStuck)
-            ) : null}
-            {tab === 'debt' ? (
-              candidates.length === 0 ? <Text style={styles.empty}>Không có ca chụp nào đang bị chặn vì chưa thanh toán.</Text>
-                : candidates.map(renderDebt)
-            ) : null}
-            {tab === 'policy' ? renderPolicy() : null}
+            {!authChecked ? <ActivityIndicator color={Colors.brandGreen} /> : !canAccessFinance ? (
+              <View style={styles.card}>
+                <Text style={styles.title}>Không có quyền truy cập</Text>
+                <Text style={styles.meta}>Trang duyệt hoàn tiền và bảo lãnh chỉ dành cho Lễ tân, Dược sĩ hoặc Ban Giám đốc bệnh viện.</Text>
+                <View style={styles.actions}>
+                  <Pressable style={[styles.btn, styles.btnPrimary]} onPress={() => navigation.navigate('Home')}>
+                    <Text style={styles.btnText}>Về trang chủ</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : (
+              <>
+                {tab === 'refunds' ? (
+                  loading ? <ActivityIndicator color={Colors.brandGreen} />
+                    : refunds.length === 0 ? <Text style={styles.empty}>Không có yêu cầu hoàn tiền nào đang chờ duyệt.</Text>
+                      : refunds.map(renderRefund)
+                ) : null}
+                {tab === 'stuck' ? (
+                  stuck.length === 0 ? <Text style={styles.empty}>Không có hóa đơn nào bị kẹt.</Text> : stuck.map(renderStuck)
+                ) : null}
+                {tab === 'debt' ? (
+                  candidates.length === 0 ? <Text style={styles.empty}>Không có ca chụp nào đang bị chặn vì chưa thanh toán.</Text>
+                    : candidates.map(renderDebt)
+                ) : null}
+                {tab === 'policy' ? renderPolicy() : null}
+              </>
+            )}
           </PageContainer>
         </ScrollView>
       </View>

@@ -59,6 +59,7 @@ export default function AdminDatasetsView() {
     isPublic: true,
   });
   const [formError, setFormError] = useState(null);
+  const [createLoading, setCreateLoading] = useState(false);
 
   // ── Price-update state (per dataset id) ──────────────────────────────────────
   const [priceEditId, setPriceEditId] = useState(null);
@@ -106,6 +107,7 @@ export default function AdminDatasetsView() {
       setFormError('Vui lòng nhập tên dataset.');
       return;
     }
+    setCreateLoading(true);
     try {
       await apiRequest('/admin/datasets', {
         method: 'POST',
@@ -114,14 +116,18 @@ export default function AdminDatasetsView() {
           description: formData.description,
           price: formData.priceVND,
           status: 'pending',
+          isPublic: Boolean(formData.isPublic),
         }),
       });
       // On success: refresh list and close modal
       await fetchDatasets();
+      setFormData({ name: '', description: '', priceVND: 100000, isPublic: true });
       setShowModal(null);
     } catch (err) {
       // On failure: show error in modal, keep it open
       setFormError(err.message ?? 'Tạo dataset thất bại.');
+    } finally {
+      setCreateLoading(false);
     }
   };
 
@@ -486,9 +492,10 @@ export default function AdminDatasetsView() {
                 </button>
                 <button
                   onClick={handleCreate}
-                  className="flex-1 px-4 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-indigo-700 text-white hover:opacity-90 transition-opacity"
+                  disabled={createLoading}
+                  className="flex-1 px-4 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-indigo-600 to-indigo-700 text-white hover:opacity-90 disabled:opacity-50 transition-opacity"
                 >
-                  Tạo Dataset
+                  {createLoading ? 'Đang tạo...' : 'Tạo Dataset'}
                 </button>
               </div>
             </div>

@@ -3,7 +3,12 @@ import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createEmptyMedicalRecord, MEDICAL_RECORD_STORAGE_KEY } from '../models/medicalRecord.model';
 import { get, post, put } from '../services/api.service';
-import { buildMedicalRecordPayload } from '../utils/medicalRecordPayload.js';
+import { buildMedicalRecordPayload, parseTreatmentPlanToHuongDieuTri } from '../utils/medicalRecordPayload.js';
+
+const isEditableEmrRecord = (r) =>
+  Boolean(r?._id)
+  && !['Đã ký số', 'Đã khóa'].includes(r.signStatus)
+  && !['Xuất viện', 'Đã đóng', 'Hoàn tất'].includes(r.status);
 
 // [BUG-05 FIX] Hook nhận patientId để kích hoạt server sync
 // - Nếu có patientId: load từ server EMR, save lên server + AsyncStorage (offline cache)
@@ -16,6 +21,10 @@ export const useMedicalRecordForm = (patientId = null) => {
   const serverRecordId = useRef(null);
 
   useEffect(() => {
+    let alive = true;
+    serverRecordId.current = null;
+    setFormData(createEmptyMedicalRecord());
+
     const loadData = async () => {
       setLoading(true);
       try {
@@ -23,10 +32,11 @@ export const useMedicalRecordForm = (patientId = null) => {
         if (patientId) {
           try {
             const serverRes = await get(`/emr/records?patientId=${patientId}`);
+            if (!alive) return;
             const records = serverRes?.data || [];
-            if (records.length > 0) {
-              // Lấy bệnh án mới nhất
-              const latest = records[0];
+            const latest = records.find(isEditableEmrRecord);
+            if (latest) {
+              // Chỉ gắn bản ghi còn mở để không đụng EMR_IMMUTABLE_RECORD_LOCKED khi tái khám
               serverRecordId.current = latest._id;
               // Merge dữ liệu server vào form
               setFormData((prev) => ({
@@ -42,10 +52,7 @@ export const useMedicalRecordForm = (patientId = null) => {
                   ...prev.chanDoan,
                   xacDinh: latest.diagnosis || '',
                 },
-                huongDieuTri: {
-                  ...prev.huongDieuTri,
-                  chuyenKhoa: latest.treatmentPlan || '',
-                },
+                huongDieuTri: parseTreatmentPlanToHuongDieuTri(latest.treatmentPlan, prev.huongDieuTri),
                 _serverId: latest._id,
                 updatedAt: latest.updatedAt,
               }));
@@ -53,6 +60,7 @@ export const useMedicalRecordForm = (patientId = null) => {
               return;
             }
           } catch (serverErr) {
+            if (!alive) return;
             console.warn('[useMedicalRecordForm] Không thể load từ server, dùng local cache:', serverErr.message);
           }
         }
@@ -62,16 +70,18 @@ export const useMedicalRecordForm = (patientId = null) => {
           ? `${MEDICAL_RECORD_STORAGE_KEY}_${patientId}`
           : MEDICAL_RECORD_STORAGE_KEY;
         const saved = await AsyncStorage.getItem(storageKey);
+        if (!alive) return;
         if (saved) {
           setFormData({ ...createEmptyMedicalRecord(), ...JSON.parse(saved) });
         }
       } catch (err) {
         console.error('[useMedicalRecordForm] Load error:', err);
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     };
     loadData();
+    return () => { alive = false; };
   }, [patientId]);
 
   const updateField = useCallback((section, field, value) => {
@@ -99,8 +109,20 @@ export const useMedicalRecordForm = (patientId = null) => {
           const payload = buildMedicalRecordPayload(formData, patientId);
 
           if (serverRecordId.current) {
-            // Cập nhật bệnh án hiện có
-            await put(`/emr/records/${serverRecordId.current}`, payload);
+            // Cập nhật bệnh án hiện có; nếu vừa bị khóa/ký số thì tạo bệnh án mới cho đợt này
+            try {
+              await put(`/emr/records/${serverRecordId.current}`, payload);
+            } catch (putErr) {
+              if (putErr?.code === 'EMR_IMMUTABLE_RECORD_LOCKED' || putErr?.data?.code === 'EMR_IMMUTABLE_RECORD_LOCKED') {
+                serverRecordId.current = null;
+                const res = await post('/emr/records', payload);
+                if (res?.data?._id) {
+                  serverRecordId.current = res.data._id;
+                }
+              } else {
+                throw putErr;
+              }
+            }
           } else {
             // Tạo bệnh án mới
             const res = await post('/emr/records', payload);

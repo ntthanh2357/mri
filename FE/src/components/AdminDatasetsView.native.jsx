@@ -52,7 +52,7 @@ export default function AdminDatasetsView() {
   const [showCreate, setShowCreate] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [formData, setFormData] = useState({ name: '', description: '', priceVND: '100000' });
+  const [formData, setFormData] = useState({ name: '', description: '', priceVND: '100000', isPublic: true });
   const [formError, setFormError] = useState(null);
   const [createLoading, setCreateLoading] = useState(false);
 
@@ -98,11 +98,12 @@ export default function AdminDatasetsView() {
           description: formData.description,
           price: Number(formData.priceVND) || 0,
           status: 'pending',
+          isPublic: Boolean(formData.isPublic),
         }),
       });
       await fetchDatasets();
       setShowCreate(false);
-      setFormData({ name: '', description: '', priceVND: '100000' });
+      setFormData({ name: '', description: '', priceVND: '100000', isPublic: true });
     } catch (err) {
       setFormError(err.message ?? 'Tạo dataset thất bại.');
     } finally {
@@ -300,6 +301,15 @@ export default function AdminDatasetsView() {
                 <Text style={styles.inputLabel}>Giá bán (VND)</Text>
                 <TextInput style={styles.modalInput} keyboardType="numeric" value={formData.priceVND} onChangeText={(v) => setFormData({ ...formData, priceVND: v })} />
               </View>
+              <TouchableOpacity
+                onPress={() => setFormData((p) => ({ ...p, isPublic: !p.isPublic }))}
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 }}
+              >
+                <View style={{ width: 18, height: 18, borderRadius: 4, borderWidth: 1.5, borderColor: Colors.brandNavy, backgroundColor: formData.isPublic ? Colors.brandNavy : 'transparent', alignItems: 'center', justifyContent: 'center' }}>
+                  {formData.isPublic ? <Text style={{ color: '#fff', fontSize: 11, fontWeight: '800' }}>✓</Text> : null}
+                </View>
+                <Text style={styles.inputLabel}>Dataset công khai</Text>
+              </TouchableOpacity>
               <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
                 <TouchableOpacity style={[styles.smallBtn, { flex: 1, backgroundColor: '#f1f5f9', paddingVertical: 11 }]} onPress={() => setShowCreate(false)}>
                   <Text style={[styles.smallBtnText, { color: Colors.secondary }]}>Hủy</Text>

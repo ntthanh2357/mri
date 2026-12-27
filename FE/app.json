@@ -2,21 +2,23 @@
   "expo": {
     "name": "NeuroScan AI",
     "slug": "FE",
+    "scheme": "neuroscan",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "NeuroScan AI cần quyền truy cập máy ảnh để quét mã QR chia sẻ bệnh án và chụp giấy tờ y tế.",
+        "NSPhotoLibraryUsageDescription": "NeuroScan AI cần quyền truy cập thư viện ảnh để tải lên kết quả xét nghiệm và giấy tờ khám bệnh của bạn."
+      }
     },
     "android": {
       "package": "com.hahoang594.fe",
-      "usesCleartextTraffic": true,
+      "usesCleartextTraffic": false,
       "permissions": [
         "CAMERA",
-        "READ_EXTERNAL_STORAGE",
-        "WRITE_EXTERNAL_STORAGE",
-        "RECORD_AUDIO",
         "READ_MEDIA_IMAGES"
       ],
       "adaptiveIcon": {

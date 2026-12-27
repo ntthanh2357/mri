@@ -427,4 +427,39 @@ export default StyleSheet.create({
     alignItems: 'center',
     marginVertical: 0,
   },
+  consentBlock: {
+    marginBottom: 14,
+  },
+  consentRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  consentBox: {
+    width: 18,
+    height: 18,
+    borderRadius: 4,
+    borderWidth: 1.5,
+    borderColor: '#94A3B8',
+    backgroundColor: '#FFFFFF',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginTop: 2,
+    flexShrink: 0,
+  },
+  consentBoxChecked: {
+    backgroundColor: '#15803D',
+    borderColor: '#15803D',
+  },
+  consentText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 18,
+    color: '#475569',
+  },
+  consentLink: {
+    color: '#15803D',
+    fontWeight: '700',
+    textDecorationLine: 'underline',
+  },
 });

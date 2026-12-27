@@ -68,6 +68,24 @@ test('NurseTriageScreen & NurseReceptionScreen tai lai so thu tu khi focus hoac 
   assert.ok(reception.includes("navigation.addListener('focus'"), 'NurseReceptionScreen can reload khi focus lai man hinh');
 });
 
+test('Wave 1: sua tab snap-back, giu benh nhan B2C tu hang cho, so thu tu Triage, sync QueueBoard & luu benh vien B2C', () => {
+  const reception = read('screens/NurseReceptionScreen.js');
+  assert.ok(/useEffect\(\(\)\s*=>\s*\{\s*if\s*\(!isNurseRole && route\.params\?\.tab\)\s*\{\s*setActiveTab\(route\.params\.tab\);\s*\}\s*\},\s*\[route\.params\?\.tab,\s*isNurseRole\]\)/.test(reception),
+    'NurseReceptionScreen khong duoc dat activeTab vao dependency cua effect doc route.params?.tab');
+  assert.ok(reception.includes('queuedPatientRef.current = patient') && reception.includes('queuedPatientRef.current'),
+    'NurseReceptionScreen can giu benh nhan B2C tu QueueDesk khi fetchStaffAndPatients tai lai danh sach');
+
+  const triage = read('screens/NurseTriageScreen.js');
+  assert.ok(triage.includes('v.queueNumber'), 'NurseTriageScreen phai hien thi so thu tu that v.queueNumber');
+
+  const board = read('components/reception/ReceptionQueueBoard.js');
+  assert.ok(board.includes('subscribeQueueSync'), 'ReceptionQueueBoard can dong bo realtime qua subscribeQueueSync');
+
+  const ticket = read('controllers/useQueueTicket.js');
+  assert.ok(ticket.includes('safeStorage') && ticket.includes('payload?.hospitalId'),
+    'useQueueTicket phai luu hospitalId qua safeStorage va hydrate tu server');
+});
+
 console.log(`\nFE Queue Realtime Sync Tests: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);
 

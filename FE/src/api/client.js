@@ -69,12 +69,26 @@ export const setRefreshToken = async (refreshToken) => {
   }
 };
 
+// ── In-Flight GET Coalescing & Logout Listeners ───────────────────────────────
+const inFlightGets = new Map();
+const logoutListeners = new Set();
+
+export const registerLogoutListener = (fn) => {
+  if (typeof fn !== 'function') return () => {};
+  logoutListeners.add(fn);
+  return () => logoutListeners.delete(fn);
+};
+
 export const setAuthToken = async (token, refreshToken = null) => {
+  inFlightGets.clear();
   await setToken(token);
   if (token) {
     // Đăng nhập / cấp token mới → đặt lại đồng hồ phiên từ lúc này
     recordSessionActivity({ force: true });
   } else {
+    logoutListeners.forEach((fn) => {
+      try { fn(); } catch (_) {}
+    });
     // hết phiên trên máy này: huỷ thông báo nhắc thuốc / lịch khám đã hẹn (máy dùng chung không lộ thông tin người trước)
     await cancelScheduled().catch((err) => console.warn('[client.js] Lỗi huỷ thông báo đã hẹn:', err?.message));
   }
@@ -103,10 +117,33 @@ const subscribeTokenRefresh = (cb) => {
 
 // Bị đăng xuất cưỡng bức (401 sau khi làm mới thất bại, 403 tài khoản/viện bị khóa): xóa token VÀ dữ liệu
 // bệnh nhân lưu trên máy như đăng xuất thường (trước đây bản nháp bệnh án còn lại trên máy dùng chung)
+let isForcingLogout = false;
 const forceLogout = async () => {
-  await setAuthToken(null);
-  try { await clearLocalClinicalData(); } catch (_) { /* không chặn việc đăng xuất */ }
-  goToPortalLogin();
+  if (isForcingLogout) return;
+  isForcingLogout = true;
+  try {
+    const [accessToken, refreshToken] = await Promise.all([
+      getToken().catch(() => null),
+      getRefreshToken().catch(() => null),
+    ]);
+    if (typeof fetch === 'function') {
+      await fetch(`${Config.API_URL}/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          ...clientPlatformHeaders(),
+        },
+        ...credentialsFor('/auth/logout'),
+        body: JSON.stringify(refreshToken ? { refreshToken } : {}),
+      }).catch(() => {});
+    }
+    await setAuthToken(null);
+    try { await clearLocalClinicalData(); } catch (_) { /* không chặn việc đăng xuất */ }
+    goToPortalLogin();
+  } finally {
+    isForcingLogout = false;
+  }
 };
 
 const onRefreshed = (token) => {
@@ -149,11 +186,35 @@ export const refreshAccessToken = async () => {
   }
 };
 
-export const request = async (endpoint, options = {}, isRetry = false) => {
+export const request = (endpoint, options = {}, isRetry = false) => {
   const method = String(options?.method || 'GET').toUpperCase();
   if (method !== 'GET' && endpoint !== '/auth/logout' && endpoint !== '/auth/refresh') {
     recordSessionActivity();
   }
+  const canDedupe =
+    method === 'GET' &&
+    !isRetry &&
+    !options?.signal &&
+    !options?.noDedupe &&
+    !options?.rawText;
+
+  if (canDedupe && inFlightGets.has(endpoint)) {
+    return inFlightGets.get(endpoint);
+  }
+
+  let promise;
+  promise = executeRequest(endpoint, options, isRetry).finally(() => {
+    if (canDedupe && inFlightGets.get(endpoint) === promise) {
+      inFlightGets.delete(endpoint);
+    }
+  });
+  if (canDedupe) {
+    inFlightGets.set(endpoint, promise);
+  }
+  return promise;
+};
+
+const executeRequest = async (endpoint, options = {}, isRetry = false) => {
   const url = `${Config.API_URL}${endpoint}`;
   const headers = {
     'Content-Type': 'application/json',
@@ -175,6 +236,9 @@ export const request = async (endpoint, options = {}, isRetry = false) => {
     // (dashboard hiển thị 0 im lặng). Với API đăng nhập theo token, cache vô nghĩa.
     cache: 'no-store',
   });
+  if (options?.rawText && response.ok) {
+    return response.text();
+  }
   let data;
   try {
     const text = await response.text();
@@ -184,27 +248,32 @@ export const request = async (endpoint, options = {}, isRetry = false) => {
     return {};
   }
 
+  const NO_REFRESH_AUTH_ENDPOINTS = ['/auth/refresh', '/auth/login', '/auth/verify-2fa', '/auth/resend-2fa'];
+  const isNoRefreshAuth = NO_REFRESH_AUTH_ENDPOINTS.includes(endpoint);
+
   // Xử lý mã 401: Thử làm mới token ngầm (Silent Refresh) nếu chưa phải lần thử lại
-  if (response.status === 401 && !isRetry && endpoint !== '/auth/refresh' && endpoint !== '/auth/login') {
+  if (response.status === 401 && !isRetry && !isNoRefreshAuth) {
     if (!isRefreshing) {
       isRefreshing = true;
       let newToken = null;
       try {
         newToken = await refreshAccessToken();
+        if (!newToken) {
+          // Dọn sạch token và dữ liệu lâm sàng trước khi mở khóa refresh / báo các request chờ
+          await forceLogout();
+        }
       } catch (_) {
         newToken = null;
+        await forceLogout();
       } finally {
-        // luôn trả cờ, kể cả khi làm mới ném lỗi (trước đây kẹt true → mọi 401 sau đó treo)
+        // luôn trả cờ và đánh thức hàng đợi sau khi forceLogout đã hoàn tất (trước đây kẹt/đua nhau)
         isRefreshing = false;
+        onRefreshed(newToken);
       }
 
       if (newToken) {
-        onRefreshed(newToken);
         return request(endpoint, options, true);
       } else {
-        // Refresh token cũng đã hết hạn → báo cho các request đang chờ (trước đây treo vĩnh viễn) rồi đăng xuất
-        onRefreshed(null);
-        await forceLogout();
         throw new Error(data?.message || 'Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại.');
       }
     } else {
@@ -222,8 +291,11 @@ export const request = async (endpoint, options = {}, isRetry = false) => {
   }
 
   if (response.status === 401) {
-    await forceLogout();
-    throw new Error(data?.message || 'Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại.');
+    if (!isNoRefreshAuth) {
+      await forceLogout();
+      throw new Error(data?.message || 'Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại.');
+    }
+    throw new Error(data?.message || 'Xác thực không thành công. Vui lòng thử lại.');
   }
 
   // Xử lý mã 403 trên các endpoint xác thực cốt lõi (/auth/me): Tài khoản bị khóa hoặc gói bệnh viện hết hạn
@@ -238,13 +310,14 @@ export const request = async (endpoint, options = {}, isRetry = false) => {
     // với 401/403 (phiên hết hạn) — xem utils/apiErrors.js
     const err = new Error(data.message || `Request failed with status ${response.status}`);
     err.status = response.status;
+    err.data = data;
     if (data && data.code) err.code = data.code;
     throw err;
   }
   return data;
 };
 
-export const get = (endpoint) => request(endpoint);
+export const get = (endpoint, options = {}) => request(endpoint, options);
 export const post = (endpoint, body, method = 'POST') =>
   request(endpoint, { method, body: JSON.stringify(body) });
 export const put = (endpoint, body) => request(endpoint, { method: 'PUT', body: JSON.stringify(body) });
@@ -253,12 +326,20 @@ export const del = (endpoint) => request(endpoint, { method: 'DELETE' });
 export const postFormData = async (endpoint, formData, isRetry = false) => {
   recordSessionActivity();
   const url = `${Config.API_URL}${endpoint}`;
-  const headers = {};
+  const headers = {
+    ...clientPlatformHeaders(),
+  };
   const token = await getToken();
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  const response = await fetch(url, { method: 'POST', headers, body: formData, cache: 'no-store' });
+  const response = await fetch(url, {
+    ...credentialsFor(endpoint),
+    method: 'POST',
+    headers,
+    body: formData,
+    cache: 'no-store',
+  });
   let data;
   try {
     const text = await response.text();
@@ -269,12 +350,37 @@ export const postFormData = async (endpoint, formData, isRetry = false) => {
   }
 
   if (response.status === 401 && !isRetry) {
-    const newToken = await refreshAccessToken();
-    if (newToken) {
-      return postFormData(endpoint, formData, true);
+    if (!isRefreshing) {
+      isRefreshing = true;
+      let newToken = null;
+      try {
+        newToken = await refreshAccessToken();
+        if (!newToken) {
+          await forceLogout();
+        }
+      } catch (_) {
+        newToken = null;
+        await forceLogout();
+      } finally {
+        isRefreshing = false;
+        onRefreshed(newToken);
+      }
+
+      if (newToken) {
+        return postFormData(endpoint, formData, true);
+      }
+      throw new Error(data?.message || 'Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại.');
+    } else {
+      return new Promise((resolve, reject) => {
+        subscribeTokenRefresh((newToken) => {
+          if (newToken) {
+            resolve(postFormData(endpoint, formData, true));
+          } else {
+            reject(new Error('Phiên làm việc đã hết hạn.'));
+          }
+        });
+      });
     }
-    await forceLogout();
-    throw new Error(data?.message || 'Phiên làm việc đã hết hạn. Vui lòng đăng nhập lại.');
   }
 
   if (response.status === 401) {
@@ -302,6 +408,7 @@ export default {
   setToken,
   getRefreshToken,
   setRefreshToken,
+  registerLogoutListener,
   setAuthToken,
   refreshAccessToken,
   request,

@@ -32,7 +32,6 @@ export default function AdminMetricsView({
   const [totalDoctors, setTotalDoctors] = useState(null);
   const [pendingDoctors, setPendingDoctors] = useState(null);
   const [totalAiScans, setTotalAiScans] = useState(null);
-  const [totalRevenue, setTotalRevenue] = useState(null);
   const [userDistribution, setUserDistribution] = useState(null);
   const [monthlyScans, setMonthlyScans] = useState([]);
   const [recentActivities, setRecentActivities] = useState([]);
@@ -40,9 +39,9 @@ export default function AdminMetricsView({
   // Growth & Audit logs dynamic state
   const [userGrowth, setUserGrowth] = useState(0);
   const [scanGrowth, setScanGrowth] = useState(0);
-  const [revenueGrowth, setRevenueGrowth] = useState(0);
   const [totalAuditLogs, setTotalAuditLogs] = useState(0);
   const [aiAccuracy, setAiAccuracy] = useState(94.7);
+  const [aiConfidenceDistribution, setAiConfidenceDistribution] = useState(null);
 
   useEffect(() => {
     Promise.all([
@@ -55,15 +54,14 @@ export default function AdminMetricsView({
         setTotalDoctors(statsObj.totalDoctors);
         setPendingDoctors(statsObj.pendingDoctors);
         setTotalAiScans(statsObj.totalAiScans);
-        setTotalRevenue(statsObj.totalRevenue);
         setUserDistribution(statsObj.userDistribution);
         setMonthlyScans(statsObj.monthlyScans || []);
         setRecentActivities(statsObj.recentActivities || []);
         
         setUserGrowth(statsObj.userGrowth || 0);
         setScanGrowth(statsObj.scanGrowth || 0);
-        setRevenueGrowth(statsObj.revenueGrowth || 0);
         setTotalAuditLogs(statsObj.totalAuditLogs || 0);
+        setAiConfidenceDistribution(statsObj.aiConfidenceDistribution || null);
 
         if (aiStatsData && aiStatsData.stats && aiStatsData.stats.total > 0) {
           setAiAccuracy(aiStatsData.stats.accuracy);
@@ -126,29 +124,43 @@ export default function AdminMetricsView({
   // Kẹp biên ngang để tooltip (min-w 100px) không tràn khỏi card ở mọi viewport
   const tooltipLeftPct = hoveredPoint ? Math.min(84, Math.max(16, hoveredPoint.x)) : 50;
 
-  // User distribution calculations
-  const totalDist = userDistribution ? userDistribution.total : 0;
-  const patientPct = totalDist > 0 ? Math.round((userDistribution.patient / totalDist) * 100) : 0;
-  const doctorPct = totalDist > 0 ? Math.round((userDistribution.doctor / totalDist) * 100) : 0;
-  const staffPct = totalDist > 0 ? Math.round((userDistribution.staff / totalDist) * 100) : 0;
+  // User distribution calculations — đảm bảo tổng % luôn tròn 100% và khớp tâm biểu đồ
+  const totalDist = userDistribution ? (userDistribution.total ?? ((userDistribution.patient || 0) + (userDistribution.doctor || 0) + (userDistribution.staff || 0))) : 0;
+  const patientPct = totalDist > 0 ? Math.round(((userDistribution.patient || 0) / totalDist) * 100) : 0;
+  const doctorPct = totalDist > 0 ? Math.round(((userDistribution.doctor || 0) / totalDist) * 100) : 0;
+  const staffPct = totalDist > 0
+    ? ((userDistribution.staff || 0) > 0 ? Math.max(0, 100 - patientPct - doctorPct) : 0)
+    : 0;
 
-  // AI Confidence bars levels
-  const totalScansVal = totalAiScans || 0;
-  const score90 = Math.round(totalScansVal * 0.72);
-  const score80 = Math.round(totalScansVal * 0.17);
-  const score70 = Math.round(totalScansVal * 0.08);
-  const score60 = Math.round(totalScansVal * 0.02);
-  const scoreUnder60 = Math.round(totalScansVal * 0.01);
+  // Phân bổ độ tự tin AI từ dữ liệu thật backend (không dùng tỉ lệ tổng hợp giả)
+  const confDist = aiConfidenceDistribution || null;
+  const score90 = Number(confDist?.bucket90 ?? 0);
+  const score80 = Number(confDist?.bucket80 ?? 0);
+  const score70 = Number(confDist?.bucket70 ?? 0);
+  const score60 = Number(confDist?.bucket60 ?? 0);
+  const scoreUnder60 = Number(confDist?.under60 ?? 0);
 
-  const maxScore = Math.max(score90, 1);
-  const h90 = Math.max(10, Math.round((score90 / maxScore) * 92));
-  const h80 = Math.max(10, Math.round((score80 / maxScore) * 92));
-  const h70 = Math.max(10, Math.round((score70 / maxScore) * 92));
-  const h60 = Math.max(10, Math.round((score60 / maxScore) * 92));
-  const hUnder60 = Math.max(10, Math.round((scoreUnder60 / maxScore) * 92));
+  const maxScore = Math.max(score90, score80, score70, score60, scoreUnder60, 1);
+  const h90 = score90 > 0 ? Math.max(10, Math.round((score90 / maxScore) * 92)) : 6;
+  const h80 = score80 > 0 ? Math.max(10, Math.round((score80 / maxScore) * 92)) : 6;
+  const h70 = score70 > 0 ? Math.max(10, Math.round((score70 / maxScore) * 92)) : 6;
+  const h60 = score60 > 0 ? Math.max(10, Math.round((score60 / maxScore) * 92)) : 6;
+  const hUnder60 = scoreUnder60 > 0 ? Math.max(10, Math.round((scoreUnder60 / maxScore) * 92)) : 6;
 
   return (
     <div className="space-y-6">
+      {error && (
+        <div role="alert" className="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl px-4 py-3 text-xs font-medium flex items-center justify-between gap-3">
+          <span>Không thể tải số liệu tổng quan: {error}</span>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700"
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
 
       {/* 1. HÀNG 1: KPI CARDS (Giữ nguyên visual style) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
@@ -197,7 +209,7 @@ export default function AdminMetricsView({
                   ? totalDoctors.toLocaleString('vi-VN')
                   : '0'}
             </h3>
-            <span className="text-slate-450 text-[13px] font-medium mt-1 block">Bác sĩ & Phòng khám</span>
+            <span className="text-slate-450 text-[13px] font-medium mt-1 block">Bác sĩ & Nhân sự Y tế</span>
           </div>
         </div>
 
@@ -220,22 +232,21 @@ export default function AdminMetricsView({
           </div>
         </div>
 
-        {/* Card 4: Doanh thu tích lũy */}
+        {/* Card 4: Nhật ký kiểm toán (Audit Logs — tách biệt IT khỏi tài chính bệnh viện) */}
         <div className="bg-white border border-[#e8edf5]/85 shadow-sm rounded-xl p-5 hover:shadow-md transition-all duration-300 flex flex-col justify-between relative overflow-hidden">
           <div className="flex justify-between items-start">
             <div className="w-10 h-10 rounded-full bg-emerald-50 flex items-center justify-center shrink-0">
-              <Database className="w-5 h-5 text-emerald-600" />
+              <ShieldCheck className="w-5 h-5 text-emerald-600" />
             </div>
-            <div className={`flex items-center gap-1 text-[11px] font-semibold ${revenueGrowth >= 0 ? 'text-emerald-600 bg-emerald-50' : 'text-rose-600 bg-rose-50'} px-2 py-0.5 rounded-full select-none`}>
-              {revenueGrowth >= 0 ? <ArrowUpRight className="w-3.5 h-3.5 stroke-[2.5]" /> : <ArrowDownRight className="w-3.5 h-3.5 stroke-[2.5]" />}
-              <span>{revenueGrowth >= 0 ? '+' : ''}{revenueGrowth.toFixed(1)}% tháng này</span>
+            <div className="flex items-center gap-1 text-[11px] font-semibold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full select-none">
+              <span>Hash Chain</span>
             </div>
           </div>
           <div className="mt-4">
             <h3 className="text-2xl font-extrabold text-[#0f172a] font-mono tracking-tight">
-              {loading ? '...' : formatRevenue(totalRevenue)}
+              {loading ? '...' : Number(totalAuditLogs || 0).toLocaleString('vi-VN')}
             </h3>
-            <span className="text-slate-450 text-[13px] font-medium mt-1 block">Doanh thu tích lũy</span>
+            <span className="text-slate-450 text-[13px] font-medium mt-1 block">Nhật ký kiểm toán</span>
           </div>
         </div>
 
@@ -262,7 +273,7 @@ export default function AdminMetricsView({
                 <div className="relative h-[240px] mt-6 select-none">
 
                   {/* Y Axis Numeric Values — nằm đúng vùng dọc của plot (top 12% → bottom 18%) nên thẳng hàng với gridlines và điểm dữ liệu */}
-                  <div className="absolute left-0 w-[7%] top-[12%] bottom-[18%] flex flex-col justify-between text-[10px] font-bold font-mono text-slate-400 text-right pr-1 pointer-events-none">
+                  <div className="absolute left-0 w-[7%] top-[12%] bottom-[18%] flex flex-col justify-between text-[11px] font-bold font-mono text-slate-600 text-right pr-1 pointer-events-none">
                     <span>{formatScans(maxScanValue)}</span>
                     <span>{formatScans(Math.round(maxScanValue * 0.75))}</span>
                     <span>{formatScans(Math.round(maxScanValue * 0.5))}</span>
@@ -328,7 +339,7 @@ export default function AdminMetricsView({
                         className="absolute top-1 bg-white text-[#0f172a] rounded-lg p-3 shadow-xl border border-slate-200 pointer-events-none select-none z-10 text-left min-w-[100px] whitespace-nowrap -translate-x-1/2"
                         style={{ left: `${tooltipLeftPct}%` }}
                       >
-                        <p className="text-[10px] font-bold text-slate-500 font-sans leading-none">{hoveredMonth}</p>
+                        <p className="text-[11px] font-bold text-slate-500 font-sans leading-none">{hoveredMonth}</p>
                         <p className="text-[11px] font-black font-mono mt-1 text-[#14b8a6]">
                           {hoveredPoint.value.toLocaleString()} scans
                         </p>
@@ -353,7 +364,7 @@ export default function AdminMetricsView({
                   </div>
 
                   {/* X Axis Labels — cùng biên ngang với plot; viewport hẹp ẩn mốc lẻ chống chật/chữ cắt */}
-                  <div className="absolute left-[9%] right-[2%] bottom-[1%] flex justify-between text-[10px] font-bold text-slate-400 font-sans pointer-events-none">
+                  <div className="absolute left-[9%] right-[2%] bottom-[1%] flex justify-between text-[11px] font-bold text-slate-600 font-sans pointer-events-none">
                     {chartPoints.map((m, i) => (
                       <span key={i} className={`flex-1 text-center truncate ${i % 2 === 1 ? 'hidden sm:block' : ''}`}>{m.label}</span>
                     ))}
@@ -416,9 +427,9 @@ export default function AdminMetricsView({
 
               <div className="absolute text-center select-none pointer-events-none">
                 <span className="text-xl font-black text-[#0f172a] font-mono">
-                  {loading ? '...' : formatScans(totalUsers)}
+                  {loading ? '...' : formatScans(totalDist)}
                 </span>
-                <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider leading-none mt-0.5">Active</p>
+                <p className="text-[11px] text-slate-600 font-bold uppercase tracking-wider leading-none mt-0.5">Active</p>
               </div>
             </div>
 
@@ -474,47 +485,47 @@ export default function AdminMetricsView({
             <div className="relative h-[160px] flex items-end justify-between px-3 mt-4">
               {/* Bar 1: 90-100% */}
               <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[9px] font-bold text-slate-400 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
+                <span className="text-[11px] font-bold text-slate-600 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
                   {formatScans(score90)}
                 </span>
                 <div className="w-[42px] bg-[#0ea5e9] rounded-t-lg group-hover:opacity-90 transition-all shadow-3xs" style={{ height: `${h90}px` }} />
-                <span className="text-[9.5px] font-medium text-slate-400 mt-2 whitespace-nowrap">90-100%</span>
+                <span className="text-[11px] font-medium text-slate-600 mt-2 whitespace-nowrap">90-100%</span>
               </div>
 
               {/* Bar 2: 80-90% */}
               <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[9px] font-bold text-slate-400 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
+                <span className="text-[11px] font-bold text-slate-600 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
                   {formatScans(score80)}
                 </span>
                 <div className="w-[42px] bg-[#0ea5e9] rounded-t-lg group-hover:opacity-90 transition-all shadow-3xs" style={{ height: `${h80}px` }} />
-                <span className="text-[9.5px] font-medium text-slate-400 mt-2 whitespace-nowrap">80-90%</span>
+                <span className="text-[11px] font-medium text-slate-600 mt-2 whitespace-nowrap">80-90%</span>
               </div>
 
               {/* Bar 3: 70-80% */}
               <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[9px] font-bold text-slate-400 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
+                <span className="text-[11px] font-bold text-slate-600 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
                   {formatScans(score70)}
                 </span>
                 <div className="w-[42px] bg-[#0ea5e9] rounded-t-lg group-hover:opacity-90 transition-all shadow-3xs" style={{ height: `${h70}px` }} />
-                <span className="text-[9.5px] font-medium text-slate-400 mt-2 whitespace-nowrap">70-80%</span>
+                <span className="text-[11px] font-medium text-slate-600 mt-2 whitespace-nowrap">70-80%</span>
               </div>
 
               {/* Bar 4: 60-70% */}
               <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[9px] font-bold text-slate-400 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
+                <span className="text-[11px] font-bold text-slate-600 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
                   {formatScans(score60)}
                 </span>
                 <div className="w-[42px] bg-[#0ea5e9] rounded-t-lg group-hover:opacity-90 transition-all shadow-3xs" style={{ height: `${h60}px` }} />
-                <span className="text-[9.5px] font-medium text-slate-400 mt-2 whitespace-nowrap">60-70%</span>
+                <span className="text-[11px] font-medium text-slate-600 mt-2 whitespace-nowrap">60-70%</span>
               </div>
 
               {/* Bar 5: <60% */}
               <div className="flex flex-col items-center flex-1 group">
-                <span className="text-[9px] font-bold text-slate-400 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
+                <span className="text-[11px] font-bold text-slate-600 font-mono group-hover:text-[#0ea5e9] transition-colors mb-2">
                   {formatScans(scoreUnder60)}
                 </span>
                 <div className="w-[42px] bg-[#0ea5e9] rounded-t-lg group-hover:opacity-90 transition-all shadow-3xs" style={{ height: `${hUnder60}px` }} />
-                <span className="text-[9.5px] font-medium text-slate-400 mt-2 whitespace-nowrap">&lt;60%</span>
+                <span className="text-[11px] font-medium text-slate-600 mt-2 whitespace-nowrap">&lt;60%</span>
               </div>
             </div>
 
@@ -545,7 +556,7 @@ export default function AdminMetricsView({
             {/* Styled activity lists with custom avatars & status signals */}
             <div className="space-y-3.5 mt-2">
               {recentActivities.length === 0 ? (
-                <div className="py-8 text-center text-slate-400 font-bold text-xs">
+                <div className="py-8 text-center text-slate-600 font-bold text-xs">
                   Chưa có hoạt động nào gần đây.
                 </div>
               ) : (
@@ -581,7 +592,7 @@ export default function AdminMetricsView({
                         <p className="font-semibold text-slate-800">
                           {act.action}
                         </p>
-                        <p className="text-[10.5px] text-slate-400 mt-0.5 font-medium flex items-center gap-1">
+                        <p className="text-[11px] text-slate-600 mt-0.5 font-medium flex items-center gap-1">
                           <Clock className="w-3.5 h-3.5 text-slate-350" />
                           {act.time}
                         </p>
@@ -609,7 +620,7 @@ export default function AdminMetricsView({
 
               {/* Tile 1: Duyệt CCHN */}
               <button
-                onClick={() => onSelectTab?.('users')}
+                onClick={() => onSelectTab?.('users', { roleFilter: 'doctor' })}
                 className="p-4 rounded-xl border border-cyan-100/80 bg-cyan-50/20 hover:bg-cyan-50/45 text-left group transition-all duration-250 ease-out hover:translate-x-[2px] cursor-pointer"
               >
                 <div className="flex items-center gap-3">
@@ -618,7 +629,7 @@ export default function AdminMetricsView({
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-800">Duyệt CCHN</p>
-                    <p className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider mt-0.5">{pendingDoctors ?? 0} chờ duyệt</p>
+                    <p className="text-[11px] text-slate-600 font-semibold uppercase tracking-wider mt-0.5">{pendingDoctors ?? 0} chờ duyệt</p>
                   </div>
                 </div>
               </button>
@@ -634,7 +645,7 @@ export default function AdminMetricsView({
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-800">Thêm Dataset</p>
-                    <p className="text-[10px] text-slate-400 font-medium mt-0.5">Tạo dataset mới</p>
+                    <p className="text-[11px] text-slate-600 font-medium mt-0.5">Tạo dataset mới</p>
                   </div>
                 </div>
               </button>
@@ -650,14 +661,14 @@ export default function AdminMetricsView({
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-800">Audit Logs</p>
-                    <p className="text-[10px] text-slate-400 font-medium mt-0.5">{totalAuditLogs ?? 0} log hôm nay</p>
+                    <p className="text-[11px] text-slate-600 font-medium mt-0.5">{totalAuditLogs ?? 0} log hôm nay</p>
                   </div>
                 </div>
               </button>
 
               {/* Tile 4: Quản lý User */}
               <button
-                onClick={() => onSelectTab?.('users')}
+                onClick={() => onSelectTab?.('users', { roleFilter: 'all' })}
                 className="p-4 rounded-xl border border-blue-105 bg-blue-50/15 hover:bg-blue-50/35 text-left group transition-all duration-250 ease-out hover:translate-x-[2px] cursor-pointer"
               >
                 <div className="flex items-center gap-3">
@@ -666,7 +677,7 @@ export default function AdminMetricsView({
                   </div>
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-800">Quản lý User</p>
-                    <p className="text-[10px] text-slate-400 font-medium mt-0.5">Khóa/mở khóa TK</p>
+                    <p className="text-[11px] text-slate-600 font-medium mt-0.5">Khóa/mở khóa TK</p>
                   </div>
                 </div>
               </button>

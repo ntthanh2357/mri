@@ -182,7 +182,7 @@ export default function AdminAIConfigView() {
         setRetrainStatus(data);
         if (data.status === 'running') {
           setRetraining(true);
-        } else if (data.status === 'completed' || data.status === 'failed' || data.status === 'idle') {
+        } else if (['completed', 'failed', 'idle', 'offline'].includes(data.status)) {
           setRetraining(false);
         }
       }
@@ -201,6 +201,7 @@ export default function AdminAIConfigView() {
     let interval = null;
     if (retrainStatus.status === 'running' || retraining) {
       interval = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         fetchRetrainStatus();
         fetchStats();
         fetchFeedback();

@@ -7,12 +7,13 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Alert,
-  SafeAreaView,
   useWindowDimensions,
   Platform,
   Image,
   StyleSheet,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import * as ImagePicker from 'expo-image-picker';
 import { post, postFormData } from '../services/api.service';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import { StaffBanner, RECEPTION_IMAGES, BannerStats } from '../components/reception/ReceptionUI';
@@ -39,7 +40,8 @@ const SectionCard = ({ no, title, hint, children }) => (
 );
 
 const CreateImagingResultScreen = ({ route, navigation }) => {
-  const { patientInfo, visit } = route.params || {};
+  const { patientInfo, visit, visitId: routeVisitId, patientName: routePatientName, medicalId: routeMedicalId } = route.params || {};
+  const effectiveVisitId = visit?._id || routeVisitId || null;
   const { width } = useWindowDimensions();
   const isDesktop = width > 768;
   const role = useCurrentRole();
@@ -48,8 +50,8 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
   const [loading, setLoading] = useState(false);
 
   // Pre-fill fields from visit if technician launched this screen from the queue
-  const initialMedicalId = visit?.patientId?.profile?.medicalId || patientInfo?.id || '';
-  const initialPatientName = visit?.patientId?.profile?.name || visit?.patientId?.profile?.fullName || patientInfo?.name || '';
+  const initialMedicalId = visit?.patientId?.profile?.medicalId || patientInfo?.id || routeMedicalId || '';
+  const initialPatientName = visit?.patientId?.profile?.name || visit?.patientId?.profile?.fullName || patientInfo?.name || routePatientName || '';
   const initialGender = visit?.patientId?.profile?.gender || patientInfo?.gender || ''; // chưa có thì để trống
   const initialAddress = visit?.patientId?.profile?.address || patientInfo?.address || ''; // chưa có thì để trống
   const initialProcedure = visit?.mriOrder?.region ? `Chụp cộng hưởng từ sọ não - Vùng ${visit.mriOrder.region}` : 'Chụp cộng hưởng từ (MRI) sọ não';
@@ -104,9 +106,73 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
     });
   };
 
-  const handlePickImages = () => {
+  const handlePickImages = async () => {
     if (Platform.OS !== 'web') {
-      showAlert('Hỗ trợ', 'Tính năng chọn tệp hiện chỉ hỗ trợ trên trình duyệt Web.');
+      if (images.length >= 15) {
+        showAlert('Giới hạn', 'Bạn chỉ được chọn tối đa 15 hình ảnh.');
+        return;
+      }
+      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (status !== 'granted') {
+        showAlert('Quyền truy cập', 'Vui lòng cấp quyền truy cập thư viện ảnh để tải ảnh phim chụp.');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        allowsMultipleSelection: true,
+        quality: 0.8,
+        base64: true,
+      });
+      if (result.canceled || !result.assets?.length) return;
+
+      setUploading(true);
+      const uploadedUrls = [...images];
+      try {
+        for (const asset of result.assets.slice(0, Math.max(0, 15 - images.length))) {
+          const fileName = asset.fileName || `mri_${Date.now()}.jpg`;
+          const fileType = asset.mimeType || (fileName.endsWith('.png') ? 'image/png' : 'image/jpeg');
+          try {
+            const formData = new FormData();
+            formData.append('file', { uri: asset.uri, name: fileName, type: fileType });
+            formData.append('imagingType', imagingType);
+
+            let response = await postFormData('/api/v1/imaging/upload', formData);
+            if (!response?.success && asset.base64) {
+              response = await post('/api/v1/imaging/upload', {
+                fileData: `data:${fileType};base64,${asset.base64}`,
+                fileName,
+                imagingType,
+              });
+            }
+            if (response?.success && response.data?.imageUrl) {
+              uploadedUrls.push(response.data.imageUrl);
+            } else {
+              showAlert('Lỗi', `Tải ảnh ${fileName} thất bại: ${response?.message || 'Không có phản hồi'}`);
+            }
+          } catch (err) {
+            let recovered = false;
+            if (asset.base64) {
+              try {
+                const fbRes = await post('/api/v1/imaging/upload', {
+                  fileData: `data:${fileType};base64,${asset.base64}`,
+                  fileName,
+                  imagingType,
+                });
+                if (fbRes?.success && fbRes.data?.imageUrl) {
+                  uploadedUrls.push(fbRes.data.imageUrl);
+                  recovered = true;
+                }
+              } catch { /* fallback thất bại, báo lỗi bên dưới */ }
+            }
+            if (!recovered) {
+              showAlert('Lỗi', `Không thể tải tệp ${fileName} lên server.`);
+            }
+          }
+        }
+        setImages(uploadedUrls);
+      } finally {
+        setUploading(false);
+      }
       return;
     }
 
@@ -189,7 +255,7 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
       images,
       sliceIndex: safePrimary,
       aiReportData: aiResult || null,
-      visitId: visit?._id || null,
+      visitId: effectiveVisitId,
     });
   };
 
@@ -202,7 +268,7 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
       patientName: patientName || 'Ca chụp MRI',
       medicalId: medicalId || '',
       procedure: procedure || 'Chụp MRI Sọ não',
-      visitId: visit?._id || null,
+      visitId: effectiveVisitId,
     });
   };
 
@@ -233,8 +299,8 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
     setLoading(true);
     try {
       // [BUG-KTV-08 FIX]: Sinh medicalRecordNumber nhất quán từ ID lượt khám hoặc mã y tế
-      const generatedMrn = visit?._id
-        ? `BA${visit._id.toString().substring(18)}`
+      const generatedMrn = effectiveVisitId
+        ? `BA${effectiveVisitId.toString().substring(18)}`
         : `SBA-${new Date().getFullYear()}-${(medicalId || 'MRN').toString().slice(-6).toUpperCase()}`;
 
       const payload = {
@@ -256,7 +322,7 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
         reportDate: new Date(),
         images,
         imagingType,
-        visitId: visit?._id || null,
+        visitId: effectiveVisitId,
         ...(aiResult ? { triageAiPreview: aiResult } : {}),
         ...((sliceSeriesMeta.length > 0 || triageSummary) ? {
           dicomMetadata: {
@@ -283,7 +349,7 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
       }
     } catch (error) {
       console.error('Save imaging result error:', error);
-      showAlert('Lỗi', 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra lại Backend.');
+      showAlert('Lỗi', error?.message || 'Không thể kết nối đến máy chủ. Vui lòng kiểm tra lại Backend.');
     } finally {
       setLoading(false);
     }
@@ -559,7 +625,7 @@ const CreateImagingResultScreen = ({ route, navigation }) => {
                       )}
                     </Text>
                     <Text style={{ fontSize: 13, color: '#1E293B', marginBottom: 4 }}>
-                      Độ tự tin AI: <Text style={{ fontWeight: 'bold' }}>{aiResult.confidence}%</Text>
+                      Độ tự tin AI: <Text style={{ fontWeight: 'bold' }}>{aiResult.confidence != null ? (Number(aiResult.confidence) <= 1 ? Math.round(Number(aiResult.confidence) * 100) : Math.round(Number(aiResult.confidence))) : 0}%</Text>
                     </Text>
                     {aiResult.studyDiagnosisSummary?.totalAnalyzed > 0 && (
                       <Text style={{ fontSize: 12, color: '#312E81', fontWeight: '700', marginBottom: 4 }}>

@@ -5,68 +5,97 @@ import {
   StyleSheet,
   TouchableOpacity,
   ScrollView,
-  SafeAreaView,
+  ActivityIndicator,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Colors from '../constants/colors';
-import { setAuthToken } from '../services/api.service';
+import performLogout from '../utils/logout';
+import { portalLoginRoute } from '../utils/navigationRef';
+import { isRateLimitError } from '../utils/apiErrors';
 import { apiRequest } from '../utils/apiClient';
 
 import AdminMetricsView from '../components/AdminMetricsView';
 import AdminUsersView from '../components/AdminUsersView';
-import AdminHospitalsView from '../components/AdminHospitalsView';
 import AdminDatasetsView from '../components/AdminDatasetsView';
 import AdminAuditLogsView from '../components/AdminAuditLogsView';
-import AdminSaaSSuiteView from '../components/AdminSaaSSuiteView';
+import SystemOpsView from '../components/SystemOpsView';
 import AdminAIConfigView from '../components/AdminAIConfigView';
 
 const TABS = [
   { key: 'metrics', label: 'Dashboard', icon: '📊' },
   { key: 'users', label: 'Người dùng', icon: '👥' },
-  { key: 'hospitals', label: 'Bệnh viện', icon: '🏥' },
   { key: 'datasets', label: 'Dataset', icon: '🗄️' },
   { key: 'audit-logs', label: 'Audit Logs', icon: '📋' },
-  { key: 'saas-suite', label: 'SaaS Suite', icon: '⚙️' },
+  { key: 'system-ops', label: 'Vận hành', icon: '⚙️' },
   { key: 'ai-config', label: 'AI Config', icon: '🧠' },
 ];
 
-const AdminBackofficeScreen = ({ navigation }) => {
-  const [activeTab, setActiveTab] = useState('metrics');
+const normalizeAdminTab = (tab) => (tab === 'saas-suite' ? 'system-ops' : tab);
+const VALID_TAB_KEYS = new Set(TABS.map((t) => t.key));
+
+const AdminBackofficeScreen = ({ navigation, route }) => {
+  const paramTab = normalizeAdminTab(route?.params?.tab);
+  const [activeTab, setActiveTab] = useState(VALID_TAB_KEYS.has(paramTab) ? paramTab : 'metrics');
+  const [usersRoleFilter, setUsersRoleFilter] = useState('all');
   const [adminUser, setAdminUser] = useState(null);
+  const [authorized, setAuthorized] = useState(null);
 
   useEffect(() => {
+    if (VALID_TAB_KEYS.has(paramTab)) setActiveTab(paramTab);
+  }, [paramTab]);
+
+  useEffect(() => {
+    let mounted = true;
     apiRequest('/auth/me')
       .then((data) => {
-        if (data && data.user) {
+        if (!mounted) return;
+        if (data?.user && ['admin', 'system_admin'].includes(data.user.role)) {
           setAdminUser(data.user);
+          setAuthorized(true);
+        } else {
+          setAuthorized(false);
+          navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
         }
       })
-      .catch((err) => {
+      .catch(async (err) => {
+        if (!mounted || isRateLimitError(err)) return;
         console.error('Failed to fetch admin profile:', err);
+        setAuthorized(false);
+        await performLogout();
+        navigation.reset({ index: 0, routes: [{ name: portalLoginRoute() }] });
       });
-  }, []);
+    return () => {
+      mounted = false;
+    };
+  }, [navigation]);
 
   const handleLogout = async () => {
-    await setAuthToken('');
+    await performLogout();
     navigation.reset({
       index: 0,
-      routes: [{ name: 'Welcome' }],
+      routes: [{ name: portalLoginRoute() }],
     });
+  };
+
+  const handleSelectTab = (tab, opts = {}) => {
+    if (tab === 'users' && opts?.roleFilter !== undefined) {
+      setUsersRoleFilter(opts.roleFilter);
+    }
+    setActiveTab(tab);
   };
 
   const renderActiveView = () => {
     switch (activeTab) {
       case 'metrics':
-        return <AdminMetricsView onSelectTab={(tab) => setActiveTab(tab)} />;
+        return <AdminMetricsView onSelectTab={handleSelectTab} />;
       case 'users':
-        return <AdminUsersView />;
-      case 'hospitals':
-        return <AdminHospitalsView />;
+        return <AdminUsersView initialRoleFilter={usersRoleFilter} />;
       case 'datasets':
         return <AdminDatasetsView />;
       case 'audit-logs':
         return <AdminAuditLogsView />;
-      case 'saas-suite':
-        return <AdminSaaSSuiteView />;
+      case 'system-ops':
+        return <SystemOpsView />;
       case 'ai-config':
         return <AdminAIConfigView />;
       default:
@@ -79,6 +108,15 @@ const AdminBackofficeScreen = ({ navigation }) => {
     : adminUser?.email
       ? adminUser.email.substring(0, 2).toUpperCase()
       : 'AD';
+
+  if (authorized !== true) {
+    return (
+      <SafeAreaView style={styles.authGate}>
+        <ActivityIndicator size="large" color={Colors.brandGreen} />
+        <Text style={styles.authGateText}>Đang xác thực quyền Quản trị viên...</Text>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.container}>
@@ -125,6 +163,20 @@ const AdminBackofficeScreen = ({ navigation }) => {
             </Text>
           </TouchableOpacity>
         ))}
+        <TouchableOpacity
+          onPress={() => navigation.navigate('SupportTicketsAdmin')}
+          style={[styles.tabChip, { borderWidth: 1, borderColor: '#CBD5E1' }]}
+        >
+          <Text style={styles.tabIcon}>💬</Text>
+          <Text style={styles.tabLabel}>Hỗ trợ</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          onPress={() => navigation.navigate('ComplianceCenter')}
+          style={[styles.tabChip, { borderWidth: 1, borderColor: '#CBD5E1' }]}
+        >
+          <Text style={styles.tabIcon}>🛡️</Text>
+          <Text style={styles.tabLabel}>Tuân thủ</Text>
+        </TouchableOpacity>
       </ScrollView>
 
       {/* Content */}
@@ -258,6 +310,19 @@ const styles = StyleSheet.create({
   contentContainer: {
     padding: 12,
     paddingBottom: 40,
+  },
+  authGate: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    backgroundColor: '#F3F7FC',
+    padding: 24,
+  },
+  authGateText: {
+    marginTop: 12,
+    color: Colors.secondary,
+    fontSize: 13,
+    fontWeight: '600',
   },
 });
 

@@ -15,8 +15,19 @@ const pickOnWeb = (camera) => new Promise((resolve) => {
   input.type = 'file';
   input.accept = camera ? 'image/*' : 'image/jpeg,image/png,image/webp';
   if (camera) input.capture = 'environment';
-  input.onchange = (e) => resolve(e.target.files?.[0] || null);
-  input.oncancel = () => resolve(null);
+  let settled = false;
+  const finish = (val) => {
+    if (settled) return;
+    settled = true;
+    window.removeEventListener('focus', onFocus);
+    resolve(val);
+  };
+  const onFocus = () => setTimeout(() => {
+    if (!settled && (!input.files || input.files.length === 0)) finish(null);
+  }, 400);
+  input.onchange = (e) => finish(e.target.files?.[0] || null);
+  input.oncancel = () => finish(null);
+  window.addEventListener('focus', onFocus);
   input.click();
 });
 
@@ -84,12 +95,16 @@ export function useScannedDocuments() {
     return () => clearInterval(timer);
   }, [load]);
 
-  const upload = useCallback(async (part, autocrop, force = false) => {
+  const upload = useCallback(async (part, autocrop, force = false, replaceDocId = null) => {
     setScanning(true);
     try {
       const form = new FormData();
       form.append('file', part);
-      const query = [autocrop ? null : 'autocrop=0', force ? 'force=1' : null].filter(Boolean).join('&');
+      const query = [
+        autocrop ? null : 'autocrop=0',
+        force ? 'force=1' : null,
+        replaceDocId ? `replaceDocId=${encodeURIComponent(replaceDocId)}` : null,
+      ].filter(Boolean).join('&');
       const res = await postFormData(query ? `${BASE}?${query}` : BASE, form);
       rejectedPart.current = null;
       lastPart.current = { part, docId: res?.data?._id };
@@ -126,14 +141,15 @@ export function useScannedDocuments() {
     return upload(part, true);
   }, [upload]);
 
-  /** Máy tự cắt sai (mất chữ): quét lại đúng ảnh vừa chụp nhưng giữ nguyên khung, thay cho giấy tờ `docId`. */
+  /** Máy tự cắt sai (mất chữ): quét lại đúng ảnh vừa chụp nhưng giữ nguyên khung, chỉ thay thế giấy tờ `docId` sau khi quét xong. */
   const rescanUncropped = useCallback(async (docId) => {
     // chỉ quét lại đúng ảnh của chính giấy tờ này (tránh gửi nhầm ảnh khác rồi xoá nhầm giấy tờ)
     if (lastPart.current?.docId !== docId) return { ok: false, message: 'Không còn giữ ảnh gốc của giấy tờ này. Hãy chụp lại.' };
-    const res = await upload(lastPart.current.part, false);
+    const origPart = lastPart.current.part;
+    const res = await upload(origPart, false, false, docId);
     // bản mới chưa đọc được chữ thì giữ lại bản cũ (đang có chữ) cho bệnh nhân tự chọn
-    if (res.ok && !res.doc?.ocrFailed) {
-      await del(`${BASE}/${docId}`).catch(() => {}); // bỏ bản bị cắt sai
+    if (res.ok && !res.doc?.ocrFailed && !res.doc?.replaced) {
+      await del(`${BASE}/${docId}`).catch(() => {}); // phòng trường hợp BE bản cũ chưa hỗ trợ replaceDocId
       await load();
     }
     return res;

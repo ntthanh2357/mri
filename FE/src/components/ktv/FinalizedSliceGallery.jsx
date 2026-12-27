@@ -509,11 +509,11 @@ const FinalizedSliceGallery = ({
                   {clsText}
                   {item.boundingBox ? ' [Có khoanh u]' : ''}
                 </Text>
-                {secondaryHint && (
+                {Boolean(secondaryHint) ? (
                   <Text numberOfLines={1} style={styles.secondaryCardHint}>
                     {secondaryHint}
                   </Text>
-                )}
+                ) : null}
                 <Text numberOfLines={1} style={styles.seriesText}>
                   #{item.idx + 1} · {item.seriesName}
                 </Text>
@@ -664,7 +664,7 @@ const FinalizedSliceGallery = ({
             ) : null}
 
             <View style={styles.modalFooter}>
-              {activeItem?.heatmapUri && (
+              {Boolean(activeItem?.heatmapUri) ? (
                 <TouchableOpacity
                   onPress={() => setShowHeatmap((v) => !v)}
                   style={[styles.footerBtnDefault, showHeatmap && { backgroundColor: '#FEF2F2', borderColor: '#FCA5A5' }]}
@@ -674,7 +674,7 @@ const FinalizedSliceGallery = ({
                     {showHeatmap ? 'Đang xem Heatmap Grad-CAM' : 'Xem Heatmap Grad-CAM'}
                   </Text>
                 </TouchableOpacity>
-              )}
+              ) : null}
 
               <TouchableOpacity onPress={() => setShowAiBox((v) => !v)} style={styles.footerBtnDefault}>
                 {showAiBox ? <Eye size={14} color="#1E293B" /> : <EyeOff size={14} color="#1E293B" />}

@@ -25,9 +25,26 @@ import {
   AlertTriangle,
   Activity,
   Edit3,
+  Play,
+  Pause,
+  RotateCw,
+  FlipHorizontal2,
+  Crosshair,
+  Sparkles,
+  Download,
 } from 'lucide-react';
 import { get } from '../services/api.service';
 import Config from '../constants/config';
+import {
+  buildTumorTimeline,
+  estimateRoiMeasurementsMm,
+  calculateAbc2VolumeCm3,
+  evaluateSliceQualityGate,
+  mapSyncedSliceIndex,
+  applyWindowLevelDrag,
+  buildFhirDiagnosticBundle,
+  computeOrientationLabel,
+} from '../utils/pacsViewerMath';
 
 const DEFAULT_PRESETS = [
   { id: 'brain_standard', label: 'Não chuẩn (W:80 L:40)', ww: 80, wl: 40, brightness: 100, contrast: 105 },
@@ -130,6 +147,11 @@ const DicomWebViewer = ({
   const [selectedPreset, setSelectedPreset] = useState(DEFAULT_PRESETS[0]);
   const [invertColors, setInvertColors] = useState(false);
   const [zoomLevel, setZoomLevel] = useState(1.0);
+  const [rotationDeg, setRotationDeg] = useState(0);
+  const [flipH, setFlipH] = useState(false);
+  const [cinePlaying, setCinePlaying] = useState(false);
+  const [cineFps, setCineFps] = useState(6);
+  const [heatmapOpacity, setHeatmapOpacity] = useState(0.65);
   const [showAiOverlay, setShowAiOverlay] = useState(true);
   const [showHeatmap, setShowHeatmap] = useState(false);
   const [dualViewport, setDualViewport] = useState(false);
@@ -443,9 +465,178 @@ const DicomWebViewer = ({
       : null;
   const effectiveHeatmapUrl = activeOverlay?.heatmapStreamUrl || null;
   const hasAiData = Boolean(aiClassName && aiClassName !== 'notumor');
-  const displayedSliceUri = currentSlice?.imageUrl
-    ? resolveUrl(showHeatmap && effectiveHeatmapUrl ? effectiveHeatmapUrl : currentSlice.imageUrl)
-    : null;
+  const baseSliceUri = currentSlice?.imageUrl ? resolveUrl(currentSlice.imageUrl) : null;
+  const heatmapLayerUri = effectiveHeatmapUrl ? resolveUrl(effectiveHeatmapUrl) : null;
+  const displayedSliceUri = baseSliceUri || (showHeatmap ? heatmapLayerUri : null);
+
+  // AI Tumor Timeline + Peak Slice + Quality Gate + ABC/2 Volume
+  const tumorTimeline = useMemo(
+    () => buildTumorTimeline(slices, allSliceOverlays),
+    [slices, allSliceOverlays]
+  );
+  const qualityGate = useMemo(
+    () => evaluateSliceQualityGate(activeOverlay, sliceNaturalSize),
+    [activeOverlay, sliceNaturalSize]
+  );
+  const abc2VolumeCm3 = useMemo(
+    () => calculateAbc2VolumeCm3(d1Mm, d2Mm, d3Mm),
+    [d1Mm, d2Mm, d3Mm]
+  );
+
+  // Cine Loop: tự động chạy chuỗi lát cắt giống trạm đọc PACS
+  useEffect(() => {
+    if (!cinePlaying || slices.length <= 1) {
+      if (cinePlaying && slices.length <= 1) setCinePlaying(false);
+      return undefined;
+    }
+    const intervalMs = Math.max(80, Math.round(1000 / cineFps));
+    const timer = setInterval(() => {
+      setActiveSliceIdx((prev) => (prev + 1 >= slices.length ? 0 : prev + 1));
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [cinePlaying, cineFps, slices.length]);
+
+  // Đồng bộ vị trí lát cắt cho phim kỳ trước (Dual-Viewport Sync Scroll)
+  const syncedPriorSliceIdx = useMemo(() => {
+    const priorImgs = Array.isArray(priorStudy?.images) ? priorStudy.images : [];
+    if (priorImgs.length <= 1) return 0;
+    return mapSyncedSliceIndex(safeSliceIdx, slices.length, priorImgs.length);
+  }, [safeSliceIdx, slices.length, priorStudy]);
+
+  const syncedPriorImageUrl = useMemo(() => {
+    const priorImgs = Array.isArray(priorStudy?.images) ? priorStudy.images : [];
+    if (priorImgs.length > 0 && priorImgs[syncedPriorSliceIdx]) {
+      return resolveUrl(priorImgs[syncedPriorSliceIdx]);
+    }
+    const fallback = priorStudy?.representativeSliceUrl || currentSlice?.imageUrl;
+    return fallback ? resolveUrl(fallback) : null;
+  }, [priorStudy, syncedPriorSliceIdx, currentSlice]);
+
+  const handleAutoMeasureFromRoi = () => {
+    if (!aiBox) return;
+    const est = estimateRoiMeasurementsMm({
+      box: aiBox,
+      naturalSize: sliceNaturalSize,
+      pixelSpacing: activeSeries?.pixelSpacing || [0.5, 0.5],
+      sliceThickness: activeSeries?.sliceThickness || 3.0,
+      tumorSliceCount: Math.max(1, tumorTimeline.tumorSliceCount),
+    });
+    if (est.d1Mm > 0) setD1Mm(String(est.d1Mm));
+    if (est.d2Mm > 0) setD2Mm(String(est.d2Mm));
+    if (est.d3Mm > 0) setD3Mm(String(est.d3Mm));
+    setCaliperMode(true);
+  };
+
+  const canvasTransforms = useMemo(() => {
+    // CSS/RN transform áp dụng từ phải sang trái: đặt scaleX trước rotate để xoay trước rồi lật ngang màn hình,
+    // khớp tuyệt đối 100% với nhãn định hướng giải phẫu trong computeOrientationLabel (tránh ngược R/L & A/P).
+    const list = [{ scale: zoomLevel }];
+    if (flipH) list.push({ scaleX: -1 });
+    if (rotationDeg) list.push({ rotate: `${rotationDeg}deg` });
+    return list;
+  }, [zoomLevel, rotationDeg, flipH]);
+
+  // Kéo chuột phải trực tiếp trên ảnh để chỉnh Window Width / Window Level (chuẩn trạm đọc PACS)
+  const wlDragRef = useRef(null);
+  const handleWlMouseDown = (e) => {
+    if (Platform.OS !== 'web') return;
+    const btn = e?.nativeEvent?.button ?? e?.button;
+    if (btn !== 2) return;
+    e.preventDefault?.();
+    wlDragRef.current = {
+      startX: e?.nativeEvent?.clientX ?? e?.clientX ?? 0,
+      startY: e?.nativeEvent?.clientY ?? e?.clientY ?? 0,
+      basePreset: selectedPreset,
+    };
+  };
+  const handleWlMouseMove = (e) => {
+    if (!wlDragRef.current) return;
+    const curX = e?.nativeEvent?.clientX ?? e?.clientX ?? 0;
+    const curY = e?.nativeEvent?.clientY ?? e?.clientY ?? 0;
+    const dx = curX - wlDragRef.current.startX;
+    const dy = curY - wlDragRef.current.startY;
+    setSelectedPreset(applyWindowLevelDrag(wlDragRef.current.basePreset, dx, dy));
+  };
+  const handleWlMouseUp = () => {
+    wlDragRef.current = null;
+  };
+
+  // Phím tắt trạm đọc PACS trên Web (bỏ qua khi đang nhập trong input/textarea)
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return undefined;
+    const onKeyDown = (e) => {
+      const tag = String(e?.target?.tagName || '').toUpperCase();
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || e?.target?.isContentEditable) return;
+      if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+        if (slices.length > 1) {
+          e.preventDefault();
+          setCinePlaying(false);
+          setActiveSliceIdx((prev) => Math.max(0, prev - 1));
+        }
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+        if (slices.length > 1) {
+          e.preventDefault();
+          setCinePlaying(false);
+          setActiveSliceIdx((prev) => Math.min(slices.length - 1, prev + 1));
+        }
+      } else if (e.key === ' ') {
+        if (slices.length > 1) {
+          e.preventDefault();
+          setCinePlaying((p) => !p);
+        }
+      } else if (e.key === 'i' || e.key === 'I') {
+        setInvertColors((v) => !v);
+      } else if (e.key === 'h' || e.key === 'H') {
+        if (effectiveHeatmapUrl) setShowHeatmap((v) => !v);
+      } else if (e.key === 'r' || e.key === 'R') {
+        setZoomLevel(1.0);
+        setRotationDeg(0);
+        setFlipH(false);
+        setInvertColors(false);
+        setCinePlaying(false);
+        setSelectedPreset(DEFAULT_PRESETS[0]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [slices.length, effectiveHeatmapUrl]);
+
+  const handleExportFhirR4 = () => {
+    const firstSliceMeta = activeSeries?.slices?.[0]?.metadata || currentSlice?.metadata || {};
+    const bundle = buildFhirDiagnosticBundle({
+      studyId: studyId || imagingResultId || 'local',
+      studyUID: manifest?.studyUID || manifest?.studyInstanceUID || firstSliceMeta?.studyInstanceUID || '',
+      seriesUID: activeSeries?.seriesUID || activeSeries?.seriesInstanceUID || firstSliceMeta?.seriesInstanceUID || '',
+      modality: manifest?.modality || activeSeries?.modality || firstSliceMeta?.modality || 'MR',
+      seriesCount: seriesList.length || 1,
+      patientName: manifest?.patientName || 'Bệnh nhân',
+      medicalId: manifest?.medicalId || 'N/A',
+      seriesType: activeSeries?.seriesType || 'MRI',
+      sliceCount: slices.length,
+      aiClassName,
+      aiConfidence,
+      measurements: {
+        d1Mm: Number(d1Mm) || 0,
+        d2Mm: Number(d2Mm) || 0,
+        d3Mm: Number(d3Mm) || 0,
+        crossProductMm2: ranoEval.crossProductMm2,
+        volumeCm3: abc2VolumeCm3,
+      },
+      rano: ranoEval,
+      conclusion: manifest?.structuredReport?.impression || '',
+    });
+    if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof Blob !== 'undefined') {
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/fhir+json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `neuroscan_${manifest?.medicalId || 'study'}_fhir_r4.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
 
   useEffect(() => {
     if (!displayedSliceUri || typeof Image?.getSize !== 'function') return;
@@ -520,15 +711,48 @@ const DicomWebViewer = ({
             </Text>
           </TouchableOpacity>
 
-          {effectiveHeatmapUrl && (
+          {Boolean(effectiveHeatmapUrl) ? (
             <TouchableOpacity
               style={[styles.toolBtn, showHeatmap && styles.toolBtnActiveHeatmap]}
               onPress={() => setShowHeatmap(!showHeatmap)}
             >
               <Activity size={13} color={showHeatmap ? '#FFFFFF' : '#F472B6'} />
               <Text style={[styles.toolBtnText, showHeatmap && { color: '#FFFFFF', fontWeight: '800' }]}>
-                {showHeatmap ? 'Đang bật Heatmap' : 'Xem Heatmap'}
+                {showHeatmap ? `Heatmap ${Math.round(heatmapOpacity * 100)}%` : 'Xem Heatmap'}
               </Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {Boolean(effectiveHeatmapUrl && showHeatmap) ? (
+            <TouchableOpacity
+              style={styles.toolBtn}
+              accessibilityLabel="Đổi độ mờ lớp phủ Heatmap"
+              onPress={() => setHeatmapOpacity((o) => (o >= 0.95 ? 0.35 : o < 0.5 ? 0.65 : 1.0))}
+            >
+              <Text style={styles.toolBtnText}>Độ mờ: {Math.round(heatmapOpacity * 100)}%</Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {slices.length > 1 && (
+            <TouchableOpacity
+              style={[styles.toolBtn, cinePlaying && styles.toolBtnActiveCyan]}
+              accessibilityLabel={cinePlaying ? 'Tạm dừng chạy lát cắt' : 'Chạy tự động chuỗi lát cắt Cine'}
+              onPress={() => setCinePlaying((p) => !p)}
+            >
+              {cinePlaying ? <Pause size={13} color="#0F172A" /> : <Play size={13} color="#38BDF8" />}
+              <Text style={[styles.toolBtnText, cinePlaying && { color: '#0F172A', fontWeight: '800' }]}>
+                {cinePlaying ? `Dừng Cine (${cineFps}fps)` : 'Chạy Cine'}
+              </Text>
+            </TouchableOpacity>
+          )}
+
+          {cinePlaying && (
+            <TouchableOpacity
+              style={styles.toolBtn}
+              accessibilityLabel="Đổi tốc độ Cine FPS"
+              onPress={() => setCineFps((f) => (f === 4 ? 6 : f === 6 ? 10 : 4))}
+            >
+              <Text style={styles.toolBtnText}>{cineFps} fps</Text>
             </TouchableOpacity>
           )}
 
@@ -593,10 +817,37 @@ const DicomWebViewer = ({
             <ZoomOut size={14} color="#E2E8F0" />
           </TouchableOpacity>
           <TouchableOpacity
+            style={[styles.iconBtn, rotationDeg !== 0 && styles.toolBtnActive]}
+            accessibilityLabel="Xoay ảnh 90 độ"
+            onPress={() => setRotationDeg((deg) => (deg + 90) % 360)}
+          >
+            <RotateCw size={14} color="#E2E8F0" />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.iconBtn, flipH && styles.toolBtnActive]}
+            accessibilityLabel="Lật ngang ảnh"
+            onPress={() => setFlipH((f) => !f)}
+          >
+            <FlipHorizontal2 size={14} color="#E2E8F0" />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.toolBtn}
+            accessibilityLabel="Xuất báo cáo chuẩn HL7 FHIR R4"
+            onPress={handleExportFhirR4}
+          >
+            <Download size={13} color="#34D399" />
+            <Text style={[styles.toolBtnText, { color: '#A7F3D0' }]}>Xuất FHIR R4</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
             style={styles.iconBtn}
+            accessibilityLabel="Đặt lại góc nhìn"
             onPress={() => {
               setZoomLevel(1.0);
+              setRotationDeg(0);
+              setFlipH(false);
               setInvertColors(false);
+              setCinePlaying(false);
               setSelectedPreset(DEFAULT_PRESETS[0]);
             }}
           >
@@ -651,7 +902,16 @@ const DicomWebViewer = ({
         {/* Primary Viewport: Current Study */}
         <View
           style={[styles.viewportBox, dualViewport && styles.viewportHalf]}
-          {...(Platform.OS === 'web' ? { onWheel: handleWheelScroll } : {})}
+          {...(Platform.OS === 'web'
+            ? {
+                onWheel: handleWheelScroll,
+                onMouseDown: handleWlMouseDown,
+                onMouseMove: handleWlMouseMove,
+                onMouseUp: handleWlMouseUp,
+                onMouseLeave: handleWlMouseUp,
+                onContextMenu: (e) => e.preventDefault?.(),
+              }
+            : {})}
         >
           {/* Corner HUD Overlays (Standard PACS DICOM Tag Overlay) */}
           <View style={styles.hudTopLeft}>
@@ -679,7 +939,7 @@ const DicomWebViewer = ({
             }}
           >
             {displayedSliceUri ? (
-              <View style={[styles.canvasZoomWrap, { transform: [{ scale: zoomLevel }] }]}>
+              <View style={[styles.canvasZoomWrap, { transform: canvasTransforms }]}>
                 <Image
                   source={{ uri: displayedSliceUri }}
                   style={[styles.dicomImage, webFilterOnlyStyle]}
@@ -692,6 +952,14 @@ const DicomWebViewer = ({
                     }
                   }}
                 />
+                {showHeatmap && heatmapLayerUri && baseSliceUri && (
+                  <Image
+                    pointerEvents="none"
+                    source={{ uri: heatmapLayerUri }}
+                    style={[styles.heatmapOverlayImg, { opacity: heatmapOpacity }]}
+                    resizeMode="contain"
+                  />
+                )}
                 <View pointerEvents="none" style={[styles.overlayRenderBox, overlayRenderRect]}>
                   {/* Original AI Ghost Box when Doctor has overridden the box */}
                   {showAiOverlay && isDoctorEdited && aiGhostBox && (
@@ -738,7 +1006,9 @@ const DicomWebViewer = ({
                         <Text style={styles.aiBoxTagText}>
                           {isDoctorEdited ? 'BS HIỆU CHỈNH: ' : 'AI: '}
                           {(aiClassName || 'TUMOR').toUpperCase()}
-                          {!isDoctorEdited && aiConfidence ? ` (${aiConfidence}%)` : ''}
+                          {!isDoctorEdited && aiConfidence
+                            ? ` (${aiConfidence <= 1 ? Math.round(aiConfidence * 100) : Math.round(aiConfidence)}%)`
+                            : ''}
                         </Text>
                       </View>
                     </View>
@@ -764,7 +1034,7 @@ const DicomWebViewer = ({
                 <Text style={styles.sliceStatusPillText}>
                   {isDoctorEdited
                     ? `BS hiệu chỉnh: KHÔNG THẤY U${aiRawClassName && aiRawClassName !== 'notumor' ? ` (AI cũ: ${aiRawClassName.toUpperCase()})` : ''}`
-                    : `AI lát #${currentGlobalSliceIdx + 1}: Bình thường${aiConfidence ? ` (${aiConfidence}%)` : ''}`}
+                    : `AI lát #${currentGlobalSliceIdx + 1}: Bình thường${aiConfidence ? ` (${aiConfidence <= 1 ? Math.round(aiConfidence * 100) : Math.round(aiConfidence)}%)` : ''}`}
                 </Text>
               </View>
             )}
@@ -794,7 +1064,14 @@ const DicomWebViewer = ({
           </View>
 
           <View style={styles.hudBottomRight}>
-            <Text style={styles.hudOrientationText}>R — L | A — P</Text>
+            <Text style={styles.hudOrientationText}>
+              {computeOrientationLabel({
+                rotationDeg,
+                flipH,
+                seriesType: activeSeries?.seriesType,
+                imageOrientationPatient: currentSlice?.metadata?.imageOrientationPatient || null,
+              })}
+            </Text>
           </View>
         </View>
 
@@ -829,15 +1106,9 @@ const DicomWebViewer = ({
             </View>
 
             <View style={styles.canvasCenter}>
-              {priorStudy?.representativeSliceUrl || priorStudy?.images?.[0] || currentSlice?.imageUrl ? (
+              {syncedPriorImageUrl ? (
                 <Image
-                  source={{
-                    uri: resolveUrl(
-                      priorStudy?.representativeSliceUrl ||
-                        priorStudy?.images?.[0] ||
-                        currentSlice?.imageUrl
-                    ),
-                  }}
+                  source={{ uri: syncedPriorImageUrl }}
                   style={[styles.dicomImage, webFilterStyle]}
                   resizeMode="contain"
                 />
@@ -848,6 +1119,9 @@ const DicomWebViewer = ({
 
             <View style={styles.hudBottomLeft}>
               <Text style={styles.hudText}>
+                {Array.isArray(priorStudy?.images) && priorStudy.images.length > 1
+                  ? `Đồng bộ lát #${syncedPriorSliceIdx + 1}/${priorStudy.images.length} • `
+                  : ''}
                 {priorStudy?.conclusion
                   ? `Kết luận cũ: ${priorStudy.conclusion}`
                   : 'So sánh đồng bộ lát cắt T1C+ / FLAIR'}
@@ -856,6 +1130,72 @@ const DicomWebViewer = ({
           </View>
         )}
       </View>
+
+      {/* AI Quality & Uncertainty Gate Banner */}
+      {qualityGate.level === 'warning' && (
+        <View style={styles.qualityGateBanner}>
+          <AlertTriangle size={14} color="#FDE047" />
+          <Text style={styles.qualityGateText}>{qualityGate.warnings.join(' • ')}</Text>
+        </View>
+      )}
+
+      {/* AI Tumor Distribution Timeline + Jump to Peak Slice */}
+      {slices.length > 1 && tumorTimeline.tumorSliceCount > 0 && (
+        <View style={styles.tumorTimelineBox}>
+          <View style={styles.tumorTimelineHeader}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Sparkles size={13} color="#F87171" />
+              <Text style={styles.tumorTimelineTitle}>
+                Phân bố tổn thương AI: {tumorTimeline.tumorSliceCount}/{slices.length} lát có nghi ngờ u
+                {tumorTimeline.lowConfidenceCount > 0 ? ` • ${tumorTimeline.lowConfidenceCount} lát cần kiểm tra kỹ` : ''}
+              </Text>
+            </View>
+            {tumorTimeline.peakSliceIdx >= 0 && (
+              <TouchableOpacity
+                style={styles.peakSliceBtn}
+                onPress={() => {
+                  setCinePlaying(false);
+                  setActiveSliceIdx(tumorTimeline.peakSliceIdx);
+                }}
+              >
+                <Crosshair size={12} color="#0F172A" />
+                <Text style={styles.peakSliceBtnText}>
+                  Tới lát u lớn nhất (#{tumorTimeline.peakSliceIdx + 1})
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          <View style={styles.tumorTimelineBars}>
+            {tumorTimeline.items.map((item) => {
+              const isCur = item.sliceIdx === safeSliceIdx;
+              const isPeak = item.sliceIdx === tumorTimeline.peakSliceIdx;
+              const barColor = !item.hasTumor
+                ? '#334155'
+                : item.confidence > 0 && item.confidence < 0.7
+                ? '#F59E0B'
+                : isPeak
+                ? '#EF4444'
+                : '#FB7185';
+              const barHeight = !item.hasTumor
+                ? 6
+                : Math.max(10, Math.min(24, Math.round(10 + (item.boxArea > 0 ? Math.min(1, item.boxArea * 6) * 14 : item.confidence * 14))));
+              return (
+                <TouchableOpacity
+                  key={item.sliceIdx}
+                  accessibilityLabel={`Lát ${item.sliceIdx + 1}`}
+                  style={[styles.timelineBarSlot, isCur && styles.timelineBarSlotActive]}
+                  onPress={() => {
+                    setCinePlaying(false);
+                    setActiveSliceIdx(item.sliceIdx);
+                  }}
+                >
+                  <View style={[styles.timelineBarFill, { height: barHeight, backgroundColor: barColor }]} />
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </View>
+      )}
 
       {/* Slice Stack Scrubber Bar */}
       <View style={styles.scrubberBar}>
@@ -908,6 +1248,14 @@ const DicomWebViewer = ({
         </TouchableOpacity>
       </View>
 
+      {Platform.OS === 'web' && (
+        <View style={styles.shortcutHintBar}>
+          <Text style={styles.shortcutHintText}>
+            Phím tắt PACS: ↑↓ Chuyển lát • Space Cine • I Âm bản • H Heatmap • R Đặt lại • Giữ chuột phải kéo chỉnh W/L
+          </Text>
+        </View>
+      )}
+
       {/* Interactive 2D Caliper & RANO Calculator Panel */}
       {(caliperMode || dualViewport) && (
         <View style={styles.caliperPanel}>
@@ -918,10 +1266,18 @@ const DicomWebViewer = ({
                 THƯỚC ĐO HAI ĐƯỜNG KÍNH VUÔNG GÓC (d₁ × d₂) & ĐÁNH GIÁ ĐÁP ỨNG RANO
               </Text>
             </View>
-            <View style={[styles.ranoStatusChip, { backgroundColor: ranoBadge.bg }]}>
-              <Text style={[styles.ranoStatusChipText, { color: ranoBadge.text }]}>
-                {ranoBadge.label}
-              </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {aiBox && (
+                <TouchableOpacity style={styles.autoMeasureBtn} onPress={handleAutoMeasureFromRoi}>
+                  <Crosshair size={13} color="#0F172A" />
+                  <Text style={styles.autoMeasureBtnText}>Tự đo từ khung ROI (mm)</Text>
+                </TouchableOpacity>
+              )}
+              <View style={[styles.ranoStatusChip, { backgroundColor: ranoBadge.bg }]}>
+                <Text style={[styles.ranoStatusChipText, { color: ranoBadge.text }]}>
+                  {ranoBadge.label}
+                </Text>
+              </View>
             </View>
           </View>
 
@@ -966,6 +1322,15 @@ const DicomWebViewer = ({
               <Text style={styles.caliperInputLabel}>Tích d₁×d₂ kỳ hiện tại</Text>
               <View style={styles.caliperComputedBox}>
                 <Text style={styles.caliperComputedVal}>{ranoEval.crossProductMm2} mm²</Text>
+              </View>
+            </View>
+
+            <View style={styles.caliperInputGroup}>
+              <Text style={styles.caliperInputLabel}>Thể tích u (ABC/2)</Text>
+              <View style={styles.caliperComputedBox}>
+                <Text style={[styles.caliperComputedVal, { color: '#A7F3D0' }]}>
+                  {abc2VolumeCm3 > 0 ? `${abc2VolumeCm3} cm³` : '—'}
+                </Text>
               </View>
             </View>
 
@@ -1073,6 +1438,9 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
+    width: '100%',
+    maxWidth: '100%',
+    flexShrink: 1,
   },
   toolBtn: {
     flexDirection: 'row',
@@ -1566,6 +1934,115 @@ const styles = StyleSheet.create({
     color: '#0F172A',
     fontSize: 13,
     fontWeight: '800',
+  },
+  heatmapOverlayImg: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: '100%',
+    height: '100%',
+  },
+  qualityGateBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#422006',
+    borderTopWidth: 1,
+    borderColor: '#CA8A04',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  qualityGateText: {
+    color: '#FEF08A',
+    fontSize: 12,
+    fontWeight: '600',
+    flex: 1,
+  },
+  tumorTimelineBox: {
+    backgroundColor: '#0B1325',
+    borderTopWidth: 1,
+    borderColor: '#1E293B',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  tumorTimelineHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  tumorTimelineTitle: {
+    color: '#E2E8F0',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  peakSliceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#38BDF8',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  peakSliceBtnText: {
+    color: '#0F172A',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  tumorTimelineBars: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 2,
+    height: 28,
+  },
+  timelineBarSlot: {
+    flex: 1,
+    minWidth: 6,
+    height: 28,
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    borderRadius: 3,
+    paddingVertical: 1,
+  },
+  timelineBarSlotActive: {
+    backgroundColor: 'rgba(56, 189, 248, 0.22)',
+    borderWidth: 1,
+    borderColor: '#38BDF8',
+  },
+  timelineBarFill: {
+    width: '78%',
+    borderRadius: 2,
+  },
+  autoMeasureBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#34D399',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  autoMeasureBtnText: {
+    color: '#0F172A',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  shortcutHintBar: {
+    backgroundColor: '#090F1D',
+    borderTopWidth: 1,
+    borderColor: '#1E293B',
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+  },
+  shortcutHintText: {
+    color: '#64748B',
+    fontSize: 11,
+    textAlign: 'center',
   },
 });
 

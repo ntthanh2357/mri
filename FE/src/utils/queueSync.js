@@ -54,6 +54,11 @@ export const subscribeQueueSync = ({
   let throttleTimer = null;
   let lastSyncAt = 0;
   let attempt = 0;
+  let connecting = false;
+  let sseConnected = false;
+  let appInBackground = AppState?.currentState ? AppState.currentState !== 'active' : false;
+  let lastPollSyncAt = Date.now();
+  const SSE_BACKOFF_POLL_MS = Math.max(pollMs, 30000);
 
   const triggerSync = () => {
     if (!active || typeof onSync !== 'function') return;
@@ -74,7 +79,7 @@ export const subscribeQueueSync = ({
   };
 
   const scheduleReconnect = () => {
-    if (!active || !streamEnabled) return;
+    if (!active || !streamEnabled || isTabHidden() || appInBackground) return;
     const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
     attempt += 1;
     clearTimeout(reconnectTimer);
@@ -82,18 +87,22 @@ export const subscribeQueueSync = ({
   };
 
   const connectSse = async () => {
-    if (!active || !streamEnabled) return;
+    if (!active || !streamEnabled || connecting) return;
     if (typeof fetch !== 'function' || typeof AbortController === 'undefined') return;
-    if (isTabHidden()) return;
+    if (isTabHidden() || appInBackground) return;
 
-    const token = await getToken().catch(() => null);
-    if (!active || !token) {
-      scheduleReconnect();
-      return;
-    }
-
-    controller = new AbortController();
+    connecting = true;
+    let localController = null;
     try {
+      try { controller?.abort(); } catch {}
+      const token = await getToken().catch(() => null);
+      if (!active || isTabHidden() || appInBackground || !token) {
+        if (active && !isTabHidden() && !appInBackground) scheduleReconnect();
+        return;
+      }
+
+      localController = new AbortController();
+      controller = localController;
       const res = await fetch(`${Config.API_URL}/api/v1/queue-tickets/stream${query}`, {
         method: 'GET',
         headers: {
@@ -102,7 +111,7 @@ export const subscribeQueueSync = ({
           ...clientPlatformHeaders(),
         },
         cache: 'no-store',
-        signal: controller.signal,
+        signal: localController.signal,
       });
 
       if (!active) return;
@@ -123,6 +132,7 @@ export const subscribeQueueSync = ({
       }
 
       attempt = 0;
+      sseConnected = true;
       const reader = res.body.getReader();
       const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
       let buffer = '';
@@ -139,10 +149,16 @@ export const subscribeQueueSync = ({
         }
       }
 
-      if (active) scheduleReconnect();
+      if (active && !isTabHidden() && !appInBackground) scheduleReconnect();
     } catch (err) {
-      if (active && err?.name !== 'AbortError') {
+      if (active && err?.name !== 'AbortError' && !isTabHidden() && !appInBackground) {
         scheduleReconnect();
+      }
+    } finally {
+      sseConnected = false;
+      connecting = false;
+      if (controller === localController) {
+        controller = null;
       }
     }
   };
@@ -151,7 +167,11 @@ export const subscribeQueueSync = ({
 
   const pollTimer = pollMs > 0
     ? setInterval(() => {
-        if (!isTabHidden()) triggerSync();
+        if (isTabHidden() || appInBackground) return;
+        const now = Date.now();
+        if (sseConnected && (now - lastPollSyncAt) < SSE_BACKOFF_POLL_MS) return;
+        lastPollSyncAt = now;
+        triggerSync();
       }, pollMs)
     : null;
 
@@ -162,8 +182,10 @@ export const subscribeQueueSync = ({
 
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
     onFocus = () => {
+      if (!active) return;
       triggerSync();
-      if (streamEnabled && (!controller || controller.signal.aborted)) {
+      if (streamEnabled && !connecting && !sseConnected) {
+        clearTimeout(reconnectTimer);
         attempt = 0;
         connectSse();
       }
@@ -177,14 +199,18 @@ export const subscribeQueueSync = ({
 
     if (typeof document !== 'undefined') {
       onVisibility = () => {
-        if (!document.hidden) {
-          triggerSync();
-          if (streamEnabled) {
-            clearTimeout(reconnectTimer);
-            controller?.abort();
-            attempt = 0;
-            connectSse();
-          }
+        if (!active) return;
+        if (document.hidden) {
+          clearTimeout(reconnectTimer);
+          sseConnected = false;
+          try { controller?.abort(); } catch {}
+          return;
+        }
+        triggerSync();
+        if (streamEnabled && !connecting && !sseConnected) {
+          clearTimeout(reconnectTimer);
+          attempt = 0;
+          connectSse();
         }
       };
       document.addEventListener('visibilitychange', onVisibility);
@@ -203,7 +229,20 @@ export const subscribeQueueSync = ({
 
   const appStateSub = AppState?.addEventListener
     ? AppState.addEventListener('change', (nextState) => {
-        if (nextState === 'active') triggerSync();
+        if (!active) return;
+        appInBackground = nextState !== 'active';
+        if (appInBackground) {
+          clearTimeout(reconnectTimer);
+          sseConnected = false;
+          try { controller?.abort(); } catch {}
+          return;
+        }
+        triggerSync();
+        if (streamEnabled && !connecting && !sseConnected) {
+          clearTimeout(reconnectTimer);
+          attempt = 0;
+          connectSse();
+        }
       })
     : null;
 

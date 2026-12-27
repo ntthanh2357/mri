@@ -8,8 +8,7 @@ const firebaseConfig = {
   projectId: "neuroscanai-fabad",
   storageBucket: "neuroscanai-fabad.firebasestorage.app",
   messagingSenderId: "11307729834",
-  appId: "1:11307729834:web:854429d335a76f463061d3",
-  measurementId: "G-C1QEEXTMY8"
+  appId: "1:11307729834:web:854429d335a76f463061d3"
 };
 
 // Initialize Firebase

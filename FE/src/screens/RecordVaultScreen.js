@@ -1,18 +1,77 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import {
-  StyleSheet, View, Text, ScrollView, TouchableOpacity,
-  SafeAreaView, Modal, Alert, useWindowDimensions, ActivityIndicator,
-  TextInput, Image, Platform,
+  StyleSheet,
+  View,
+  Text,
+  ScrollView,
+  TouchableOpacity,
+  Modal,
+  Alert,
+  useWindowDimensions,
+  ActivityIndicator,
+  TextInput,
+  Image,
+  Platform,
+  Linking,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import * as ImagePicker from 'expo-image-picker';
 import ResponsiveLayout from '../components/ResponsiveLayout';
 import { useDocumentVault } from '../controllers/useDocumentVault';
 import { DOC_TYPE_INFO, GROUPS } from '../models/documentVault.model';
-import { ShieldCheck, Image as ImageIcon, Edit3, Save, Plus } from 'lucide-react';
+import { ShieldCheck, Image as ImageIcon, Camera, FileText, Edit3, Save, Plus } from 'lucide-react';
 import DocTypeIcon from '../components/DocTypeIcon';
 
 const GROUP_ORDER = [1, 2, 3, 5];
+
+const isPdfUri = (uri = '') => /^data:application\/pdf/i.test(uri) || /\.pdf($|\?)/i.test(uri);
+
+const openPdfUri = (uri, fileName) => {
+  if (!uri) return;
+  if (Platform.OS === 'web' && typeof window !== 'undefined') {
+    if (String(uri).startsWith('data:')) {
+      try {
+        const [, b64 = ''] = String(uri).split(',');
+        const binary = window.atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        const opened = window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        if (!opened) {
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = fileName || 'tai-lieu.pdf';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        return;
+      } catch {
+        Alert.alert('Không mở được tệp', 'Tệp PDF lưu trữ bị hỏng hoặc trình duyệt không hỗ trợ.');
+        return;
+      }
+    }
+    window.open(uri, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  if (String(uri).startsWith('data:')) {
+    Alert.alert('Xem tệp PDF', 'Tệp PDF lưu cục bộ dạng Base64 hiện hỗ trợ mở trực tiếp trên trình duyệt Web.');
+    return;
+  }
+  Linking.openURL(uri).catch(() =>
+    Alert.alert('Không mở được tệp', 'Vui lòng thử mở tệp PDF trên trình duyệt Web.')
+  );
+};
+
+const readFileAsDataUrl = (file) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Không đọc được tệp đã chọn.'));
+    reader.readAsDataURL(file);
+  });
 
 const formatDate = (iso) => {
   if (!iso) return '';
@@ -27,6 +86,7 @@ const RecordVaultScreen = ({ navigation }) => {
 
   const [docModal, setDocModal] = useState(null);       // { type, info }
   const [uploadModal, setUploadModal] = useState(null); // { type, info, imageUri }
+  const [previewDoc, setPreviewDoc] = useState(null);   // doc being viewed
   const [hospitalInput, setHospitalInput] = useState('');
   const [dateInput, setDateInput] = useState('');
   const [uploadSaving, setUploadSaving] = useState(false);
@@ -80,15 +140,20 @@ const RecordVaultScreen = ({ navigation }) => {
       const input = document.createElement('input');
       input.type = 'file';
       input.accept = 'image/*,application/pdf';
-      input.onchange = (e) => {
+      input.onchange = async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
-        const uri = URL.createObjectURL(file);
-        const { type, info } = docModal;
-        closeDocModal();
-        setHospitalInput('');
-        setDateInput('');
-        setUploadModal({ type, info, imageUri: uri });
+        try {
+          const uri = await readFileAsDataUrl(file);
+          if (!uri) return;
+          const { type, info } = docModal;
+          closeDocModal();
+          setHospitalInput('');
+          setDateInput('');
+          setUploadModal({ type, info, imageUri: uri, fileName: file.name });
+        } catch {
+          Alert.alert('Lỗi', 'Không đọc được tệp đã chọn.');
+        }
       };
       input.click();
       return;
@@ -126,15 +191,20 @@ const RecordVaultScreen = ({ navigation }) => {
       input.type = 'file';
       input.accept = 'image/*';
       input.capture = 'environment';
-      input.onchange = (e) => {
+      input.onchange = async (e) => {
         const file = e.target.files?.[0];
         if (!file) return;
-        const uri = URL.createObjectURL(file);
-        const { type, info } = docModal;
-        closeDocModal();
-        setHospitalInput('');
-        setDateInput('');
-        setUploadModal({ type, info, imageUri: uri });
+        try {
+          const uri = await readFileAsDataUrl(file);
+          if (!uri) return;
+          const { type, info } = docModal;
+          closeDocModal();
+          setHospitalInput('');
+          setDateInput('');
+          setUploadModal({ type, info, imageUri: uri, fileName: file.name });
+        } catch {
+          Alert.alert('Lỗi', 'Không đọc được ảnh chụp.');
+        }
       };
       input.click();
       return;
@@ -197,14 +267,15 @@ const RecordVaultScreen = ({ navigation }) => {
   return (
     <ResponsiveLayout navigation={navigation} activeRoute="RecordVault">
       <SafeAreaView style={styles.container}>
-        {width <= 768 && (
-          <View style={styles.header}>
-            <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backBtn}>
-              <Text style={styles.backBtnText}>← Quay lại</Text>
-            </TouchableOpacity>
-            <Text style={styles.headerTitle}>Kho Hồ Sơ Sức Khỏe</Text>
-          </View>
-        )}
+        <View style={styles.header}>
+          <TouchableOpacity
+            onPress={() => (navigation.canGoBack() ? navigation.goBack() : navigation.navigate('PatientRecords'))}
+            style={styles.backBtn}
+          >
+            <Text style={styles.backBtnText}>← Quay lại</Text>
+          </TouchableOpacity>
+          <Text style={styles.headerTitle}>Kho Hồ Sơ Sức Khỏe</Text>
+        </View>
 
         <ScrollView contentContainerStyle={styles.scroll}>
           <Text style={styles.pageTitle}>Khai báo bệnh án (Sổ sức khỏe B2C)</Text>
@@ -285,8 +356,16 @@ const RecordVaultScreen = ({ navigation }) => {
                 <TouchableOpacity style={styles.uploadBtn} onPress={handlePickImage} activeOpacity={0.8}>
                   <ImageIcon size={22} color="#0891B2" style={{ marginRight: 8 }} />
                   <View>
-                    <Text style={styles.sheetBtnLabel}>Tải ảnh lên</Text>
-                    <Text style={styles.sheetBtnSub}>Chụp hoặc chọn ảnh/PDF từ thiết bị</Text>
+                    <Text style={styles.sheetBtnLabel}>Tải ảnh / PDF lên</Text>
+                    <Text style={styles.sheetBtnSub}>Chọn ảnh hoặc tệp PDF từ thiết bị</Text>
+                  </View>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.uploadBtn} onPress={handleCameraCapture} activeOpacity={0.8}>
+                  <Camera size={22} color="#0891B2" style={{ marginRight: 8 }} />
+                  <View>
+                    <Text style={styles.sheetBtnLabel}>Chụp ảnh trực tiếp</Text>
+                    <Text style={styles.sheetBtnSub}>Mở camera để chụp tài liệu y tế</Text>
                   </View>
                 </TouchableOpacity>
 
@@ -314,6 +393,20 @@ const RecordVaultScreen = ({ navigation }) => {
                           </Text>
                         </View>
                         <View style={styles.savedActions}>
+                          {doc.source === 'upload' && doc.imageUri && (
+                            <TouchableOpacity
+                              style={styles.savedEditBtn}
+                              onPress={() => {
+                                if (isPdfUri(doc.imageUri)) {
+                                  openPdfUri(doc.imageUri, doc.fileName);
+                                } else {
+                                  setPreviewDoc(doc);
+                                }
+                              }}
+                            >
+                              <Text style={styles.savedEditText}>Xem</Text>
+                            </TouchableOpacity>
+                          )}
                           {doc.source === 'manual' && (
                             <TouchableOpacity style={styles.savedEditBtn} onPress={() => handleEditDoc(docModal.type, doc)}>
                               <Text style={styles.savedEditText}>Sửa</Text>
@@ -355,11 +448,20 @@ const RecordVaultScreen = ({ navigation }) => {
                 </View>
 
                 {/* Preview */}
-                <Image
-                  source={{ uri: uploadModal.imageUri }}
-                  style={styles.imagePreview}
-                  resizeMode="contain"
-                />
+                {isPdfUri(uploadModal.imageUri) ? (
+                  <View style={[styles.imagePreview, { alignItems: 'center', justifyContent: 'center', gap: 8 }]}>
+                    <FileText size={36} color="#0891B2" />
+                    <Text style={{ fontSize: 13, fontWeight: '600', color: '#0F172A' }}>
+                      {uploadModal.fileName || 'Tài liệu PDF đã chọn'}
+                    </Text>
+                  </View>
+                ) : (
+                  <Image
+                    source={{ uri: uploadModal.imageUri }}
+                    style={styles.imagePreview}
+                    resizeMode="contain"
+                  />
+                )}
 
                 {/* Metadata fields */}
                 <View style={styles.metaField}>
@@ -395,6 +497,32 @@ const RecordVaultScreen = ({ navigation }) => {
                 </TouchableOpacity>
                 <TouchableOpacity style={styles.cancelBtn} onPress={() => setUploadModal(null)}>
                   <Text style={styles.cancelBtnText}>Hủy</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+        </Modal>
+
+        {/* ── Saved upload image preview modal ── */}
+        <Modal
+          visible={!!previewDoc}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setPreviewDoc(null)}
+        >
+          <TouchableOpacity style={styles.backdrop} activeOpacity={1} onPress={() => setPreviewDoc(null)} />
+          <View style={styles.sheet}>
+            {previewDoc && (
+              <>
+                <View style={styles.sheetHandle} />
+                <Text style={styles.sheetTitle}>{previewDoc.hospitalName || 'Tài liệu đã lưu'}</Text>
+                <Image
+                  source={{ uri: previewDoc.imageUri }}
+                  style={styles.imagePreview}
+                  resizeMode="contain"
+                />
+                <TouchableOpacity style={styles.cancelBtn} onPress={() => setPreviewDoc(null)}>
+                  <Text style={styles.cancelBtnText}>Đóng</Text>
                 </TouchableOpacity>
               </>
             )}

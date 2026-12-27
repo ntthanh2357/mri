@@ -5,7 +5,6 @@ import {
   Text,
   ScrollView,
   TouchableOpacity,
-  SafeAreaView,
   Image,
   ActivityIndicator,
   TextInput,
@@ -13,6 +12,7 @@ import {
   Platform,
   Animated,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { post } from '../services/api.service';
 import Config from '../constants/config';
 import Colors from '../constants/colors';
@@ -141,11 +141,11 @@ const AIAnalysisScreen = ({ route, navigation }) => {
   const targetActiveRoute = route.params?.activeRoute || (imageUrl ? 'DoctorWorkQueue_examQueue' : 'AIAnalysis');
   const { width } = useWindowDimensions();
   const isDesktop = width > 768;
-  // Bệnh nhân xem bản dễ hiểu; chỉ bác sĩ/admin được duyệt hoặc hiệu chỉnh (khớp quyền ở BE approve-ai/feedback-ai); KTV chỉ xem ảnh chụp và kết quả AI trả về.
+  // Bệnh nhân xem bản dễ hiểu; chỉ bác sĩ / BS CĐHA / Trưởng khoa được duyệt hoặc hiệu chỉnh (khớp quyền ở BE approve-ai/feedback-ai); KTV chỉ xem ảnh chụp và kết quả AI trả về.
   const role = useCurrentRole();
   const isPatient = role === 'patient';
   const isTechnician = role === 'technician';
-  const canReview = ['doctor', 'radiologist', 'department_head', 'admin', 'hospital_admin'].includes(role);
+  const canReview = ['doctor', 'radiologist', 'department_head'].includes(role);
 
   const sliceImages = useMemo(() => {
     if (Array.isArray(routeImages) && routeImages.length > 0) return routeImages;
@@ -293,7 +293,7 @@ const AIAnalysisScreen = ({ route, navigation }) => {
     } catch (err) {
       clearInterval(stepInterval);
       console.error('AI Analysis error:', err);
-      setError('Không thể kết nối đến AI server. Đảm bảo FastAPI đã khởi động trên cổng 8000.');
+      setError('Hệ thống phân tích AI hiện đang tạm bận hoặc chưa sẵn sàng. Vui lòng thử lại sau hoặc xem kết quả bác sĩ đã duyệt.');
       setPhase('result');
     }
   };

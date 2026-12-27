@@ -27,6 +27,7 @@ const MALIGNANCY = [
 ];
 const FILTERS = [
   { value: '', label: 'Tất cả' },
+  { value: 'pending', label: 'Chưa có người đọc' },
   { value: 'in_review', label: 'Đang đọc' },
   { value: 'awaiting_final', label: 'Chờ kết luận' },
   { value: 'completed', label: 'Đã kết luận' },
@@ -141,6 +142,8 @@ const PeerReviewScreen = ({ navigation }) => {
     const isPrimary = !!review.primaryDoctorId && String(review.primaryDoctorId?._id || review.primaryDoctorId) === myId;
     const canFinalize = open && READER_ROLES.includes(me?.role) && !isPrimary && (review.readings || []).some((r) => r.submittedAt);
     const image = review.imagingResultId || {};
+    const imageId = typeof review.imagingResultId === 'object' ? review.imagingResultId?._id : review.imagingResultId;
+    const openImagingFilm = () => navigation.navigate('ImagingResult', { imagingResultId: imageId, activeRoute: 'PeerReview' });
     return (
       <WorkCard key={review._id} tone={conflicting && open ? 'alert' : undefined}>
         <View style={w.head}>
@@ -170,6 +173,7 @@ const PeerReviewScreen = ({ navigation }) => {
             />
             <View style={w.actions}>
               <WorkButton label="Nộp kết quả đọc" busy={busy === review._id} onPress={() => submitReading(review)} />
+              {imageId ? <WorkButton label="Xem phim MRI" variant="ghost" onPress={openImagingFilm} /> : null}
               <WorkButton label="Hủy" variant="ghost" onPress={() => setReadingFor(null)} />
             </View>
           </View>
@@ -178,11 +182,13 @@ const PeerReviewScreen = ({ navigation }) => {
             <WorkField label="Kết luận cuối" multiline value={finalText} onChangeText={setFinalText} />
             <View style={w.actions}>
               <WorkButton label="Lưu kết luận cuối" busy={busy === review._id} onPress={() => submitFinal(review)} />
+              {imageId ? <WorkButton label="Xem phim MRI" variant="ghost" onPress={openImagingFilm} /> : null}
               <WorkButton label="Hủy" variant="ghost" onPress={() => setFinalFor(null)} />
             </View>
           </View>
         ) : (
           <View style={w.actions}>
+            {imageId ? <WorkButton label="Xem phim MRI" variant="ghost" onPress={openImagingFilm} /> : null}
             {canRead ? <WorkButton label="Đọc độc lập" onPress={() => { setForm(emptyForm); setReadingFor(review._id); }} /> : null}
             {review.status === 'awaiting_final' && canFinalize ? <WorkButton label="Kết luận cuối" variant={canRead ? 'ghost' : 'primary'} onPress={() => { setFinalText(''); setFinalFor(review._id); }} /> : null}
           </View>
