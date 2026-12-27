@@ -1,13 +1,13 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * HospitalBed — Quản lý giường bệnh (Module Q.1, Q.2, Q.3)
  */
 const hospitalBedSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
-    departmentId: { type: String, required: true, index: true }, // VD: "KNT" (Khoa Ngoại thần kinh)
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
+    departmentId: { type: String, required: true }, // VD: "KNT" (Khoa Ngoại thần kinh)
     departmentName: { type: String, default: "" },               // Tên khoa hiển thị
     bedNumber: { type: String, required: true },                  // Số giường: "A01", "B12"
     roomNumber: { type: String, default: "" },                    // Phòng: "101", "VIP-3"
@@ -61,9 +61,11 @@ const hospitalBedSchema = new Schema(
 );
 
 // Index compound cho tìm kiếm giường trống theo khoa
-hospitalBedSchema.index({ hospitalId: 1, departmentId: 1, status: 1 });
-hospitalBedSchema.index({ hospitalId: 1, bedNumber: 1 });
-hospitalBedSchema.plugin(tenancyPlugin);
+hospitalBedSchema.index({ departmentId: 1, status: 1 });
+hospitalBedSchema.index({ status: 1, reservedUntil: 1 });
+hospitalBedSchema.index({ currentPatientId: 1 });
+hospitalBedSchema.index({ bedNumber: 1 });
+hospitalBedSchema.plugin(patientIsolationPlugin);
 
 export const HospitalBed = model("HospitalBed", hospitalBedSchema);
 export default HospitalBed;

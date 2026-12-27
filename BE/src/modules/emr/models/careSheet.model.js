@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const careSheetSchema = new Schema(
   {
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: 'Hospital',
-      required: true,
-      index: true
+      required: false, default: null
     },
     medicalRecordId: {
       type: Schema.Types.ObjectId,
@@ -105,7 +104,8 @@ const careSheetSchema = new Schema(
   }
 );
 
-careSheetSchema.plugin(tenancyPlugin);
+careSheetSchema.index({ medicalRecordId: 1, createdAt: -1 });
+careSheetSchema.plugin(patientIsolationPlugin);
 
 export const CareSheet = model("CareSheet", careSheetSchema);
 export default CareSheet;

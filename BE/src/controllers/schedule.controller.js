@@ -43,7 +43,7 @@ export const createSchedule = async (req, res) => {
 
     // Verify staff exists and belongs to the same hospital
     const staff = await User.findById(staffId);
-    if (!staff || staff.hospitalId.toString() !== hospitalId.toString()) {
+    if (!staff || !staff.hospitalId || staff.hospitalId.toString() !== hospitalId.toString()) {
       return errorResponse(res, "Nhân sự không tồn tại hoặc không thuộc cơ sở của bạn.", 404);
     }
 
@@ -261,8 +261,15 @@ export const updateSchedule = async (req, res) => {
       return errorResponse(res, "Không có quyền chỉnh sửa lịch này.", 403);
     }
 
-    const { shift, startTime, endTime, notes, status } = req.body;
+    const { shift, startTime, endTime, notes, status, date } = req.body;
 
+    if (date !== undefined && date !== null && date !== "") {
+      if (Number.isNaN(new Date(date).getTime())) {
+        return errorResponse(res, "Ngày không hợp lệ.", 400);
+      }
+      const { startOfDay: parsedDate } = getDayRangeVN(date);
+      schedule.date = parsedDate;
+    }
     if (shift) schedule.shift = shift;
     if (startTime !== undefined) schedule.startTime = startTime;
     if (endTime !== undefined) schedule.endTime = endTime;
@@ -443,6 +450,13 @@ export const cancelMyRegistration = async (req, res) => {
       return errorResponse(res, "Không tìm thấy ca làm việc.", 404);
     }
 
+    if (
+      !["admin", "system_admin"].includes(req.user.role) &&
+      (!req.user.hospitalId || String(schedule.hospitalId) !== String(req.user.hospitalId))
+    ) {
+      return errorResponse(res, "Bạn không thể hủy lịch trực thuộc bệnh viện khác.", 403);
+    }
+
     const isOwner = schedule.staffId.toString() === req.user.id.toString();
     const isAdmin = ["hospital_admin", "admin", "system_admin", "department_head"].includes(req.user.role);
 
@@ -492,22 +506,31 @@ export const createSwapRequest = async (req, res) => {
       return errorResponse(res, "Không tìm thấy ca làm việc thuộc về bạn.", 404);
     }
 
+    if (schedule.status !== "confirmed") {
+      return errorResponse(res, "Chỉ có thể yêu cầu đổi ca đối với ca làm việc đã được xác nhận.", 400);
+    }
+
     if (targetStaffId) {
       if (!isValidObjectId(targetStaffId)) {
         return errorResponse(res, "ID nhân sự đổi cùng không hợp lệ.", 400);
       }
       const targetStaff = await User.findById(targetStaffId);
-      if (!targetStaff || targetStaff.hospitalId.toString() !== hospitalId.toString()) {
+      if (!targetStaff || !targetStaff.hospitalId || targetStaff.hospitalId.toString() !== hospitalId.toString()) {
         return errorResponse(res, "Nhân sự đổi cùng không cùng cơ sở.", 400);
       }
     }
+
+    if (Number.isNaN(new Date(targetDate).getTime())) {
+      return errorResponse(res, "Ngày muốn đổi không hợp lệ.", 400);
+    }
+    const { startOfDay: normalizedTargetDate } = getDayRangeVN(targetDate);
 
     const swapRequest = new SwapRequest({
       hospitalId,
       requesterId,
       scheduleId,
       targetStaffId: targetStaffId || null,
-      targetDate: new Date(targetDate),
+      targetDate: normalizedTargetDate,
       reason: reason || "",
       status: "pending",
     });
@@ -574,6 +597,10 @@ export const reviewSwapRequest = async (req, res) => {
     const { id } = req.params;
     const { status, reviewNotes } = req.body; // status: 'approved' | 'rejected'
 
+    if (!isValidObjectId(id)) {
+      return errorResponse(res, "ID yêu cầu đổi ca không hợp lệ.", 400);
+    }
+
     if (!["approved", "rejected"].includes(status)) {
       return errorResponse(res, "Trạng thái phê duyệt phải là 'approved' hoặc 'rejected'.", 400);
     }
@@ -583,7 +610,7 @@ export const reviewSwapRequest = async (req, res) => {
       return errorResponse(res, "Không tìm thấy yêu cầu đổi ca.", 404);
     }
 
-    if (swapRequest.hospitalId.toString() !== req.user.hospitalId.toString()) {
+    if (!req.user.hospitalId || !swapRequest.hospitalId || swapRequest.hospitalId.toString() !== req.user.hospitalId.toString()) {
       return errorResponse(res, "Không có quyền phê duyệt yêu cầu này.", 403);
     }
 
@@ -591,51 +618,102 @@ export const reviewSwapRequest = async (req, res) => {
       return errorResponse(res, "Yêu cầu này đã được xử lý từ trước.", 400);
     }
 
-    swapRequest.status = status;
-    swapRequest.reviewedBy = req.user.id;
-    swapRequest.reviewNotes = reviewNotes || "";
-
     let shiftDetailsText = "Đổi ca";
     const schedule = await WorkSchedule.findById(swapRequest.scheduleId);
     if (schedule) {
       const formattedDate = new Date(schedule.date).toLocaleDateString("vi-VN");
-      shiftDetailsText = `Ca trực ${schedule.shift === "morning" ? "Sáng" : schedule.shift === "afternoon" ? "Chiều" : schedule.shift === "night" ? "Tối" : "Cả ngày"} ngày ${formattedDate}`;
+      const s = String(schedule.shift || "").toLowerCase();
+      const shiftLabel = s === "morning" || s === "sáng" ? "Sáng"
+        : s === "afternoon" || s === "chiều" ? "Chiều"
+        : s === "night" || s === "tối" ? "Tối"
+        : "Cả ngày";
+      shiftDetailsText = `Ca trực ${shiftLabel} ngày ${formattedDate}`;
     }
 
-    if (status === "approved") {
-      // Perform the actual schedule swap / transfer ownership of schedule
-      if (schedule) {
-        if (swapRequest.targetStaffId) {
-          // If swapping with targetStaffId, check if target staff has a shift at targetDate.
-          // Swap their staff IDs
-          const targetSchedule = await WorkSchedule.findOne({
-            staffId: swapRequest.targetStaffId,
-            date: swapRequest.targetDate,
-            shift: schedule.shift
-          });
+    let targetSchedule = null;
+    let targetStart = null;
+    if (status === "approved" && schedule) {
+      const range = getDayRangeVN(swapRequest.targetDate);
+      targetStart = range.startOfDay;
+      const targetEnd = range.endOfDay;
+      if (swapRequest.targetStaffId) {
+        targetSchedule = await WorkSchedule.findOne({
+          staffId: swapRequest.targetStaffId,
+          date: { $gte: targetStart, $lte: targetEnd },
+          shift: schedule.shift,
+        });
 
-          if (targetSchedule) {
-            // Swap them
-            targetSchedule.staffId = swapRequest.requesterId;
-            await targetSchedule.save();
+        const origRange = getDayRangeVN(schedule.date);
+        const excludeIds = [schedule._id, ...(targetSchedule ? [targetSchedule._id] : [])];
+        const targetConflictOnOrig = await WorkSchedule.findOne({
+          _id: { $nin: excludeIds },
+          staffId: swapRequest.targetStaffId,
+          date: { $gte: origRange.startOfDay, $lte: origRange.endOfDay },
+          shift: schedule.shift,
+        }).lean();
+        if (targetConflictOnOrig) {
+          return errorResponse(res, "Nhân sự nhận đổi ca đã có ca trực trùng vào ngày này.", 409);
+        }
+
+        if (targetSchedule) {
+          const requesterConflictOnTarget = await WorkSchedule.findOne({
+            _id: { $nin: excludeIds },
+            staffId: swapRequest.requesterId,
+            date: { $gte: targetStart, $lte: targetEnd },
+            shift: schedule.shift,
+          }).lean();
+          if (requesterConflictOnTarget) {
+            return errorResponse(res, "Người yêu cầu đã có ca trực trùng vào ngày muốn đổi sang.", 409);
           }
-          
-          schedule.staffId = swapRequest.targetStaffId;
-          // Giữ nguyên ngày của ca gốc (không đổi sang targetDate), chỉ hoán đổi nhân sự
-          await schedule.save();
-        } else {
-          // Giveaway shift / update to targetDate (Đổi ngày ca trực cá nhân)
-          schedule.date = swapRequest.targetDate;
-          await schedule.save();
+        }
+      } else {
+        const conflict = await WorkSchedule.findOne({
+          _id: { $ne: schedule._id },
+          staffId: schedule.staffId,
+          date: { $gte: targetStart, $lte: targetEnd },
+          shift: schedule.shift,
+        }).lean();
+        if (conflict) {
+          return errorResponse(res, "Nhân sự đã có ca trực trùng vào ngày muốn đổi sang.", 409);
         }
       }
     }
 
-    await swapRequest.save();
+    const claimedSwap = await SwapRequest.findOneAndUpdate(
+      { _id: id, hospitalId: req.user.hospitalId, status: "pending" },
+      { $set: { status, reviewedBy: req.user.id, reviewNotes: reviewNotes || "" } },
+      { new: true }
+    );
+    if (!claimedSwap) {
+      return errorResponse(res, "Yêu cầu này đã được xử lý từ trước.", 409);
+    }
+
+    if (status === "approved" && schedule) {
+      try {
+        if (swapRequest.targetStaffId) {
+          if (targetSchedule) {
+            targetSchedule.staffId = swapRequest.requesterId;
+            await targetSchedule.save();
+          }
+          schedule.staffId = swapRequest.targetStaffId;
+          // Giữ nguyên ngày của ca gốc (không đổi sang targetDate), chỉ hoán đổi nhân sự
+          await schedule.save();
+        } else {
+          schedule.date = targetStart;
+          await schedule.save();
+        }
+      } catch (mutateErr) {
+        await SwapRequest.updateOne(
+          { _id: id },
+          { $set: { status: "pending", reviewedBy: null, reviewNotes: "" } }
+        ).catch(() => {});
+        throw mutateErr;
+      }
+    }
 
     // ── Gửi email thông báo tự động tới nhân viên ────────────────────────────
     try {
-      const requester = await User.findById(swapRequest.requesterId).lean();
+      const requester = await User.findById(claimedSwap.requesterId).lean();
       if (requester && requester.email) {
         const staffName = requester.profile?.name || requester.profile?.fullName || "Bác sĩ";
         // Gửi email không chặn luồng chính (fire-and-forget)
@@ -652,7 +730,7 @@ export const reviewSwapRequest = async (req, res) => {
     }
     // ─────────────────────────────────────────────────────────────────────────
 
-    return successResponse(res, { swapRequest }, `Đã ${status === "approved" ? "phê duyệt" : "từ chối"} yêu cầu đổi ca trực thành công!`);
+    return successResponse(res, { swapRequest: claimedSwap }, `Đã ${status === "approved" ? "phê duyệt" : "từ chối"} yêu cầu đổi ca trực thành công!`);
   } catch (error) {
     console.error("Lỗi reviewSwapRequest:", error);
     return errorResponse(res, "Lỗi hệ thống.", inputErrorStatus(res, error));

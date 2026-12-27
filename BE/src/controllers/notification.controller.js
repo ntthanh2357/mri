@@ -59,12 +59,13 @@ export const getNotifications = async (req, res) => {
       filter.isRead = false;
     }
 
-    const notifications = await Notification.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(50) // limit to recent 50
-      .lean();
-
-    const unreadCount = await Notification.countDocuments({ recipientId, isRead: false });
+    const [notifications, unreadCount] = await Promise.all([
+      Notification.find(filter)
+        .sort({ createdAt: -1 })
+        .limit(50) // limit to recent 50
+        .lean(),
+      Notification.countDocuments({ recipientId, isRead: false }),
+    ]);
 
     return successResponse(res, { notifications, unreadCount }, "Lấy danh sách thông báo thành công.");
   } catch (error) {

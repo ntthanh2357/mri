@@ -24,7 +24,7 @@ const run = async () => {
 
   const visits = await Visit.find({ "vitals.pulse": { $ne: null }, "vitals.bloodPressure": { $nin: ["", null] } })
     .select("hospitalId patientId vitals createdAt")
-    .setOptions({ bypassTenancy: true });
+    ;
 
   let eligible = 0, alreadySynced = 0, skipped = 0, written = 0;
   for (const visit of visits) {
@@ -40,7 +40,7 @@ const run = async () => {
   console.log(`  Đã có trong VitalSign: ${alreadySynced}  |  ${APPLY ? "Đã chép" : "Sẽ chép"}: ${APPLY ? written : eligible - alreadySynced}`);
 };
 
-tenantStorage.run({ bypassTenancy: true, isSuperAdmin: true }, async () => {
+tenantStorage.run({ isSuperAdmin: true }, async () => {
   try {
     await run();
   } catch (err) {

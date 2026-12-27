@@ -29,9 +29,8 @@ const PRIVATE_HOST_PATTERNS = [
   /^169\.254\./, // link-local + cloud metadata 169.254.169.254
   /^172\.(1[6-9]|2\d|3[01])\./,
   /^\[?::1\]?$/,
-  /^\[?fc00:/i,
-  /^\[?fd[0-9a-f]{2}:/i,
-  /^\[?fe80:/i,
+  /^\[?f[cd][0-9a-f]{2}:/i,
+  /^\[?fe[89ab][0-9a-f]:/i,
   /\.internal$/i,
   /\.local$/i,
 ];
@@ -44,11 +43,23 @@ export const isPrivateHostname = (hostname = "") => {
 /** IP sau khi phân giải DNS cũng phải kiểm tra (chặn DNS trỏ về mạng nội bộ). */
 export const isPrivateIp = (address = "") => {
   let ip = String(address).trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip.startsWith("::ffff:")) ip = ip.slice("::ffff:".length); // IPv4-mapped IPv6
+  if (ip.startsWith("::ffff:")) {
+    const tail = ip.slice("::ffff:".length);
+    // Support both dotted-quad (::ffff:127.0.0.1) and hex-pair (::ffff:7f00:0001) IPv4-mapped IPv6
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16);
+      const lo = parseInt(hexMatch[2], 16);
+      ip = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    } else {
+      ip = tail;
+    }
+  }
   return [
     /^127\./, /^0\./, /^10\./, /^192\.168\./, /^169\.254\./,
     /^172\.(1[6-9]|2\d|3[01])\./,
-    /^::$/, /^::1$/, /^fc00:/i, /^fd[0-9a-f]{2}:/i, /^fe80:/i,
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, // RFC 6598 CGNAT
+    /^::$/, /^::1$/, /^f[cd][0-9a-f]{2}:/i, /^fe[89ab][0-9a-f]:/i,
   ].some((re) => re.test(ip));
 };
 
@@ -204,14 +215,42 @@ export const loadImageBuffer = async (imageUrl, { maxBytes = MAX_REMOTE_IMAGE_BY
     throw err;
   }
 
-  const downloadRes = await fetch(value, { redirect: "follow", signal: AbortSignal.timeout(15000) });
-
-  // Chặn redirect dẫn tới mạng nội bộ
-  try {
-    const finalUrl = new URL(downloadRes.url || value);
-    await assertPublicHostname(finalUrl.hostname);
-  } catch (e) {
-    if (e.statusCode) throw e;
+  // Manual redirect loop (max 3 hops): xác thực từng đích redirect TRƯỚC khi gửi request (chống Blind SSRF)
+  let currentUrl = url;
+  let downloadRes;
+  const MAX_REDIRECTS = 3;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    downloadRes = await fetch(currentUrl.toString(), { redirect: "manual", signal: AbortSignal.timeout(15000) });
+    if (downloadRes.status >= 300 && downloadRes.status < 400) {
+      const location = downloadRes.headers.get("location");
+      if (!location || hop === MAX_REDIRECTS) {
+        const err = new Error("Quá nhiều chuyển hướng hoặc chuyển hướng không hợp lệ khi tải ảnh.");
+        err.statusCode = 400;
+        throw err;
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        const err = new Error("Đường dẫn chuyển hướng ảnh không hợp lệ.");
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!["http:", "https:"].includes(nextUrl.protocol)) {
+        const err = new Error("Không cho phép tải ảnh từ địa chỉ mạng nội bộ hoặc giao thức không hợp lệ.");
+        err.statusCode = 400;
+        throw err;
+      }
+      await assertPublicHostname(nextUrl.hostname);
+      if (allowlist.length > 0 && !allowlist.some((h) => nextUrl.hostname.toLowerCase() === h || nextUrl.hostname.toLowerCase().endsWith(`.${h}`))) {
+        const err = new Error("Tên miền của ảnh không nằm trong danh sách cho phép.");
+        err.statusCode = 400;
+        throw err;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    break;
   }
 
   if (!downloadRes.ok) {
@@ -234,16 +273,43 @@ export const loadImageBuffer = async (imageUrl, { maxBytes = MAX_REMOTE_IMAGE_BY
     throw err;
   }
 
-  const arrayBuffer = await downloadRes.arrayBuffer();
-  if (arrayBuffer.byteLength > maxBytes) {
-    const err = new Error("Tệp ảnh vượt quá dung lượng cho phép để phân tích AI.");
-    err.statusCode = 413;
-    throw err;
+  // Đọc stream có giới hạn dung lượng cứng để chống OOM khi server trả chunked không kèm Content-Length
+  let buffer;
+  if (downloadRes.body && typeof downloadRes.body.getReader === "function") {
+    const reader = downloadRes.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value);
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          const err = new Error("Tệp ảnh vượt quá dung lượng cho phép để phân tích AI.");
+          err.statusCode = 413;
+          throw err;
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buffer = Buffer.concat(chunks, totalBytes);
+  } else {
+    const arrayBuffer = await downloadRes.arrayBuffer();
+    if (arrayBuffer.byteLength > maxBytes) {
+      const err = new Error("Tệp ảnh vượt quá dung lượng cho phép để phân tích AI.");
+      err.statusCode = 413;
+      throw err;
+    }
+    buffer = Buffer.from(arrayBuffer);
   }
 
   return {
-    buffer: Buffer.from(arrayBuffer),
-    fileName: path.basename(url.pathname) || "scan.jpg",
+    buffer,
+    fileName: path.basename(currentUrl.pathname) || "scan.jpg",
     mimeType: contentType.split(";")[0],
   };
 };

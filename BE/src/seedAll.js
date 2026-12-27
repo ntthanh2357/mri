@@ -55,7 +55,7 @@ dotenv.config();
 const MONGO_URI = process.env.MONGO_URI;
 
 const seedComprehensiveDatabase = async () => {
-  return tenantStorage.run({ bypassTenancy: true, isSuperAdmin: true }, async () => {
+  return tenantStorage.run({ isSuperAdmin: true }, async () => {
     try {
       console.log("================================================================================");
       console.log("🚀 STARTING COMPREHENSIVE FULL DATABASE SEEDING (EXCLUDING MRI IMAGE SLICES)");

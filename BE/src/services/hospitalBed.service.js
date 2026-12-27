@@ -13,19 +13,27 @@ export const getBedsService = async ({ hospitalId, filters = {} }) => {
     throw err;
   }
 
-  // Tự động thu hồi các giường giữ chỗ đã quá hạn
-  await HospitalBed.updateMany(
-    { hospitalId, status: 'reserved', reservedUntil: { $lt: new Date() } },
-    {
-      $set: {
-        status: 'available',
-        reservedUntil: null,
-        reservedForPatientId: null,
-        reservedForVisitId: null,
-        reserveReason: null
+  // Tự động thu hồi các giường giữ chỗ đã quá hạn (chỉ update khi thực sự có bản ghi quá hạn)
+  const now = new Date();
+  const hasExpiredReservation = await HospitalBed.exists({
+    hospitalId,
+    status: 'reserved',
+    reservedUntil: { $lt: now },
+  });
+  if (hasExpiredReservation) {
+    await HospitalBed.updateMany(
+      { hospitalId, status: 'reserved', reservedUntil: { $lt: now } },
+      {
+        $set: {
+          status: 'available',
+          reservedUntil: null,
+          reservedForPatientId: null,
+          reservedForVisitId: null,
+          reserveReason: null
+        }
       }
-    }
-  );
+    );
+  }
 
   const { departmentId, status, type } = filters;
   const query = { hospitalId };
@@ -102,7 +110,7 @@ export const createBedService = async ({ hospitalId, role, bedData }) => {
  * Tự động thu hồi và tái sử dụng nguyên tử nếu giường cũ đã hết hạn giữ chỗ
  */
 export const reserveBedAtomicService = async ({ bedId, hospitalId, user, reserveData }) => {
-  if (!["doctor", "nurse", "admin", "hospital_admin", "receptionist"].includes(user?.role)) {
+  if (!["doctor", "nurse", "department_head", "admin", "hospital_admin", "receptionist"].includes(user?.role)) {
     const err = new Error("Không có quyền giữ chỗ giường bệnh.");
     err.statusCode = 403;
     throw err;
@@ -112,12 +120,16 @@ export const reserveBedAtomicService = async ({ bedId, hospitalId, user, reserve
     visitId,
     patientId,
     holdHours = 4,
-    reserveReason = 'emergency',
+    reserveReason,
+    reason = "",
     notes = ""
   } = reserveData;
 
+  const effectiveReason = reserveReason || (Number(holdHours) > 24 ? 'scheduled_craniotomy' : 'emergency');
+  const effectiveNotes = notes || reason || "";
+
   // Với phẫu thuật mở sọ u não theo kế hoạch (scheduled_craniotomy) cho phép giữ tới 48h
-  const parsedHoldHours = reserveReason === 'scheduled_craniotomy'
+  const parsedHoldHours = effectiveReason === 'scheduled_craniotomy'
     ? Math.min(Math.max(Number(holdHours) || 24, 1), 48)
     : Math.min(Math.max(Number(holdHours) || 4, 1), 24);
 
@@ -137,12 +149,12 @@ export const reserveBedAtomicService = async ({ bedId, hospitalId, user, reserve
       $set: {
         status: 'reserved',
         reservedUntil,
-        reserveReason,
+        reserveReason: effectiveReason,
         reservedForVisitId: visitId || null,
         reservedForPatientId: patientId || null,
         reservedByUserId: (user?.id && mongoose.isValidObjectId(user.id)) ? user.id : null,
         reservedAt: new Date(),
-        ...(notes ? { notes } : {})
+        ...(effectiveNotes ? { notes: effectiveNotes } : {})
       }
     },
     { new: true }
@@ -189,7 +201,7 @@ export const reserveBedAtomicService = async ({ bedId, hospitalId, user, reserve
  * Thẩm định an toàn lâm sàng bệnh nhân suy giảm miễn dịch nặng u não (hóa trị Temozolomide)
  */
 export const occupyBedAtomicService = async ({ bedId, hospitalId, user, occupyData }) => {
-  if (!["doctor", "nurse", "admin", "hospital_admin"].includes(user?.role)) {
+  if (!["doctor", "nurse", "department_head", "admin", "hospital_admin"].includes(user?.role)) {
     const err = new Error("Không có quyền xếp bệnh nhân vào giường.");
     err.statusCode = 403;
     throw err;
@@ -292,13 +304,14 @@ export const occupyBedAtomicService = async ({ bedId, hospitalId, user, occupyDa
  * Khắc phục triệt để Lost Update bằng findOneAndUpdate nguyên tử có điều kiện trạng thái
  */
 export const releaseBedService = async ({ bedId, hospitalId, user, releaseData = {} }) => {
-  if (!["doctor", "nurse", "admin", "hospital_admin"].includes(user?.role)) {
+  if (!["doctor", "nurse", "department_head", "admin", "hospital_admin"].includes(user?.role)) {
     const err = new Error("Không có quyền trả giường bệnh.");
     err.statusCode = 403;
     throw err;
   }
 
-  const { toCleaning = true, notes = "" } = releaseData;
+  const { toCleaning = true, notes = "", dischargeNotes = "" } = releaseData;
+  const effectiveNotes = notes || dischargeNotes || "";
 
   // Thao tác nguyên tử: Chỉ cập nhật nếu giường đang occupied, reserved, cleaning hoặc maintenance
   const bed = await HospitalBed.findOneAndUpdate(
@@ -318,7 +331,7 @@ export const releaseBedService = async ({ bedId, hospitalId, user, releaseData =
         reservedForPatientId: null,
         reserveReason: null,
         lastOccupiedAt: new Date(),
-        notes: notes || (toCleaning ? "Đang chờ khử khuẩn buồng bệnh" : "Sẵn sàng đón bệnh nhân mới")
+        notes: effectiveNotes || (toCleaning ? "Đang chờ khử khuẩn buồng bệnh" : "Sẵn sàng đón bệnh nhân mới")
       }
     },
     { new: true }
@@ -360,7 +373,7 @@ export const releaseBedService = async ({ bedId, hospitalId, user, releaseData =
  * Chuyển giường từ 'cleaning' hoặc 'maintenance' về 'available' nguyên tử
  */
 export const completeCleaningService = async ({ bedId, hospitalId, user, cleaningData = {} }) => {
-  if (!["doctor", "nurse", "admin", "hospital_admin", "cleaner"].includes(user?.role)) {
+  if (!["doctor", "nurse", "department_head", "admin", "hospital_admin", "cleaner"].includes(user?.role)) {
     const err = new Error("Không có quyền hoàn tất khử khuẩn buồng bệnh.");
     err.statusCode = 403;
     throw err;
@@ -415,7 +428,7 @@ export const completeCleaningService = async ({ bedId, hospitalId, user, cleanin
  * Đảm bảo chuỗi thao tác nguyên tử: Chiếm giường mới thành công trước khi trả giường cũ sang khử khuẩn
  */
 export const transferBedWithinHospitalService = async ({ fromBedId, toBedId, hospitalId, user, transferData = {} }) => {
-  if (!["doctor", "nurse", "admin", "hospital_admin"].includes(user?.role)) {
+  if (!["doctor", "nurse", "department_head", "admin", "hospital_admin"].includes(user?.role)) {
     const err = new Error("Không có quyền điều chuyển giường nội viện.");
     err.statusCode = 403;
     throw err;

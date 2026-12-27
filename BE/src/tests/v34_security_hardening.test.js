@@ -74,7 +74,9 @@ const routeAllows = (router, method, path, role) => {
   let blocked = false;
   const res = { status() { blocked = true; return this; }, json() { return this; } };
   for (const handle of handlers) {
-    if (!/allowedRoles/.test(handle.toString())) continue;
+    const src = handle.toString();
+    if (/authorization/i.test(src)) continue;
+    if (!/allowedRoles|requireSystemAdmin|requireHospitalAdmin|denyPlatform|Yêu cầu quyền Quản trị|Tài khoản Quản trị Hệ thống/i.test(src)) continue;
     handle({ user: { role } }, res, () => {});
     if (blocked) return false;
   }
@@ -455,12 +457,16 @@ describe("v3.4 Vá lỗi bảo mật còn lại", () => {
 
   test("NEW-08, NEW-09: route Drive và số liệu hệ thống có phân quyền; bỏ link chia sẻ giả", () => {
     expect(routeAllows(driveRoutes, "get", "/share-link/:fileId", "patient")).toBeNull();
-    for (const role of ["patient", "cleaner", "pharmacist"]) {
+    for (const role of ["patient", "cleaner", "pharmacist", "hospital_admin"]) {
       expect(routeAllows(driveRoutes, "post", "/run-backup", role)).toBe(false);
       expect(routeAllows(driveRoutes, "get", "/capacity-check", role)).toBe(false);
+    }
+    expect(routeAllows(driveRoutes, "post", "/run-backup", "system_admin")).toBe(true);
+    expect(routeAllows(driveRoutes, "get", "/capacity-check", "system_admin")).toBe(true);
+    for (const role of ["patient", "cleaner", "pharmacist", "hospital_admin"]) {
       expect(routeAllows(supportRoutes, "get", "/system-metrics", role)).toBe(false);
     }
-    expect(routeAllows(supportRoutes, "get", "/system-metrics", "hospital_admin")).toBe(true);
+    expect(routeAllows(supportRoutes, "get", "/system-metrics", "system_admin")).toBe(true);
   });
 
   test("Dung lượng Drive tính từ dữ liệu thật", async () => {

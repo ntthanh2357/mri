@@ -6,6 +6,8 @@ import PDFDocument from "pdfkit";
 import jwt from "jsonwebtoken";
 import { getJwtSecret } from "../config/jwt.config.js";
 import { addSignaturePlaceholder, signPdf, signatureNote } from "./pdfSignature.service.js";
+import storageService from "./storage/storageService.js";
+import { isPrivateIp, loadImageBuffer } from "../utils/imageSource.util.js";
 
 /**
  * UC-PAT-08 — Báo cáo kết quả chụp MRI/CT dạng PDF cho bệnh nhân.
@@ -50,20 +52,48 @@ export const detectImageType = (buf) => {
   return null;
 };
 
-/** Tải tối đa `limit` ảnh (file /uploads cục bộ hoặc URL http/https), bỏ qua ảnh lỗi/không hỗ trợ. */
-export const loadReportImages = async (urls = [], { limit = 2, timeoutMs = 8000 } = {}) => {
+export const isPrivateOrLoopbackHost = (hostname = "") => {
+  const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h === "0.0.0.0" || h === "::1" || h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (isPrivateIp(h)) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  if (/^(fc|fd|fe80):/i.test(h)) return true;
+  return false;
+};
+
+/** Tải tối đa `limit` ảnh (file /uploads cục bộ, /api/v1/storage/files/:fileId hoặc URL http/https công khai), bỏ qua ảnh lỗi/không hỗ trợ. */
+export const loadReportImages = async (urls = [], { limit = 2, maxBytes = 15 * 1024 * 1024 } = {}) => {
   const out = [];
   for (const url of urls) {
     if (out.length >= limit) break;
+    if (typeof url !== "string" || !url.trim()) continue;
     try {
       let buf = null;
-      if (typeof url === "string" && url.startsWith("/uploads/")) {
-        const abs = path.join(BE_ROOT, url);
-        if (!abs.startsWith(path.join(BE_ROOT, "uploads"))) continue; // chặn ../ thoát thư mục
-        if (fs.existsSync(abs)) buf = fs.readFileSync(abs);
-      } else if (typeof url === "string" && /^https?:\/\//.test(url)) {
-        const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-        if (res.ok) buf = Buffer.from(await res.arrayBuffer());
+      const trimmedUrl = url.trim();
+      const isHttpUrl = /^https?:\/\//i.test(trimmedUrl);
+      const cleanPath = trimmedUrl.split("?")[0].split("#")[0].trim();
+
+      if (!isHttpUrl) {
+        const storageMatch = cleanPath.match(/^\/api\/v1\/storage\/files\/([a-zA-Z0-9_-]+)$/i);
+        if (cleanPath.startsWith("/uploads/")) {
+          const uploadsRoot = path.resolve(BE_ROOT, "uploads");
+          const rel = cleanPath.replace(/^\/+uploads\/+/i, "");
+          const abs = path.resolve(uploadsRoot, rel);
+          if (!abs.startsWith(uploadsRoot + path.sep)) continue; // chặn ../ thoát thư mục
+          if (fs.existsSync(abs)) {
+            const stat = fs.statSync(abs);
+            if (stat.size <= maxBytes) buf = fs.readFileSync(abs);
+          }
+        } else if (storageMatch) {
+          const stored = await storageService.getBuffer(storageMatch[1]);
+          if (stored?.buffer && stored.buffer.length <= maxBytes) buf = stored.buffer;
+        }
+      } else {
+        // Dùng chung loadImageBuffer từ imageSource.util.js: DNS SSRF guard (IPv4/IPv6/CGNAT), manual redirect <= 3 hop, bounded stream <= maxBytes
+        const loaded = await loadImageBuffer(trimmedUrl, { maxBytes });
+        buf = loaded?.buffer || null;
       }
       if (detectImageType(buf)) out.push(buf);
     } catch (err) {
@@ -179,13 +209,25 @@ export const buildImagingReportPdf = (imaging = {}, { hospitalName = "", images 
     section("MÔ TẢ HÌNH ẢNH", imaging.findings);
     section("KẾT LUẬN", imaging.conclusion);
 
+    if (imaging.aiReport) {
+      doc.x = left;
+      doc.font("R").fontSize(8.5).fillColor(COLOR.muted).text(
+        "Ghi chú minh bạch AI (Luật Trí tuệ nhân tạo 134/2025/QH15): Quá trình đọc phim có sử dụng công cụ AI hỗ trợ phát hiện tổn thương; kết luận y khoa trong báo cáo này do bác sĩ chuyên khoa thẩm định và chịu trách nhiệm cuối cùng.",
+        left, doc.y, { width, lineGap: 1.5 },
+      );
+      doc.moveDown(0.6);
+    }
+
     // Chữ ký
     if (doc.y + 70 > doc.page.height - doc.page.margins.bottom) doc.addPage();
     doc.x = left;
     doc.font("R").fontSize(9.5).fillColor(COLOR.muted).text(`Ngày báo cáo: ${fmtDate(imaging.reportDate || imaging.signedAt)}`, left, doc.y, { width, align: "right" });
     doc.font("S").fontSize(10.5).fillColor(COLOR.text).text(`Bác sĩ đọc phim: ${imaging.radiologist || "—"}`, { width, align: "right" });
     if (imaging.isSigned) {
-      doc.font("S").fontSize(9.5).fillColor(COLOR.green).text(`Đã ký số điện tử lúc ${fmtDate(imaging.signedAt, true)}`, { width, align: "right" });
+      const signLabel = signer
+        ? `Đã ký số điện tử (PAdES) lúc ${fmtDate(imaging.signedAt, true)}`
+        : `Đã xác thực nội bộ (SHA-256) lúc ${fmtDate(imaging.signedAt, true)}`;
+      doc.font("S").fontSize(9.5).fillColor(COLOR.green).text(signLabel, { width, align: "right" });
     }
 
     // Chân trang

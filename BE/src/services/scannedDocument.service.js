@@ -178,7 +178,7 @@ export const revokeScanConsent = async (patientId, now = new Date()) =>
 const capError = () => httpError(409, `Bạn đã lưu tối đa ${MAX_DOCS} giấy tờ. Hãy xoá bớt giấy tờ cũ trước khi quét thêm.`);
 const aiDown = () => httpError(503, "Dịch vụ đọc chữ đang tạm ngưng. Vui lòng thử lại sau ít phút.");
 
-export const scanDocument = async ({ patientId, hospitalId, buffer, autocrop = true, force = false }, opts = {}) => {
+export const scanDocument = async ({ patientId, hospitalId, buffer, autocrop = true, force = false, replaceDocId = null }, opts = {}) => {
   const { ocr, storage, now } = { ...defaults, now: new Date(), ...opts };
   const kind = imageKind(buffer);
   if (!kind) throw httpError(400, "Chỉ nhận ảnh JPEG, PNG hoặc WEBP.");
@@ -187,7 +187,11 @@ export const scanDocument = async ({ patientId, hospitalId, buffer, autocrop = t
   if (!consent.granted) {
     throw Object.assign(httpError(403, "Bạn cần đồng ý gửi ảnh tới dịch vụ AI đọc chữ trước khi quét giấy tờ."), { code: "CONSENT_REQUIRED" });
   }
-  if ((await ScannedDocument.countDocuments({ patientId })) >= MAX_DOCS) throw capError();
+  const canReplaceTarget = replaceDocId && mongoose.isValidObjectId(replaceDocId)
+    ? Boolean(await ScannedDocument.exists({ _id: replaceDocId, patientId }))
+    : false;
+  const effectiveCap = canReplaceTarget ? MAX_DOCS + 1 : MAX_DOCS;
+  if ((await ScannedDocument.countDocuments({ patientId })) >= effectiveCap) throw capError();
   await consumeScanQuota(patientId, now);
 
   // AI service vừa đọc chữ vừa trả bản ảnh đã chuẩn hoá (bỏ EXIF/GPS, giới hạn kích thước).
@@ -207,10 +211,19 @@ export const scanDocument = async ({ patientId, hospitalId, buffer, autocrop = t
       throw Object.assign(httpError(422, `Máy không đọc chính xác được ảnh này: ${why}. Hãy chụp lại.`), { code: "POOR_QUALITY", reasons });
     }
     if (err.status === 400) throw err;
+    // Lỗi dịch vụ AI (503 / mất kết nối): hoàn lại lượt quét trong ngày để bệnh nhân không bị mất lượt oan
+    await ScanUsage.updateOne(
+      { patientId, day: vnDay(now), count: { $gt: 0 } },
+      { $inc: { count: -1 } }
+    ).catch(() => {});
     console.error("[scanned-document] AI service không dùng được:", err.message);
     throw aiDown();
   }
   if (imageKind(read?.image)?.mime !== "image/jpeg" || read.image.length > MAX_BYTES) {
+    await ScanUsage.updateOne(
+      { patientId, day: vnDay(now), count: { $gt: 0 } },
+      { $inc: { count: -1 } }
+    ).catch(() => {});
     console.error("[scanned-document] AI service trả ảnh chuẩn hoá không hợp lệ");
     throw aiDown();
   }
@@ -245,8 +258,12 @@ export const scanDocument = async ({ patientId, hospitalId, buffer, autocrop = t
       consentGrantedAt: consent.grantedAt,
     });
     // Nhiều yêu cầu chen nhau trong lúc chờ AI có thể cùng lọt qua bước đếm ở trên → đếm lại sau khi tạo
-    if ((await ScannedDocument.countDocuments({ patientId })) > MAX_DOCS) throw capError();
-    return { doc, ocrFailed: Boolean(read.failed), cropped: Boolean(read.cropped), textOnly: Boolean(read.textOnly) };
+    if ((await ScannedDocument.countDocuments({ patientId })) > effectiveCap) throw capError();
+    // Chỉ xoá bản cũ sau khi bản mới đã lưu VÀ đọc được chữ thành công (W3-14)
+    if (canReplaceTarget && !read.failed) {
+      await deleteDocument(patientId, replaceDocId, { storage }).catch(() => {});
+    }
+    return { doc, ocrFailed: Boolean(read.failed), cropped: Boolean(read.cropped), textOnly: Boolean(read.textOnly), replaced: Boolean(canReplaceTarget && !read.failed) };
   } catch (err) {
     if (doc) await ScannedDocument.deleteOne({ _id: doc._id }).catch(() => {});
     await storage.deleteFile(file.fileId).catch(() => {}); // không để file mồ côi

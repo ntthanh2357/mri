@@ -1,4 +1,5 @@
 import { Schema, model } from "mongoose";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 const storedMedicalFileSchema = new Schema(
   {
@@ -68,7 +69,7 @@ const storedMedicalFileSchema = new Schema(
     },
     syncStatus: {
       type: String,
-      enum: ["PENDING", "SYNCED", "FAILED"],
+      enum: ["PENDING", "SYNCED", "FAILED", "SKIPPED_CONSENT"],
       default: "PENDING",
       index: true,
     },
@@ -113,7 +114,6 @@ const storedMedicalFileSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: "Hospital",
       default: null,
-      index: true,
     },
     patientId: {
       type: Schema.Types.ObjectId,
@@ -131,6 +131,10 @@ const storedMedicalFileSchema = new Schema(
     timestamps: true,
   }
 );
+
+storedMedicalFileSchema.index({ category: 1, createdAt: -1 });
+storedMedicalFileSchema.index({ syncStatus: 1, syncRetries: 1, lastSyncAttemptAt: 1 });
+storedMedicalFileSchema.plugin(patientIsolationPlugin);
 
 export const StoredMedicalFile = model("StoredMedicalFile", storedMedicalFileSchema);
 export default StoredMedicalFile;

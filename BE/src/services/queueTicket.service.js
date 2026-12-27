@@ -2,6 +2,8 @@ import { QueueTicket } from "../models/queueTicket.model.js";
 import { QueueCounter } from "../models/queueCounter.model.js";
 import "../models/user.model.js"; // đăng ký model User cho populate
 import { Hospital } from "../models/hospital.model.js";
+import { Visit } from "../models/visit.model.js";
+import { acquireDistributedLock, releaseDistributedLock } from "../models/systemLock.model.js";
 import { publishQueueEvent } from "./queueEvents.service.js";
 
 /**
@@ -75,33 +77,75 @@ export const saveQueueSettings = async (hospitalId, body) => {
 
 const loadDay = async (hospitalId, dateKey) => {
   const [tickets, counter] = await Promise.all([
-    QueueTicket.find({ hospitalId, dateKey }).lean(),
+    QueueTicket.find({ hospitalId, dateKey })
+      .select("_id number status calledAt arrivedAt")
+      .setOptions({ bypassPatientIsolation: true })
+      .lean(),
     QueueCounter.findOne({ hospitalId, dateKey }).lean(),
   ]);
   return { tickets, cursor: counter?.cursor || 0 };
 };
 
+export const findMyTicketToday = async (patientId, now = new Date()) => {
+  const dateKey = todayKey(now);
+  const active = await QueueTicket.findOne({ patientId, dateKey, status: { $in: ACTIVE_STATUSES } })
+    .sort({ createdAt: -1 })
+    .lean();
+  if (active) return active;
+  return QueueTicket.findOne({ patientId, dateKey }).sort({ createdAt: -1 }).lean();
+};
+
 export const takeTicket = async (patientId, hospitalId, now = new Date()) => {
   if (!hospitalId) throw httpError(400, "Vui lòng chọn bệnh viện.");
   const dateKey = todayKey(now);
-  const existing = await QueueTicket.findOne({ patientId, hospitalId, dateKey, status: { $in: ACTIVE_STATUSES } });
-  if (existing) return existing;
-  const counter = await QueueCounter.findOneAndUpdate(
-    { hospitalId, dateKey },
-    { $inc: { lastNumber: 1 }, $setOnInsert: { cursor: 0 } },
-    { upsert: true, new: true }
-  );
-  const ticket = await QueueTicket.create({ hospitalId, patientId, dateKey, number: counter.lastNumber });
-  publishQueueEvent(hospitalId, { type: "ticket.taken", number: ticket.number, dateKey });
-  return ticket;
+  const lockKey = `take_ticket_${dateKey}_${String(patientId)}`;
+  const lock = await acquireDistributedLock(lockKey, { ttlSeconds: 15 });
+  if (!lock.acquired) throw httpError(409, "Đang xử lý yêu cầu lấy số của bạn, vui lòng đợi giây lát.");
+  try {
+    const existingAny = await QueueTicket.findOne({ patientId, dateKey, status: { $in: ACTIVE_STATUSES } }).sort({ createdAt: -1 });
+    if (existingAny) {
+      if (String(existingAny.hospitalId) === String(hospitalId)) return existingAny;
+      throw httpError(409, "Bạn đang có số đang chờ ở một bệnh viện khác hôm nay. Vui lòng huỷ số cũ trước khi lấy số mới.");
+    }
+    let counter = null;
+    for (let i = 0; i < 3; i++) {
+      try {
+        counter = await QueueCounter.findOneAndUpdate(
+          { hospitalId, dateKey },
+          { $inc: { lastNumber: 1 }, $setOnInsert: { cursor: 0, visitLastNumber: 0 } },
+          { upsert: true, new: true }
+        );
+        break;
+      } catch (err) {
+        if (err?.code !== 11000 || i === 2) throw err;
+      }
+    }
+    const ticket = await QueueTicket.create({ hospitalId, patientId, dateKey, number: counter.lastNumber });
+    publishQueueEvent(hospitalId, { type: "ticket.taken", number: ticket.number, dateKey });
+    return ticket;
+  } finally {
+    await releaseDistributedLock(lockKey, lock.holder);
+  }
 };
 
 export const getMyTicket = async (patientId, hospitalId, now = new Date()) => {
   const dateKey = todayKey(now);
-  const ticket = await QueueTicket.findOne({ patientId, hospitalId, dateKey }).sort({ createdAt: -1 }).lean();
-  const [{ tickets, cursor }, { avgServeMinutes }] = await Promise.all([loadDay(hospitalId, dateKey), getQueueSettings(hospitalId)]);
+  const [ticket, { tickets, cursor }, hospital] = await Promise.all([
+    QueueTicket.findOne({ patientId, hospitalId, dateKey }).sort({ createdAt: -1 }).lean(),
+    loadDay(hospitalId, dateKey),
+    Hospital.findById(hospitalId).select("name nameShort queueSettings").lean(),
+  ]);
+  const avgServeMinutes = hospital?.queueSettings?.avgServeMinutes || AVG_SERVE_MINUTES;
+  const hospitalName = hospital?.name || hospital?.nameShort || "";
   const waiting = tickets.filter((t) => ["waiting", "arrived"].includes(t.status)).length;
-  return { ticket, waiting, avgServeMinutes, ...ticketStats(tickets, cursor, ticket && ACTIVE_STATUSES.includes(ticket.status) ? ticket : null, now, avgServeMinutes) };
+  return {
+    ticket,
+    hospitalId: String(hospitalId),
+    hospitalName,
+    waiting,
+    avgServeMinutes,
+    ...ticketStats(tickets, cursor, ticket && ACTIVE_STATUSES.includes(ticket.status) ? ticket : null, now, avgServeMinutes),
+  };
 };
 
 export const cancelMyTicket = async (patientId, hospitalId, now = new Date()) => {
@@ -117,7 +161,50 @@ export const cancelMyTicket = async (patientId, hospitalId, now = new Date()) =>
 
 // ── Lễ tân / điều dưỡng ──────────────────────────────────────────────────────
 
-const PATIENT_FIELDS = "email phone profile.name profile.fullName profile.medicalId profile.phone";
+const PATIENT_FIELDS = "email phone profile.name profile.fullName profile.medicalId profile.phone profile.notificationEmail profile.email";
+
+/** Cấp số thứ tự lượt khám tại quầy (Visit.queueNumber) nguyên tử theo bệnh viện + ngày. */
+export const allocateVisitQueueNumber = async (hospitalId, { startOfDay, endOfDay }, now = new Date()) => {
+  const dateKey = todayKey(now);
+  const existingCounter = await QueueCounter.findOne({ hospitalId, dateKey }).select("visitLastNumber").lean();
+  if (!existingCounter || !existingCounter.visitLastNumber) {
+    const lastTicket = await Visit.findOne({
+      hospitalId,
+      createdAt: { $gte: startOfDay, $lte: endOfDay },
+      queueNumber: { $ne: null },
+    })
+      .sort({ queueNumber: -1 })
+      .select("queueNumber")
+      .setOptions({ bypassPatientIsolation: true })
+      .lean();
+    if (lastTicket?.queueNumber > 0) {
+      for (let i = 0; i < 2; i++) {
+        try {
+          await QueueCounter.findOneAndUpdate(
+            { hospitalId, dateKey },
+            { $max: { visitLastNumber: lastTicket.queueNumber }, $setOnInsert: { lastNumber: 0, cursor: 0 } },
+            { upsert: true, new: true }
+          );
+          break;
+        } catch (err) {
+          if (err?.code !== 11000 || i === 1) throw err;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < 3; i++) {
+    try {
+      const counter = await QueueCounter.findOneAndUpdate(
+        { hospitalId, dateKey },
+        { $inc: { visitLastNumber: 1 }, $setOnInsert: { lastNumber: 0, cursor: 0 } },
+        { upsert: true, new: true }
+      );
+      return counter.visitLastNumber;
+    } catch (err) {
+      if (err?.code !== 11000 || i === 2) throw err;
+    }
+  }
+};
 
 export const listToday = async (hospitalId, now = new Date()) => {
   const dateKey = todayKey(now);
@@ -128,7 +215,7 @@ export const listToday = async (hospitalId, now = new Date()) => {
   ]);
   const cursor = counter?.cursor || 0;
   const next = pickNextTicket(tickets, cursor);
-  return { tickets, current: currentNumber(tickets, cursor), nextNumber: next?.number || null, settings };
+  return { tickets, current: currentNumber(tickets, cursor), cursor, nextNumber: next?.number || null, settings };
 };
 
 export const callNext = async (hospitalId, now = new Date()) => {

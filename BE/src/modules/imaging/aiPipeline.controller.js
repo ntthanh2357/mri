@@ -10,6 +10,7 @@ import { executeAiPredictionInternal, AI_DOCTOR_READ_FROM_STATUSES } from "./ima
 import { buildAiReport, applyAiResultToImaging, markAiAnalysisFailed } from "./aiResult.util.js";
 import { applyMultiSliceAiResultToImaging } from "./multiSliceAi.util.js";
 import { analyzeMultipleSlicesInternal } from "./multiSliceRunner.service.js";
+import { checkPatientConsentForPurpose } from "../emr/consentEnforcement.service.js";
 
 const isObjectId = (v) => /^[a-f\d]{24}$/i.test(String(v || ""));
 
@@ -30,7 +31,7 @@ export const enqueueAiPipelineJob = (aiJob) =>
 // @access Private (Technician, Doctor, Admin)
 export const triggerAiJob = async (req, res) => {
   try {
-    if (!["technician", "doctor", "admin", "hospital_admin"].includes(req.user.role)) {
+    if (!["technician", "doctor", "radiologist", "department_head", "admin", "system_admin", "hospital_admin"].includes(req.user.role)) {
       return errorResponse(res, "Bạn không có quyền kích hoạt AI pipeline.", 403);
     }
 
@@ -48,11 +49,18 @@ export const triggerAiJob = async (req, res) => {
     // Kết quả chụp phải thuộc ĐÚNG lượt khám và viện này (trước đây nhận mã tùy ý: AI có thể ghi vào hồ sơ khác)
     const targetImagingId = imagingResultId || visit.mriOrder?.imagingResultId || null;
     const imaging = targetImagingId
-      ? await ImagingResult.findOne({ _id: targetImagingId, hospitalId, visitId: visit._id }).select("images isSigned").lean()
+      ? await ImagingResult.findOne({ _id: targetImagingId, hospitalId, visitId: visit._id }).select("images isSigned medicalId").lean()
       : null;
     if (!imaging) return errorResponse(res, "Lượt khám chưa có kết quả chụp để phân tích AI.", 404);
     if (!imaging.images?.length) return errorResponse(res, "Kết quả chụp chưa có ảnh lát cắt để phân tích AI.", 400);
     if (imaging.isSigned) return errorResponse(res, "Báo cáo đã ký: không chạy lại AI ghi vào báo cáo.", 409);
+
+    const aiConsent = await checkPatientConsentForPurpose(visit.patientId, "aiAssistedAnalysis", {
+      medicalId: imaging.medicalId,
+    });
+    if (!aiConsent.allowed) {
+      return errorResponse(res, aiConsent.reason, 403);
+    }
 
     // Kiểm tra đã có job đang chạy chưa
     const existingJob = await AiJob.findOne({
@@ -156,7 +164,7 @@ export const getAiReport = async (req, res) => {
 // @access Private (Admin, Technician)
 export const retryAiJob = async (req, res) => {
   try {
-    if (!["technician", "doctor", "admin", "hospital_admin"].includes(req.user.role)) {
+    if (!["technician", "doctor", "radiologist", "department_head", "admin", "system_admin", "hospital_admin"].includes(req.user.role)) {
       return errorResponse(res, "Bạn không có quyền retry AI job.", 403);
     }
 
@@ -223,7 +231,7 @@ export const getAiQueueStats = (req, res) => {
  * đúng ngữ cảnh viện của chính job, để mọi truy vấn có bộ lọc tenancy đúng viện.
  */
 async function processAiJobAsync(jobId) {
-  const meta = await AiJob.findById(jobId).setOptions({ bypassTenancy: true }).select("hospitalId triggeredBy").lean();
+  const meta = await AiJob.findById(jobId).select("hospitalId triggeredBy").lean();
   if (!meta?.hospitalId) return;
   return tenantStorage.run(
     { hospitalId: String(meta.hospitalId), isSuperAdmin: false, role: "technician", userId: String(meta.triggeredBy || "") },
@@ -254,6 +262,28 @@ async function runAiJob(jobId) {
       : null;
     if (!imagingResult) throw new Error("Không tìm thấy kết quả chụp của lượt khám.");
 
+    // Kiểm tra lại đồng ý phân tích AI trước khi gọi AI Engine (phòng bệnh nhân rút đồng ý khi job đang xếp hàng)
+    const visitRef = job.visitId
+      ? await Visit.findOne({ _id: job.visitId, hospitalId: job.hospitalId }).select("patientId").lean()
+      : null;
+    const aiConsent = await checkPatientConsentForPurpose(visitRef?.patientId, "aiAssistedAnalysis", {
+      medicalId: imagingResult.medicalId,
+    });
+    if (!aiConsent.allowed) {
+      job.status = "completed";
+      job.progress = 100;
+      job.completedAt = new Date();
+      job.currentStep = aiConsent.reason || "Đã bỏ qua phân tích AI theo yêu cầu thu hồi đồng ý của bệnh nhân.";
+      await job.save();
+      if (job.visitId) {
+        await Visit.updateOne(
+          { _id: job.visitId, hospitalId: job.hospitalId, status: { $in: AI_DOCTOR_READ_FROM_STATUSES } },
+          { $set: { status: "chờ bác sĩ đọc" } }
+        );
+      }
+      return;
+    }
+
     job.currentStep = "Nạp và kiểm tra dữ liệu hình ảnh MRI";
     job.progress = 25;
     await job.save();
@@ -271,6 +301,8 @@ async function runAiJob(jobId) {
     const actor = { id: String(job.triggeredBy || ""), hospitalId: String(job.hospitalId), role: "technician" };
     const aiReport = await analyzeMultipleSlicesInternal({
       imageUrls: targetUrls,
+      sliceSeriesMeta: imagingResult.dicomMetadata?.sliceSeriesMeta || [],
+      primarySliceIndex: imagingResult.dicomMetadata?.primarySliceIndex ?? null,
       user: actor,
       visitId: null,
       source: "pipeline",

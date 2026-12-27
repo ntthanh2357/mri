@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { protect } from "../middlewares/auth.middleware.js";
+import { protect, denyPlatformAdmin } from "../middlewares/auth.middleware.js";
 import {
   getRevenueReport,
   getAiPerformanceReport,
@@ -10,6 +10,7 @@ import {
 
 const router = Router();
 router.use(protect);
+router.use(denyPlatformAdmin);
 
 router.get("/revenue", getRevenueReport);
 router.get("/ai-performance", getAiPerformanceReport);

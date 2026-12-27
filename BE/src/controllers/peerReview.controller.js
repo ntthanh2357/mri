@@ -44,13 +44,15 @@ export const flagForPeerReview = async (req, res) => {
       type: 'read',
       status: { $in: ['acknowledged', 'in_progress', 'completed'] }
     });
-    const firstReaderId = firstReaderAssignment?.doctorId?.toString() || req.user.id;
+    const signerId = imagingResult.signedByDoctorId?.toString() || imagingResult.signedBy?.toString() || null;
+    const firstReaderId = firstReaderAssignment?.doctorId?.toString() || signerId || req.user.id;
+    const excludedReaderIds = [...new Set([firstReaderId, signerId].filter(Boolean))];
 
-    // Chọn reviewer thứ 2 — bác sĩ khác người đọc/khám đầu
+    // Chọn reviewer thứ 2 — bác sĩ khác người đọc/ký ban đầu
     const reviewer2 = await User.findOne({
       hospitalId,
       role: { $in: ['doctor', 'radiologist', 'department_head'] },
-      _id: { $ne: firstReaderId },
+      _id: { $nin: excludedReaderIds },
       isLocked: false,
     }).lean();
 
@@ -60,6 +62,7 @@ export const flagForPeerReview = async (req, res) => {
       hospitalId,
       imagingResultId,
       visitId: visitId || imagingResult.visitId || null,
+      primaryDoctorId: firstReaderId,
       requestType,
       conflictReason: conflictReason || "",
       reviewerIds,
@@ -188,9 +191,17 @@ export const finalizePeerReview = async (req, res) => {
     if (submittedReadings.length === 0) {
       return errorResponse(res, "Chưa có kết quả đọc độc lập nào, chưa thể kết luận cuối.", 409);
     }
-    // Bác sĩ đọc ban đầu không tự kết luận bình duyệt ca của chính mình
-    if (peerReview.primaryDoctorId && String(peerReview.primaryDoctorId) === String(req.user.id)) {
-      return errorResponse(res, "Bác sĩ đọc ban đầu không được tự kết luận bình duyệt ca của mình.", 403);
+    // Bác sĩ đọc/ký ban đầu không tự kết luận bình duyệt ca của chính mình
+    const img = peerReview.imagingResultId
+      ? await ImagingResult.findOne({ _id: peerReview.imagingResultId, hospitalId: peerReview.hospitalId }).select("signedByDoctorId signedBy").lean()
+      : null;
+    const callerId = String(req.user.id);
+    if (
+      (peerReview.primaryDoctorId && String(peerReview.primaryDoctorId) === callerId) ||
+      (img?.signedByDoctorId && String(img.signedByDoctorId) === callerId) ||
+      (img?.signedBy && String(img.signedBy) === callerId)
+    ) {
+      return errorResponse(res, "Bác sĩ đọc hoặc ký kết quả ban đầu không được tự kết luận bình duyệt ca của mình.", 403);
     }
 
     const { finalConclusion } = req.body;
@@ -225,14 +236,19 @@ export const runRandomQaSampling = async (req, res) => {
     const hospital = await Hospital.findById(hospitalId).lean();
     const qaRate = hospital?.aiThresholds?.qaRate || 5; // Mặc định 5%
 
-    // Lấy tuần hiện tại
+    // Lấy tuần hiện tại (chuẩn ISO week trong năm)
     const now = new Date();
     const monday = new Date(now);
     monday.setDate(now.getDate() - (now.getDay() === 0 ? 6 : now.getDay() - 1));
     const { startOfDay: weekStart } = getDayRangeVN(monday);
     const weekEnd = new Date(weekStart);
     weekEnd.setDate(weekStart.getDate() + 7);
-    const weekKey = `${now.getFullYear()}-W${Math.ceil((weekStart.getDate() + 6 - weekStart.getDay()) / 7).toString().padStart(2, '0')}`;
+    const isoTarget = new Date(Date.UTC(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate()));
+    const isoDay = isoTarget.getUTCDay() || 7;
+    isoTarget.setUTCDate(isoTarget.getUTCDate() + 4 - isoDay);
+    const yearStart = new Date(Date.UTC(isoTarget.getUTCFullYear(), 0, 1));
+    const isoWeekNo = Math.ceil((((isoTarget - yearStart) / 86400000) + 1) / 7);
+    const weekKey = `${isoTarget.getUTCFullYear()}-W${String(isoWeekNo).padStart(2, '0')}`;
 
     // Kiểm tra đã chạy tuần này chưa
     const existingCount = await PeerReview.countDocuments({
@@ -260,14 +276,26 @@ export const runRandomQaSampling = async (req, res) => {
     const shuffled = signedResults.sort(() => Math.random() - 0.5);
     const sampled = shuffled.slice(0, sampleSize);
 
+    const eligibleReviewers = await User.find({
+      hospitalId,
+      role: { $in: ['doctor', 'radiologist', 'department_head'] },
+      isLocked: false,
+    }).select('_id').lean();
+
     const reviews = [];
     for (const result of sampled) {
+      const primaryDocId = result.signedByDoctorId || result.signedBy || null;
+      const candidateReviewer = eligibleReviewers.find((u) => !primaryDocId || String(u._id) !== String(primaryDocId)) || null;
+      const assignedReviewers = candidateReviewer ? [candidateReviewer._id] : [];
       const review = new PeerReview({
         hospitalId,
         imagingResultId: result._id,
+        visitId: result.visitId || null,
+        primaryDoctorId: primaryDocId,
         requestType: 'random_qa',
         samplingWeek: weekKey,
-        status: 'pending',
+        reviewerIds: assignedReviewers,
+        status: assignedReviewers.length ? 'in_review' : 'pending',
         createdBy: req.user.id,
       });
       await review.save();

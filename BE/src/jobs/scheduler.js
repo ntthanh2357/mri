@@ -21,7 +21,7 @@ export const runMriReminderJob = async () => {
       status: 'đang chờ',
       date: { $gte: targetStart, $lte: targetEnd },
       reminderSent: { $ne: true }
-    }).setOptions({ bypassTenancy: true }).populate("patientId", "profile.name email profile.fcmToken");
+    }).populate("patientId", "profile.name email profile.fcmToken");
 
     let count = 0;
     for (const visit of upcomingVisits) {
@@ -68,7 +68,7 @@ export const runPeerReviewSamplingJob = async () => {
       isSigned: true,
       signedAt: { $gte: oneWeekAgo },
       peerReviewId: null
-    }).setOptions({ bypassTenancy: true });
+    });
 
     if (signedResults.length === 0) {
       return { success: true, sampledCount: 0, message: "Không có ca mới cần bình duyệt." };
@@ -132,7 +132,9 @@ export const startBackgroundJobs = () => {
   setInterval(reconcilePayOS, 5 * 60 * 1000);
 
   // Leo thang y lệnh miệng quá 15 phút chưa đọc lại, quá 24 giờ chưa ký bổ sung
-  setInterval(runVerbalOrderEscalationJob, 60 * 1000);
+  setInterval(() => {
+    runWithJobLock("verbal-order-escalation", 55 * 1000, runVerbalOrderEscalationJob);
+  }, 60 * 1000);
 
   // Chạy Peer Review QA sampling mỗi 24 giờ
   setInterval(() => {

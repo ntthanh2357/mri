@@ -12,6 +12,22 @@ const MAX_ALLERGIES = 20;
 
 const clean = (v) => (typeof v === "string" ? v.trim() : v);
 
+export const isValidCalendarDate = (raw, parsed) => {
+  if (!parsed || isNaN(parsed)) return false;
+  if (typeof raw === "string") {
+    const m = raw.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) {
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const da = Number(m[3]);
+      if (parsed.getUTCFullYear() !== y || parsed.getUTCMonth() + 1 !== mo || parsed.getUTCDate() !== da) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
 /** @returns {{ update: object, errors: object }} update dùng trực tiếp cho $set (khóa dạng "a.b") */
 export const normalizeIdentityUpdate = (data = {}) => {
   const update = {};
@@ -26,7 +42,7 @@ export const normalizeIdentityUpdate = (data = {}) => {
   }
   if (data.dateOfBirth !== undefined) {
     const d = data.dateOfBirth ? new Date(data.dateOfBirth) : null;
-    if (d && (isNaN(d) || d > new Date())) errors.dateOfBirth = "Ngày sinh không hợp lệ.";
+    if (d && (!isValidCalendarDate(data.dateOfBirth, d) || d > new Date())) errors.dateOfBirth = "Ngày sinh không hợp lệ.";
     else update.dateOfBirth = d;
   }
 
@@ -45,7 +61,7 @@ export const normalizeIdentityUpdate = (data = {}) => {
   }
   if (data.bhytExpiresAt !== undefined) {
     const d = data.bhytExpiresAt ? new Date(data.bhytExpiresAt) : null;
-    if (d && isNaN(d)) errors.bhytExpiresAt = "Ngày hết hạn thẻ không hợp lệ.";
+    if (d && !isValidCalendarDate(data.bhytExpiresAt, d)) errors.bhytExpiresAt = "Ngày hết hạn thẻ không hợp lệ.";
     else update["bhytDeclared.expiresAt"] = d;
   }
   if (data.bhytRegistrationPlace !== undefined) update["bhytDeclared.registrationPlace"] = String(clean(data.bhytRegistrationPlace) || "");
@@ -81,8 +97,10 @@ export const normalizeIdentityUpdate = (data = {}) => {
 };
 
 /** Dữ liệu trả ra ngoài — không bao giờ kèm bản mã; số thẻ đầy đủ chỉ khi nhân viên cần đối chiếu. */
-export const toPublicIdentity = (profile = {}, { revealCard = false } = {}) => {
+export const toPublicIdentity = (profile = {}, { revealCard = false, user = null } = {}) => {
   const p = typeof profile.toObject === "function" ? profile.toObject() : profile;
+  const fallbackFull = user?.profile?.fullName || user?.profile?.name || "";
+  const fallbackShort = user?.profile?.name || user?.profile?.fullName || "";
   let citizenId = "", card = "";
   try { citizenId = decryptField(p.citizenIdEnc); } catch { citizenId = ""; }
   try { card = decryptField(p.bhytDeclared?.cardNumberEnc); } catch { card = ""; }
@@ -98,6 +116,8 @@ export const toPublicIdentity = (profile = {}, { revealCard = false } = {}) => {
   return {
     _id: p._id,
     userId: p.userId,
+    name: p.name || p.fullName || fallbackShort,
+    fullName: p.fullName || p.name || fallbackFull,
     dateOfBirth: p.dateOfBirth || null,
     gender: p.gender || "",
     phone: p.phone || "",

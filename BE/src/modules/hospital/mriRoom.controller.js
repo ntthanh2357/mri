@@ -1,6 +1,7 @@
 import { MriRoom } from "./models/mriRoom.model.js";
 import { MriSlot } from "./models/mriSlot.model.js";
 import { Visit } from "../../models/visit.model.js";
+import { AiJob } from "../imaging/models/aiJob.model.js";
 import { User } from "../auth/models/user.model.js";
 import { createNotificationInternal } from "../../controllers/notification.controller.js";
 import { successResponse, errorResponse } from "../../utils/response.util.js";
@@ -21,17 +22,34 @@ const findFreeWindow = async (hospitalId, fromDate, maxDays = 1, { dayStartMin =
   const rooms = await MriRoom.find(roomQuery).lean();
   if (!rooms.length) return null;
   const earliest = Math.max(Date.now(), new Date(fromDate).getTime());
-  for (let d = 0; d < maxDays; d++) {
+  const dayRanges = Array.from({ length: maxDays }, (_, d) => {
     const { startOfDay } = getDayRangeVN(new Date(new Date(fromDate).getTime() + d * 86400000));
+    return { startOfDay, dayEnd: startOfDay.getTime() + 86400000 };
+  });
+  const rangeStart = dayRanges[0].startOfDay;
+  const rangeEnd = new Date(dayRanges[dayRanges.length - 1].dayEnd);
+  const allTakenSlots = await MriSlot.find({
+    hospitalId,
+    roomId: { $in: rooms.map((r) => r._id) },
+    startTime: { $gte: rangeStart, $lt: rangeEnd },
+    status: { $in: ['booked', 'in_progress'] },
+  }).select('roomId startTime endTime').lean();
+
+  const slotsByRoom = new Map();
+  for (const sl of allTakenSlots) {
+    const key = String(sl.roomId);
+    if (!slotsByRoom.has(key)) slotsByRoom.set(key, []);
+    slotsByRoom.get(key).push(sl);
+  }
+
+  for (let d = 0; d < maxDays; d++) {
+    const { startOfDay, dayEnd } = dayRanges[d];
     let best = null;
     for (const room of rooms) {
-      const dayEnd = startOfDay.getTime() + 86400000;
-      const takenDb = await MriSlot.find({
-        hospitalId,
-        roomId: room._id,
-        startTime: { $gte: startOfDay, $lt: new Date(dayEnd) },
-        status: { $in: ['booked', 'in_progress'] },
-      }).select('startTime endTime').lean();
+      const takenDb = (slotsByRoom.get(String(room._id)) || []).filter((t) => {
+        const ts = new Date(t.startTime).getTime();
+        return ts >= startOfDay.getTime() && ts < dayEnd;
+      });
       const extraTaken = (extraTakenByRoom?.[String(room._id)] || []).filter((t) => {
         const ts = new Date(t.startTime).getTime();
         return ts >= startOfDay.getTime() && ts < dayEnd;
@@ -239,12 +257,14 @@ export const deleteRoom = async (req, res) => {
     const room = await MriRoom.findOne({ _id: req.params.id, hospitalId: req.user.hospitalId });
     if (!room) return errorResponse(res, "Không tìm thấy phòng MRI.", 404);
 
-    // Kiểm tra có slot sắp tới không
+    // Kiểm tra có slot đang chụp hoặc sắp tới không
     const upcomingSlots = await MriSlot.countDocuments({
       hospitalId: room.hospitalId,
       roomId: room._id,
-      startTime: { $gte: new Date() },
-      status: { $in: ['booked', 'in_progress'] }
+      $or: [
+        { status: 'in_progress' },
+        { startTime: { $gte: new Date() }, status: 'booked' }
+      ]
     });
     if (upcomingSlots > 0) {
       return errorResponse(res, `Phòng này còn ${upcomingSlots} lịch hẹn sắp tới. Hủy hoặc dời lịch trước khi xóa.`, 400);
@@ -268,6 +288,9 @@ export const autoScheduleSlot = async (req, res) => {
 
     const visit = await Visit.findOne({ _id: visitId, hospitalId });
     if (!visit) return errorResponse(res, "Không tìm thấy lượt khám.", 404);
+    if (["hoàn tất", "đã đóng", "đã hủy", "no_show"].includes(visit.status)) {
+      return errorResponse(res, `Lượt khám đã ở trạng thái "${visit.status}", không thể xếp phòng chụp MRI.`, 400);
+    }
 
     const existingBooking = await MriSlot.findOne({
       hospitalId,
@@ -290,62 +313,73 @@ export const autoScheduleSlot = async (req, res) => {
 
     const { startOfDay: searchDate, endOfDay } = getDayRangeVN(preferredDate || new Date());
 
-    // Tìm phòng có ít slot nhất trong ngày
-    let bestRoom = null;
-    let minSlots = Infinity;
+    // Batch-fetch toàn bộ slot trong ngày cho tất cả phòng active trong 1 truy vấn duy nhất (khử 2xN round-trips)
+    const roomIds = rooms.map((r) => r._id);
+    const allDaySlots = await MriSlot.find({
+      roomId: { $in: roomIds },
+      startTime: { $gte: searchDate, $lte: endOfDay },
+      status: { $in: ['booked', 'in_progress'] }
+    }).select('roomId startTime endTime').sort({ startTime: 1 }).lean();
 
+    const slotsByRoomId = new Map();
+    for (const s of allDaySlots) {
+      const key = String(s.roomId);
+      if (!slotsByRoomId.has(key)) slotsByRoomId.set(key, []);
+      slotsByRoomId.get(key).push(s);
+    }
+
+    const candidateRooms = [];
     for (const room of rooms) {
-      const count = await MriSlot.countDocuments({
-        hospitalId,
-        roomId: room._id,
-        startTime: { $gte: searchDate, $lte: endOfDay },
-        status: { $in: ['booked', 'in_progress'] }
-      });
-      if (count < room.maxSlotsPerDay && count < minSlots) {
-        minSlots = count;
-        bestRoom = room;
+      const roomSlots = slotsByRoomId.get(String(room._id)) || [];
+      if (roomSlots.length < room.maxSlotsPerDay) {
+        candidateRooms.push({ room, count: roomSlots.length, existingSlots: roomSlots });
       }
     }
 
-    if (!bestRoom) {
+    if (!candidateRooms.length) {
       return errorResponse(res, "Không có phòng MRI trống trong ngày đã chọn. Thử ngày khác.", 400);
     }
 
-    // Lấy danh sách các slot đã đặt trong ngày của phòng được chọn để tránh trùng lịch (overlap)
-    const existingSlots = await MriSlot.find({
-      hospitalId,
-      roomId: bestRoom._id,
-      startTime: { $gte: searchDate, $lte: endOfDay },
-      status: { $in: ['booked', 'in_progress'] }
-    }).select('startTime endTime').sort({ startTime: 1 }).lean();
+    candidateRooms.sort((a, b) => a.count - b.count);
 
-    // Tính giờ bắt đầu theo múi giờ chuẩn VN (GMT+7) dựa trên offset từ searchDate (00:00:00 GMT+7)
-    // Tránh dùng Date.prototype.setHours vì setHours bị lệch theo múi giờ cục bộ của server runtime (UTC)
-    const [startH, startM] = (bestRoom.operatingHours?.start || "07:00").split(":").map(Number);
+    let bestRoom = null;
     let slotStart = null;
     let slotEnd = null;
 
-    for (let i = 0; i < bestRoom.maxSlotsPerDay; i++) {
-      const candidateStartMs = searchDate.getTime() + (startH * 60 + startM + i * bestRoom.slotDurationMinutes) * 60000;
-      const candidateEndMs = candidateStartMs + bestRoom.slotDurationMinutes * 60000;
-      if (candidateStartMs < Date.now()) continue; // UC-REC-04: không đặt lịch vào giờ đã qua
+    for (const { room, existingSlots } of candidateRooms) {
 
-      // Kiểm tra xem khung giờ này có bị trùng với slot nào đã đặt không (chống đè slot khi có ca hủy ở giữa)
-      const isConflict = existingSlots.some(s => {
-        const sStart = new Date(s.startTime).getTime();
-        const sEnd = new Date(s.endTime).getTime();
-        return candidateStartMs < sEnd && candidateEndMs > sStart;
-      });
+      // Tính giờ bắt đầu theo múi giờ chuẩn VN (GMT+7) dựa trên offset từ searchDate (00:00:00 GMT+7)
+      // Tránh dùng Date.prototype.setHours vì setHours bị lệch theo múi giờ cục bộ của server runtime (UTC)
+      const [startH, startM] = (room.operatingHours?.start || "07:00").split(":").map(Number);
+      const [endH, endM] = (room.operatingHours?.end || "20:00").split(":").map(Number);
+      const dayEndCloseMs = searchDate.getTime() + ((Number.isFinite(endH) ? endH : 20) * 60 + (Number.isFinite(endM) ? endM : 0)) * 60000;
 
-      if (!isConflict) {
-        slotStart = new Date(candidateStartMs);
-        slotEnd = new Date(candidateEndMs);
-        break;
+      for (let i = 0; i < room.maxSlotsPerDay; i++) {
+        const candidateStartMs = searchDate.getTime() + (startH * 60 + startM + i * room.slotDurationMinutes) * 60000;
+        const candidateEndMs = candidateStartMs + room.slotDurationMinutes * 60000;
+        if (candidateEndMs > dayEndCloseMs) break; // không đặt lịch vượt quá giờ đóng cửa phòng máy
+        if (candidateStartMs < Date.now()) continue; // UC-REC-04: không đặt lịch vào giờ đã qua
+
+        // Kiểm tra xem khung giờ này có bị trùng với slot nào đã đặt không (chống đè slot khi có ca hủy ở giữa)
+        const isConflict = existingSlots.some(s => {
+          const sStart = new Date(s.startTime).getTime();
+          const sEnd = new Date(s.endTime).getTime();
+          return candidateStartMs < sEnd && candidateEndMs > sStart;
+        });
+
+        if (!isConflict) {
+          bestRoom = room;
+          slotStart = new Date(candidateStartMs);
+          slotEnd = new Date(candidateEndMs);
+          break;
+        }
       }
+
+      if (bestRoom && slotStart) break;
     }
 
-    if (!slotStart) {
-      return errorResponse(res, "Không còn khung giờ trống trong ngày đã chọn cho phòng này.", 400);
+    if (!bestRoom || !slotStart) {
+      return errorResponse(res, "Không còn khung giờ trống trong ngày đã chọn ở tất cả các phòng MRI.", 400);
     }
 
     const slot = new MriSlot({
@@ -361,8 +395,14 @@ export const autoScheduleSlot = async (req, res) => {
     });
     await slot.save();
 
-    // Cập nhật visit status
-    visit.status = 'chờ chụp';
+    // Cập nhật visit status và gắn slotId vào mriOrder
+    if (!visit.mriOrder) visit.mriOrder = {};
+    visit.mriOrder.slotId = slot._id;
+    if (["đang chờ", "đang khám", "chờ chụp", "chờ chụp lại", "chờ chụp sau phẫu thuật"].includes(visit.status)) {
+      if (visit.status === "đang chờ" || visit.status === "đang khám") {
+        visit.status = 'chờ chụp';
+      }
+    }
     await visit.save();
 
     // Thông báo cho KTV (A.6 tiền đề)
@@ -493,6 +533,8 @@ export const handleEmergencyOverride = async (req, res) => {
         status: 'booked',
         priority: 1,
       });
+      if (!visit.mriOrder) visit.mriOrder = {};
+      visit.mriOrder.slotId = slot._id;
       visit.status = 'chờ chụp';
       visit.priority = 'khẩn cấp';
       await visit.save();
@@ -567,6 +609,9 @@ export const confirmReschedule = async (req, res) => {
 
     const slot = await MriSlot.findOne({ _id: slotId, hospitalId: req.user.hospitalId });
     if (!slot) return errorResponse(res, "Không tìm thấy slot.", 404);
+    if (slot.status !== "booked" || !(Number(slot.priority) > 1)) {
+      return errorResponse(res, "Chỉ có thể dời lịch slot bệnh nhân thường đang ở trạng thái đã đặt (booked).", 409);
+    }
     const targetRoom = await MriRoom.findOne({ _id: slot.roomId, hospitalId: req.user.hospitalId }).select("name status").lean();
     if (!targetRoom || targetRoom.status !== "active") {
       return errorResponse(res, "Phòng máy của khung giờ này đang bảo trì hoặc ngừng hoạt động. Vui lòng bấm xếp lịch lại.", 409);
@@ -599,6 +644,8 @@ export const confirmReschedule = async (req, res) => {
     await slot.save();
 
     if (emergencyVisit) {
+      if (!emergencyVisit.mriOrder) emergencyVisit.mriOrder = {};
+      emergencyVisit.mriOrder.slotId = slot._id;
       emergencyVisit.status = 'chờ chụp';
       emergencyVisit.priority = 'khẩn cấp';
       await emergencyVisit.save();
@@ -684,35 +731,45 @@ export const confirmReschedule = async (req, res) => {
 // ─── A.5 — Giải phóng phòng sau khi chụp xong ────────────────────────────────
 export const releaseRoom = async (req, res) => {
   try {
-    if (!["technician", "radiologist", "doctor", "department_head", "hospital_admin", "admin", "system_admin"].includes(req.user?.role)) {
+    if (!["technician", "radiologist", "doctor", "department_head", "hospital_admin"].includes(req.user?.role)) {
       return errorResponse(res, "Chỉ nhân viên phòng chụp MRI hoặc bác sĩ mới có quyền giải phóng buồng chụp.", 403);
     }
 
     const { slotId } = req.params;
-    const isSysAdmin = ["admin", "system_admin"].includes(req.user.role);
-    if (!isSysAdmin && !req.user.hospitalId) {
+    if (!req.user.hospitalId) {
       return errorResponse(res, "Không có quyền thao tác trên phòng chụp của bệnh viện.", 403);
     }
 
     const slot = await MriSlot.findById(slotId);
     if (!slot) return errorResponse(res, "Không tìm thấy slot.", 404);
-    if (!isSysAdmin && String(slot.hospitalId) !== String(req.user.hospitalId)) {
+    if (String(slot.hospitalId) !== String(req.user.hospitalId)) {
       return errorResponse(res, "Không có quyền thao tác trên phòng chụp của bệnh viện khác.", 403);
     }
 
     slot.status = 'completed';
     await slot.save();
 
-    // Cập nhật trạng thái visit
+    // Cập nhật trạng thái visit (chỉ chuyển 'chờ kết quả AI' khi thực sự có AiJob đang chạy/chờ)
+    let movedToAi = false;
     if (slot.visitId) {
       const visit = await Visit.findById(slot.visitId);
       if (visit && visit.status === 'đang chụp') {
-        visit.status = 'chờ kết quả AI';
+        let activeAiJob = null;
+        if (visit.mriOrder?.requestAiAnalysis) {
+          activeAiJob = await AiJob.findOne({
+            visitId: visit._id,
+            status: { $in: ['queued', 'running'] },
+          })
+            .select('_id')
+            .lean();
+        }
+        movedToAi = Boolean(visit.mriOrder?.requestAiAnalysis && activeAiJob);
+        visit.status = movedToAi ? 'chờ kết quả AI' : 'chờ bác sĩ đọc';
         await visit.save();
       }
     }
 
-    return successResponse(res, { slot }, "Đã giải phóng phòng MRI và chuyển trạng thái chờ AI.");
+    return successResponse(res, { slot }, movedToAi ? "Đã giải phóng phòng MRI và chuyển trạng thái chờ AI." : "Đã giải phóng phòng MRI và chuyển trạng thái chờ bác sĩ đọc.");
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);
   }
@@ -721,6 +778,9 @@ export const releaseRoom = async (req, res) => {
 // ─── Lấy slots của một visit ─────────────────────────────────────────────────
 export const getSlotsByVisit = async (req, res) => {
   try {
+    if (!req.user?.hospitalId) {
+      return errorResponse(res, "Không có quyền xem lịch chụp bệnh viện.", 403);
+    }
     const { visitId } = req.params;
     const slots = await MriSlot.find({ visitId, hospitalId: req.user.hospitalId })
       .populate("roomId", "name location")

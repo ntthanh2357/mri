@@ -83,13 +83,13 @@ export const initTriage = async (req, res) => {
       visitId = null,
       patientId = null,
       protocolCode = null,
-      withContrast = false,
+      withContrast,
       clientIgnoredCount = 0,
     } = req.body || {};
 
     let resolvedPatientId = patientId;
     let resolvedProtocol = protocolCode;
-    let resolvedContrast = withContrast;
+    let resolvedContrast = withContrast !== undefined && withContrast !== null ? Boolean(withContrast) : false;
 
     if (visitId) {
       if (!/^[a-f\d]{24}$/i.test(String(visitId))) {
@@ -100,7 +100,7 @@ export const initTriage = async (req, res) => {
         hospitalId: req.user.hospitalId,
       })
         .select("patientId mriOrder")
-        .setOptions({ bypassTenancy: true })
+        
         .lean();
 
       if (!visit) {

@@ -84,7 +84,7 @@ export const getMriPrep = async (patientId, now = new Date()) => {
   })
     .sort({ createdAt: -1 })
     .select("status mriOrder patientMriScreening mriSafetyChecklist.isScreened hospitalId")
-    .setOptions({ bypassTenancy: true }) // lọc tường minh theo đúng bệnh nhân
+     // lọc tường minh theo đúng bệnh nhân
     .lean();
   if (!visit) return null;
   const s = visit.patientMriScreening;
@@ -107,7 +107,7 @@ export const saveMriScreening = async (patientId, visitId, body, now = new Date(
   const clean = normalizeScreening(body);
   const visit = await Visit.findOne({ _id: visitId, patientId, isDeleted: { $ne: true } })
     .select("status mriOrder.orderedAt mriSafetyChecklist.isScreened")
-    .setOptions({ bypassTenancy: true })
+    
     .lean();
   if (!visit) throw httpError(404, "Không tìm thấy lượt khám.");
   if (!visit.mriOrder?.orderedAt || !PREP_STATUSES.includes(visit.status)) throw httpError(409, "Lượt khám này hiện không chờ chụp MRI.");
@@ -117,7 +117,7 @@ export const saveMriScreening = async (patientId, visitId, body, now = new Date(
   const res = await Visit.updateOne(
     { _id: visitId, patientId, status: { $in: PREP_STATUSES }, "mriSafetyChecklist.isScreened": { $ne: true } },
     { $set: { patientMriScreening: { ...clean, level, declaredAt: now } } }
-  ).setOptions({ bypassTenancy: true });
+  );
   if (!res.matchedCount) throw httpError(409, "Lượt khám vừa thay đổi trạng thái. Hãy tải lại trang.");
   return { level, declaredAt: now };
 };

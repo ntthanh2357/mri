@@ -41,8 +41,8 @@ export const getBeds = async (req, res) => {
 // @access Private (Admin, Hospital_admin)
 export const createBed = async (req, res) => {
   try {
-    if (!["admin", "hospital_admin"].includes(req.user.role)) {
-      return errorResponse(res, "Chỉ admin mới có thể thêm giường bệnh.", 403);
+    if (!["admin", "hospital_admin", "department_head"].includes(req.user.role)) {
+      return errorResponse(res, "Chỉ admin hoặc Trưởng khoa mới có thể thêm giường bệnh.", 403);
     }
     const hospitalId = req.user.hospitalId;
 
@@ -90,10 +90,13 @@ export const reserveBed = async (req, res) => {
     });
 
     const reservedUntil = bed.reservedUntil;
+    const actualHoldHours = reservedUntil && bed.reservedAt
+      ? Math.max(1, Math.round((new Date(reservedUntil) - new Date(bed.reservedAt)) / 3600000))
+      : holdHours;
     return successResponse(res, {
       bed,
       reservedUntil,
-      message: `Đã giữ chỗ giường ${bed.bedNumber} (phòng ${bed.roomNumber}) trong ${holdHours} giờ (đến ${reservedUntil.toLocaleTimeString('vi-VN')}).`
+      message: `Đã giữ chỗ giường ${bed.bedNumber} (phòng ${bed.roomNumber}) trong ${actualHoldHours} giờ (đến ${reservedUntil.toLocaleTimeString('vi-VN')}).`
     }, "Giữ chỗ giường bệnh thành công.");
   } catch (err) {
     if (err.statusCode === 409) {
@@ -151,11 +154,19 @@ export const getBedMapSummary = async (req, res) => {
     const hospitalId = req.user.hospitalId;
     if (!hospitalId) return errorResponse(res, "Bạn chưa được gán vào bệnh viện nào.", 403);
 
-    // Tự động giải phóng các giường giữ chỗ đã quá hạn
-    await HospitalBed.updateMany(
-      { hospitalId, status: 'reserved', reservedUntil: { $lt: new Date() } },
-      { $set: { status: 'available', reservedUntil: null, reservedForPatientId: null, reservedForVisitId: null } }
-    );
+    // Tự động giải phóng các giường giữ chỗ đã quá hạn (tránh write lock trên mọi GET)
+    const now = new Date();
+    const hasExpiredReservation = await HospitalBed.exists({
+      hospitalId,
+      status: 'reserved',
+      reservedUntil: { $lt: now },
+    });
+    if (hasExpiredReservation) {
+      await HospitalBed.updateMany(
+        { hospitalId, status: 'reserved', reservedUntil: { $lt: now } },
+        { $set: { status: 'available', reservedUntil: null, reservedForPatientId: null, reservedForVisitId: null } }
+      );
+    }
 
     const beds = await HospitalBed.find({ hospitalId })
       .populate("currentPatientId", "profile.name profile.fullName")
@@ -168,12 +179,16 @@ export const getBedMapSummary = async (req, res) => {
     let availableCount = 0;
     let occupiedCount = 0;
     let reservedCount = 0;
+    let cleaningCount = 0;
+    let maintenanceCount = 0;
 
     beds.forEach(bed => {
       totalBeds++;
       if (bed.status === 'available') availableCount++;
-      if (bed.status === 'occupied') occupiedCount++;
-      if (bed.status === 'reserved') reservedCount++;
+      else if (bed.status === 'occupied') occupiedCount++;
+      else if (bed.status === 'reserved') reservedCount++;
+      else if (bed.status === 'cleaning') cleaningCount++;
+      else if (bed.status === 'maintenance') maintenanceCount++;
 
       const deptKey = bed.departmentId;
       if (!departmentMap[deptKey]) {
@@ -184,12 +199,16 @@ export const getBedMapSummary = async (req, res) => {
           available: 0,
           occupied: 0,
           reserved: 0,
+          cleaning: 0,
+          maintenance: 0,
           rooms: {}
         };
       }
 
       departmentMap[deptKey].total++;
-      departmentMap[deptKey][bed.status]++;
+      if (typeof departmentMap[deptKey][bed.status] === 'number') {
+        departmentMap[deptKey][bed.status]++;
+      }
 
       const roomKey = bed.roomNumber || "Chưa xếp phòng";
       if (!departmentMap[deptKey].rooms[roomKey]) {
@@ -199,7 +218,7 @@ export const getBedMapSummary = async (req, res) => {
     });
 
     return successResponse(res, {
-      summary: { totalBeds, availableCount, occupiedCount, reservedCount },
+      summary: { totalBeds, availableCount, occupiedCount, reservedCount, cleaningCount, maintenanceCount },
       departments: Object.values(departmentMap),
     }, "Lấy bản đồ giường trực quan thành công.");
   } catch (err) {

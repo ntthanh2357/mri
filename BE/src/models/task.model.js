@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 /**
  * Task — Nhiệm vụ theo quy trình khám chữa bệnh (Module I.1, I.2, I.3)
@@ -15,8 +15,8 @@ import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
  */
 const taskSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
-    visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
+    visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true },
     patientId: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     // Thứ tự bước quy trình
     stepNumber: { type: Number, required: true, min: 1, max: 8 },
@@ -26,16 +26,14 @@ const taskSchema = new Schema(
       type: String,
       enum: ['receptionist', 'doctor', 'technician', 'auto', 'nurse', 'admin'],
       required: true,
-      index: true
     },
     // Người phụ trách cụ thể (nếu đã phân công)
-    assignedToUserId: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
+    assignedToUserId: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     // Trạng thái task (I.1 Kanban columns: pending -> in_progress -> completed)
     status: {
       type: String,
       enum: ['pending', 'in_progress', 'completed', 'cancelled', 'skipped'],
       default: 'pending',
-      index: true
     },
     // I.3 — Cảnh báo quá hạn
     deadlineAt: { type: Date, default: null, index: true },
@@ -50,9 +48,11 @@ const taskSchema = new Schema(
   { timestamps: true }
 );
 
-taskSchema.index({ hospitalId: 1, roleRequired: 1, status: 1 });
+taskSchema.index({ roleRequired: 1, status: 1 });
+taskSchema.index({ status: 1, deadlineAt: 1 });
+taskSchema.index({ assignedToUserId: 1, status: 1 });
 taskSchema.index({ visitId: 1, stepNumber: 1 });
-taskSchema.plugin(tenancyPlugin);
+taskSchema.plugin(patientIsolationPlugin);
 
 export const Task = model("Task", taskSchema);
 export default Task;

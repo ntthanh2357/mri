@@ -1,12 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 const dischargePaperSchema = new Schema({
   visitId: { type: Schema.Types.ObjectId, ref: "Visit", default: null, index: true },
   hospitalId: {
     type: Schema.Types.ObjectId,
     ref: "Hospital",
-    required: true,
+    required: false, default: null,
     index: true
   },
   patient_id: {
@@ -30,11 +30,11 @@ const dischargePaperSchema = new Schema({
   },
   dateIn: {
     type: Date,
-    default: Date.now
+    default: null
   },
   dateOut: {
     type: Date,
-    default: Date.now
+    default: null
   },
   diagnosis: {
     type: String,
@@ -56,7 +56,7 @@ const dischargePaperSchema = new Schema({
   timestamps: true
 });
 
-dischargePaperSchema.plugin(tenancyPlugin);
+dischargePaperSchema.plugin(patientIsolationPlugin);
 
 export const DischargePaper = model("DischargePaper", dischargePaperSchema, "discharge_papers");
 export default DischargePaper;

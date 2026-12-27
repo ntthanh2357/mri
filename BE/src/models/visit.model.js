@@ -1,15 +1,15 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 const SCREENING_ANSWER = ["yes", "no", "unsure"];
 
 const visitSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
-    patientId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
-    doctorId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
-    nurseId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
-    technicianId: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
+    patientId: { type: Schema.Types.ObjectId, ref: 'User' },
+    doctorId: { type: Schema.Types.ObjectId, ref: 'User' },
+    nurseId: { type: Schema.Types.ObjectId, ref: 'User' },
+    technicianId: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     userId: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     date: { type: Date, default: null },
     facility: { type: String, default: "" },
@@ -184,19 +184,23 @@ const visitSchema = new Schema(
     // [BUG-06 FIX] Flag để tránh gửi nhắc lịch MRI lặp vô hạn
     reminderSent: { type: Boolean, default: false },
     // Soft Delete tuân thủ Luật Khám bệnh, chữa bệnh 2023 & Thông tư 13/2025/TT-BYT
-    isDeleted: { type: Boolean, default: false, index: true },
+    isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
     deletedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
   },
   { timestamps: true }
 );
 
-visitSchema.plugin(tenancyPlugin);
+visitSchema.plugin(patientIsolationPlugin);
 
-// Compound indexes tối ưu hiệu năng truy vấn hàng đợi bác sĩ và lượt khám trong ngày
-visitSchema.index({ hospitalId: 1, status: 1, createdAt: -1 });
-visitSchema.index({ hospitalId: 1, doctorId: 1, status: 1 });
-visitSchema.index({ hospitalId: 1, patientId: 1, createdAt: -1 });
+// Compound indexes tối ưu hiệu năng truy vấn hàng đợi bác sĩ và lượt khám (mô hình 1 bệnh viện, chuẩn ESR)
+visitSchema.index({ status: 1, createdAt: -1 });
+visitSchema.index({ doctorId: 1, status: 1 });
+visitSchema.index({ technicianId: 1, status: 1 });
+visitSchema.index({ nurseId: 1, status: 1 });
+visitSchema.index({ patientId: 1, createdAt: -1 });
+visitSchema.index({ "mriOrder.imagingResultId": 1 }, { sparse: true });
+visitSchema.index({ updatedAt: -1 });
 
 export const Visit = model("Visit", visitSchema);
 export default Visit;

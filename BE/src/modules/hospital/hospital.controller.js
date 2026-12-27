@@ -1,9 +1,12 @@
 import { Hospital } from "./models/hospital.model.js";
+import { getPrimaryHospital, getPrimaryHospitalId, invalidatePrimaryHospitalCache } from "./hospitalConfig.service.js";
 import { User } from "../auth/models/user.model.js";
 import { AuditLog } from "../../models/auditLog.model.js";
 import { recordAuditLog } from "../../services/auditLog.service.js";
-import { uploadToGCS } from "../../config/gcs.js";
 import { authCache } from "../../utils/authCache.util.js";
+import jwt from "jsonwebtoken";
+import { getJwtSecret } from "../../config/jwt.config.js";
+import { isValidObjectId } from "mongoose";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
@@ -22,48 +25,73 @@ const removeVietnameseTones = (str) => {
     .replace(/[^a-zA-Z0-9-_]/g, "");
 };
 
-// GET /api/v1/hospital/me — hospital_admin xem thông tin bệnh viện của mình
+const LICENSE_MIME_TYPES = {
+  ".pdf": "application/pdf",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+export const signHospitalLicenseToken = (hospitalId) =>
+  jwt.sign({ hid: String(hospitalId), purpose: "hospital-license" }, getJwtSecret(), { expiresIn: "15m", algorithm: "HS256" });
+
+export const buildHospitalLicenseViewUrl = (hospitalId, licenseFile, scope = "admin") => {
+  if (!licenseFile) return null;
+  if (/^https?:\/\//i.test(licenseFile)) return licenseFile;
+  const lt = signHospitalLicenseToken(hospitalId);
+  return scope === "onboarding"
+    ? `/api/v1/hospital/onboarding/license?lt=${lt}`
+    : `/admin/hospitals/${hospitalId}/license?lt=${lt}`;
+};
+
+// GET /api/v1/hospital/me — xem hồ sơ bệnh viện duy nhất của hệ thống
 export const getMyHospital = async (req, res) => {
   try {
-    const hospital = await Hospital.findById(req.user.hospitalId).lean();
+    let hospital = req.user.hospitalId ? await Hospital.findById(req.user.hospitalId).lean() : null;
     if (!hospital) {
-      return res.status(404).json({ success: false, message: "Không tìm thấy bệnh viện." });
+      hospital = await getPrimaryHospital();
     }
-    res.status(200).json({ success: true, hospital });
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: "Chưa khởi tạo hồ sơ bệnh viện trong hệ thống." });
+    }
+    res.status(200).json({
+      success: true,
+      hospital: {
+        ...hospital,
+        licenseViewUrl: buildHospitalLicenseViewUrl(hospital._id, hospital.licenseFile, "onboarding"),
+      },
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// PUT /api/v1/hospital/onboarding — hospital_admin điền thông tin Step 3
+// PUT /api/v1/hospital/onboarding — hospital_admin cập nhật Hồ sơ Bệnh viện (Single-Hospital Profile)
 export const submitOnboardingInfo = async (req, res) => {
   try {
     const {
-      name, nameShort, taxCode, loginEmail,
+      name, nameShort, taxCode,
       addressStreet, addressWard, addressDistrict, addressProvince,
       phone, contactEmail, website, fax,
       legalRepName, legalRepPosition, legalRepPhone, legalRepEmail,
       itName, itPhone, itEmail,
     } = req.body;
 
-    const hospitalId = req.user.hospitalId;
+    const hospitalId = req.user.hospitalId || (await getPrimaryHospitalId());
     if (!hospitalId) {
-      return res.status(400).json({ success: false, message: "Tài khoản không gắn với bệnh viện nào." });
+      return res.status(404).json({ success: false, message: "Chưa khởi tạo hồ sơ bệnh viện trong hệ thống." });
     }
 
-    // Load hospital record to check for license file upload
     const hospital = await Hospital.findById(hospitalId);
     if (!hospital) {
-      return res.status(404).json({ success: false, message: "Không tìm thấy bệnh viện." });
-    }
-    if (!hospital.licenseFile) {
-      return res.status(400).json({ success: false, message: "Vui lòng tải lên Giấy phép hoạt động (ảnh hoặc file PDF) trước khi gửi thông tin." });
+      return res.status(404).json({ success: false, message: "Không tìm thấy hồ sơ bệnh viện." });
     }
 
     // Validate required fields
     const missing = [];
     if (!name) missing.push("Tên bệnh viện (đầy đủ)");
-    if (!loginEmail) missing.push("Email đăng nhập chính thức");
     if (!phone) missing.push("Số điện thoại liên hệ");
     if (!contactEmail) missing.push("Email liên hệ");
     if (!addressStreet || !addressWard || !addressDistrict || !addressProvince) missing.push("Địa chỉ trụ sở");
@@ -75,9 +103,8 @@ export const submitOnboardingInfo = async (req, res) => {
     }
 
     // 1. Accents validation for hospital name
-    const hasVietnameseTones = (str) => {
-      return /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/.test(str);
-    };
+    const hasVietnameseTones = (str) =>
+      /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴÈÉẸẺẼÊỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠÙÚỤỦŨƯỪỨỰỬỮỲÝỴỶỸĐ]/.test(str);
     if (!hasVietnameseTones(name)) {
       return res.status(400).json({ success: false, message: "Tên bệnh viện bắt buộc phải viết bằng tiếng Việt có dấu." });
     }
@@ -87,20 +114,10 @@ export const submitOnboardingInfo = async (req, res) => {
       return res.status(400).json({ success: false, message: "Thiếu Mã số thuế." });
     } else if (!/^\d+$/.test(taxCode.toString().trim())) {
       return res.status(400).json({ success: false, message: "Mã số thuế phải là định dạng số." });
-    } else {
-      const taxConflict = await Hospital.findOne({ taxCode: taxCode.toString().trim(), _id: { $ne: hospitalId } });
-      if (taxConflict) {
-        return res.status(409).json({ success: false, message: "Mã số thuế này đã được đăng ký bởi bệnh viện khác." });
-      }
     }
 
     // 3. Email validations
-    const validateEmail = (email) => {
-      return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-    };
-    if (!validateEmail(loginEmail)) {
-      return res.status(400).json({ success: false, message: "Email đăng nhập chính thức không đúng định dạng." });
-    }
+    const validateEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
     if (!validateEmail(contactEmail)) {
       return res.status(400).json({ success: false, message: "Email liên hệ không đúng định dạng." });
     }
@@ -109,20 +126,6 @@ export const submitOnboardingInfo = async (req, res) => {
     }
     if (!validateEmail(itEmail)) {
       return res.status(400).json({ success: false, message: "Email IT không đúng định dạng." });
-    }
-
-    // Check overlaps
-    if (loginEmail.toLowerCase() === contactEmail.toLowerCase()) {
-      return res.status(400).json({ success: false, message: "Email đăng nhập chính thức không được trùng với Email liên hệ chung." });
-    }
-    if (loginEmail.toLowerCase() === itEmail.toLowerCase()) {
-      return res.status(400).json({ success: false, message: "Email đăng nhập chính thức không được trùng với Email IT phụ trách." });
-    }
-
-    // Check loginEmail uniqueness across all users (excluding current temp user)
-    const emailConflict = await User.findOne({ email: loginEmail.toLowerCase(), _id: { $ne: req.user.id } });
-    if (emailConflict) {
-      return res.status(409).json({ success: false, message: "Email đăng nhập đã được sử dụng bởi tài khoản khác." });
     }
 
     // 4. Vietnamese phone validation
@@ -161,8 +164,7 @@ export const submitOnboardingInfo = async (req, res) => {
       {
         name: name.trim(),
         nameShort: nameShort || '',
-        taxCode: taxCode || '',
-        loginEmail: loginEmail.toLowerCase(),
+        taxCode: taxCode.toString().trim(),
         address: {
           street: addressStreet || '',
           ward: addressWard || '',
@@ -184,10 +186,13 @@ export const submitOnboardingInfo = async (req, res) => {
           phone: itPhone,
           email: itEmail,
         },
-        status: 'submitted',
+        status: "active",
       },
       { new: true }
     ).lean();
+
+    invalidatePrimaryHospitalCache();
+    authCache.invalidateHospital(String(hospitalId));
 
     // Log the change
     await recordAuditLog({
@@ -196,7 +201,7 @@ export const submitOnboardingInfo = async (req, res) => {
       entityId: hospitalId,
       performedBy: req.user.id,
       hospitalId: hospitalId,
-      details: `Bệnh viện ${name} cập nhật thông tin chi tiết.`,
+      details: `Bệnh viện ${name} cập nhật hồ sơ thông tin cơ sở.`,
     });
 
     res.status(200).json({ success: true, hospital: updated });
@@ -212,53 +217,134 @@ export const uploadLicenseFile = async (req, res) => {
       return res.status(400).json({ success: false, message: "Vui lòng chọn file GPKD (PDF hoặc ảnh)." });
     }
 
-    const hospitalId = req.user.hospitalId;
+    const hospitalId = req.user.hospitalId || (await getPrimaryHospitalId());
     if (!hospitalId) {
-      return res.status(400).json({ success: false, message: "Tài khoản không gắn với bệnh viện nào." });
+      return res.status(404).json({ success: false, message: "Chưa khởi tạo hồ sơ bệnh viện trong hệ thống." });
     }
 
-    let fileUrl;
+    // Bảo mật giấy phép bệnh viện (GPKD): lưu trữ nội bộ tại uploads/licenses và phát qua streamHospitalLicense có xác thực,
+    // đồng thời sao lưu riêng tư lên Google Drive (KHÔNG đặt quyền công khai 'anyone').
+    const uploadsDir = path.resolve(__dirname, "../../../uploads/licenses");
+    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+    const hospital = await Hospital.findById(hospitalId).select("name").lean();
+    const hospitalName = hospital ? hospital.name : "Hospital";
+    const fileExt = path.extname(req.file.originalname) || ".pdf";
+    const sanitizedHospitalName = removeVietnameseTones(hospitalName);
+    const filename = `${Date.now()}_GPKD_${sanitizedHospitalName}${fileExt.replace(/[^a-zA-Z0-9.]/g, "")}`;
+    fs.writeFileSync(path.join(uploadsDir, filename), req.file.buffer);
+    const fileUrl = `/uploads/licenses/${filename}`;
+
+    // Bản sao lưu riêng tư lên Google Drive (best-effort, không công khai URL)
     try {
-      const { getOrCreateLicensesParentFolder, uploadToDrive } = await import("../config/googleDrive.js");
+      const { getOrCreateLicensesParentFolder, uploadToDrive } = await import("../../config/googleDrive.js");
       const parentFolderId = await getOrCreateLicensesParentFolder();
-      
-      const hospital = await Hospital.findById(hospitalId).select("name").lean();
-      const hospitalName = hospital ? hospital.name : "Hospital";
-      const fileExt = path.extname(req.file.originalname) || ".pdf";
-      const sanitizedHospitalName = removeVietnameseTones(hospitalName);
-      const customFileName = `GPKD_${sanitizedHospitalName}${fileExt}`;
-      
-      const driveResult = await uploadToDrive(req.file.buffer, customFileName, req.file.mimetype, parentFolderId);
-      fileUrl = driveResult.downloadUrl || driveResult.webViewLink;
+      await uploadToDrive(req.file.buffer, `GPKD_${sanitizedHospitalName}${fileExt}`, req.file.mimetype, parentFolderId);
     } catch (driveErr) {
-      console.warn("⚠️ Google Drive upload for license failed, falling back to local:", driveErr.message);
-      // Fallback: save locally
-      const uploadsDir = path.resolve(__dirname, "../../uploads/licenses");
-      if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
-      const filename = `${Date.now()}_${req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-      fs.writeFileSync(path.join(uploadsDir, filename), req.file.buffer);
-      fileUrl = `/uploads/licenses/${filename}`;
+      console.warn("⚠️ Google Drive private mirror for license skipped:", driveErr.message);
     }
 
     await Hospital.findByIdAndUpdate(hospitalId, { licenseFile: fileUrl });
-    res.status(200).json({ success: true, licenseFile: fileUrl });
+    invalidatePrimaryHospitalCache();
+    res.status(200).json({
+      success: true,
+      licenseFile: fileUrl,
+      licenseViewUrl: buildHospitalLicenseViewUrl(hospitalId, fileUrl, "onboarding"),
+    });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// GET /api/v1/hospital/staff — Lấy danh sách nhân viên của bệnh viện hiện tại
-export const getHospitalStaff = async (req, res) => {
+// GET /admin/hospitals/:id/license & GET /api/v1/hospital/onboarding/license — xem/tải GPKD có xác thực
+export const streamHospitalLicense = async (req, res) => {
   try {
-    const hospitalId = req.user.hospitalId;
-    if (!hospitalId) {
-      return res.status(400).json({ success: false, message: "Tài khoản không gắn với bệnh viện nào." });
+    let hospitalId = req.params.id || req.user?.hospitalId || null;
+    const lt = req.query?.lt;
+    if (lt) {
+      try {
+        const decoded = jwt.verify(String(lt), getJwtSecret(), { algorithms: ["HS256"] });
+        if (decoded?.purpose !== "hospital-license" || !decoded?.hid || !isValidObjectId(decoded.hid)) {
+          return res.status(401).json({ success: false, message: "Liên kết giấy phép không hợp lệ." });
+        }
+        if (req.params.id && String(decoded.hid) !== String(req.params.id)) {
+          return res.status(401).json({ success: false, message: "Liên kết giấy phép không hợp lệ." });
+        }
+        hospitalId = String(decoded.hid);
+      } catch {
+        return res.status(401).json({ success: false, message: "Liên kết giấy phép đã hết hạn hoặc không hợp lệ." });
+      }
+    } else {
+      if (!req.user) {
+        return res.status(401).json({ success: false, message: "Chưa đăng nhập." });
+      }
+      if (!hospitalId) {
+        hospitalId = (await getPrimaryHospitalId())?.toString() || null;
+      }
+      if (!hospitalId || !isValidObjectId(hospitalId)) {
+        return res.status(400).json({ success: false, message: "ID bệnh viện không hợp lệ." });
+      }
+      const isSysAdmin = ["admin", "system_admin"].includes(req.user.role);
+      const isHospitalAdmin = req.user.role === "hospital_admin";
+      if (!isSysAdmin && !isHospitalAdmin) {
+        return res.status(403).json({ success: false, message: "Bạn không có quyền truy cập giấy phép hoạt động này." });
+      }
     }
 
-    const staff = await User.find({ hospitalId, role: { $ne: "patient" } })
-      .select("email role departmentId profile.name profile.specialty isActive isLocked isVerified canSignImaging createdAt phone")
+    const hospital = await Hospital.findById(hospitalId).select("licenseFile").lean();
+    if (!hospital || !hospital.licenseFile) {
+      return res.status(404).json({ success: false, message: "Không tìm thấy giấy phép hoạt động." });
+    }
+
+    if (/^https?:\/\//i.test(hospital.licenseFile)) {
+      return res.redirect(hospital.licenseFile);
+    }
+
+    const uploadsDir = path.resolve(__dirname, "../../../uploads/licenses");
+    const safeName = path.basename(String(hospital.licenseFile).split("?")[0]);
+    if (!safeName || safeName === "." || safeName === ".." || safeName.includes("..")) {
+      return res.status(400).json({ success: false, message: "Đường dẫn giấy phép không hợp lệ." });
+    }
+
+    const filePath = path.resolve(uploadsDir, safeName);
+    if (!filePath.startsWith(uploadsDir + path.sep) || !fs.existsSync(filePath)) {
+      return res.status(404).json({ success: false, message: "Không tìm thấy tệp giấy phép trên máy chủ." });
+    }
+
+    const ext = path.extname(safeName).toLowerCase();
+    const contentType = LICENSE_MIME_TYPES[ext] || "application/octet-stream";
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(safeName)}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Security-Policy", ext === ".pdf"
+      ? "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; object-src 'self'"
+      : "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+    const stream = fs.createReadStream(filePath);
+    stream.on("error", () => {
+      if (!res.headersSent) res.status(500).json({ success: false, message: "Không thể đọc tệp giấy phép." });
+      else res.destroy();
+    });
+    stream.pipe(res);
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// GET /api/v1/hospital/staff — Lấy danh sách nhân viên của bệnh viện
+export const getHospitalStaff = async (req, res) => {
+  try {
+    const rawStaff = await User.find({
+      role: { $nin: ["patient", "admin", "system_admin"] },
+      isDeleted: { $ne: true },
+    })
+      .select("email role departmentId profile.name profile.phone profile.specialty isActive isLocked isVerified canSignImaging createdAt phone")
       .sort({ createdAt: -1 })
       .lean();
+
+    const staff = rawStaff.map((s) => ({
+      ...s,
+      phone: s.profile?.phone || (typeof s.phone === "string" && !/^[a-f0-9]{64}$/i.test(s.phone) ? s.phone : ""),
+    }));
 
     res.status(200).json({ success: true, staff });
   } catch (error) {
@@ -270,14 +356,19 @@ export const getHospitalStaff = async (req, res) => {
 export const toggleStaffLock = async (req, res) => {
   try {
     const { id } = req.params;
-    const hospitalId = req.user.hospitalId;
-    if (!hospitalId) {
-      return res.status(400).json({ success: false, message: "Tài khoản không gắn với bệnh viện nào." });
+    const hospitalId = req.user.hospitalId || (await getPrimaryHospitalId());
+
+    if (!id || !/^[a-f\d]{24}$/i.test(String(id))) {
+      return res.status(400).json({ success: false, message: "ID nhân viên không hợp lệ." });
     }
 
-    const staffMember = await User.findOne({ _id: id, hospitalId });
+    const staffMember = await User.findOne({
+      _id: id,
+      role: { $nin: ["patient", "admin", "system_admin"] },
+      isDeleted: { $ne: true },
+    });
     if (!staffMember) {
-      return res.status(404).json({ success: false, message: "Không tìm thấy nhân viên thuộc bệnh viện này." });
+      return res.status(404).json({ success: false, message: "Không tìm thấy nhân viên thuộc bệnh viện." });
     }
 
     if (staffMember.role === "hospital_admin") {
@@ -299,28 +390,31 @@ export const toggleStaffLock = async (req, res) => {
       details: `Hospital Admin ${req.user.email} đã ${staffMember.isLocked ? "KHÓA" : "MỞ KHÓA"} tài khoản nhân sự ${staffMember.email}`,
     });
 
-    res.status(200).json({ success: true, message: `Đã ${staffMember.isLocked ? "khóa" : "mở khóa"} tài khoản thành công.`, staffMember });
+    const safeStaff = typeof staffMember.toObject === "function" ? staffMember.toObject() : { ...staffMember };
+    delete safeStaff.passwordHash;
+    delete safeStaff.loginHistory;
+    delete safeStaff.otpCode;
+    delete safeStaff.otpExpires;
+    delete safeStaff.otp2FACode;
+    delete safeStaff.otp2FAExpires;
+
+    res.status(200).json({ success: true, message: `Đã ${staffMember.isLocked ? "khóa" : "mở khóa"} tài khoản thành công.`, staffMember: safeStaff });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// GET /api/v1/hospital/public/doctors — Public: Lấy danh sách bác sĩ từ bệnh viện đầu tiên trong hệ thống
+// GET /api/v1/hospital/public/doctors — Public: Lấy danh sách bác sĩ của bệnh viện
 // Không cần xác thực, dùng cho trang WelcomeScreen để hiển thị đội ngũ y tế
 export const getPublicDoctors = async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit) || 4, 10);
-
-    // Lấy bệnh viện đầu tiên đang active
-    const hospital = await Hospital.findOne({ isActive: true }).select("_id name").lean();
-    if (!hospital) {
-      return res.status(200).json({ success: true, doctors: [] });
-    }
+    const hospital = await getPrimaryHospital();
 
     const doctors = await User.find({
-      hospitalId: hospital._id,
       role: "doctor",
-      isLocked: false,
+      isLocked: { $ne: true },
+      isDeleted: { $ne: true },
     })
       .select("profile.name profile.photoUrl departmentId")
       .limit(limit)
@@ -333,7 +427,7 @@ export const getPublicDoctors = async (req, res) => {
       department: d.departmentId || "Chẩn đoán hình ảnh",
     }));
 
-    return res.status(200).json({ success: true, doctors: formatted, hospital: hospital.name });
+    return res.status(200).json({ success: true, doctors: formatted, hospital: hospital?.name || "NeuroScan AI" });
   } catch (error) {
     console.error("getPublicDoctors error:", error);
     return res.status(500).json({ success: false, message: error.message });

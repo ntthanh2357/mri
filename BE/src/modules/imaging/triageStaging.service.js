@@ -63,6 +63,23 @@ export const purgeExpiredTriageSessions = async (now = Date.now()) => {
     triageSessions.delete(id);
     await removeDirSafe(dir);
   }
+
+  // Dọn các thư mục staging mồ côi trên đĩa (từ phiên trước khi server khởi động lại) quá hạn TTL
+  try {
+    const baseDir = getStagingBaseDir();
+    const entries = await fs.promises.readdir(baseDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || triageSessions.has(entry.name)) continue;
+      const fullDir = path.resolve(baseDir, entry.name);
+      if (!fullDir.startsWith(baseDir + path.sep)) continue;
+      const stat = await fs.promises.stat(fullDir).catch(() => null);
+      if (stat && now - stat.mtimeMs >= TRIAGE_SESSION_TTL_MS) {
+        await removeDirSafe(fullDir);
+      }
+    }
+  } catch {
+    // Thư mục chưa tồn tại hoặc không đọc được → bỏ qua an toàn
+  }
 };
 
 const cleanupTimer = setInterval(() => {
@@ -168,7 +185,8 @@ const addSingleStagingImage = async (session, { relativePath, buffer, mimeType =
     return { kept: false, reason: "ignored_sequence" };
   }
 
-  if (!hasValidImageMagicBytes(buffer, cleanRel)) {
+  const magicCheckName = origExt && isSupportedStudyImageExt(cleanRel) ? cleanRel : `${cleanRel}${ext}`;
+  if (!hasValidImageMagicBytes(buffer, magicCheckName)) {
     session.nonImageCount += 1;
     return { kept: false, reason: "invalid_magic_bytes" };
   }
@@ -322,6 +340,26 @@ export const runTriageSessionAnalysis = async ({
       new Error("Không còn lát cắt hợp lệ nào sau khi lọc chuỗi định vị/tệp không phải ảnh."),
       { statusCode: 400 }
     );
+  }
+
+  // Tuân thủ Điều 10 khoản 2 Luật 91/2025/QH15: chặn AI Triage nếu bệnh nhân đã rút đồng ý aiAssistedAnalysis
+  let consentPatientId = session.patientId || null;
+  if (!consentPatientId && session.visitId) {
+    try {
+      const { Visit } = await import("../../models/visit.model.js");
+      const v = await Visit.findById(session.visitId).select("patientId").setOptions({ bypassPatientIsolation: true }).lean();
+      consentPatientId = v?.patientId || null;
+    } catch (_) {}
+  }
+  if (consentPatientId) {
+    const { checkPatientConsentForPurpose } = await import("../emr/consentEnforcement.service.js");
+    const aiConsent = await checkPatientConsentForPurpose(consentPatientId, "aiAssistedAnalysis");
+    if (!aiConsent.allowed) {
+      throw Object.assign(
+        new Error(aiConsent.reason || "Bệnh nhân đã rút sự đồng ý cho AI hỗ trợ phân tích hình ảnh."),
+        { statusCode: 403 }
+      );
+    }
   }
 
   const effectiveProtocol = protocolCode

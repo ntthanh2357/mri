@@ -5,7 +5,7 @@ import { Visit } from "../../models/visit.model.js";
 import { successResponse, errorResponse } from "../../utils/response.util.js";
 import { recordAuditLog, AUDIT_ACTIONS } from "../../services/auditLog.service.js";
 import { parseBhytCard, compareHolder, isCardExpired, fmtDateVN, isRealDate } from "./bhytCard.util.js";
-import { applyBhytCore } from "./bhytApply.service.js";
+import { applyBhytCore, computeBhytEligibleTotal } from "./bhytApply.service.js";
 import { encryptBhytCardNumber, decryptBhytCardNumber, bhytCardLast4, maskBhytCardNumber } from "./bhytCrypto.util.js";
 
 // ─── R.1 — Lưu / Cập nhật thông tin thẻ BHYT cho bệnh nhân ─────────────────
@@ -84,33 +84,37 @@ export const saveBhytInfo = async (req, res) => {
         ],
       },
       {
-        hospitalId: req.user.hospitalId,
-        patientId,
-        visitId: visitId || null,
-        ...cardEnc,
-        objectCode: card.objectCode,
-        benefitLevel: card.benefitLevel,
-        coverageRate: card.coverageRate,
-        expiresAt: new Date(expiresAt),
-        registrationPlace: registrationPlace || "",
-        patientName: String(holder.name || "").trim(),
-        holderBirthDate: String(holderBirthDate || "").trim(),
-        holderGender: holderGender || "",
-        mismatches,
-        mismatchNote: mismatches.length ? String(mismatchNote).trim() : "",
-        annualCap: Number(annualCap) || 72000000,
-        usedThisYear: Number(usedThisYear) || 0,
-        isOutOfNetwork: Boolean(isOutOfNetwork),
-        treatmentType,
-        hasTransferForm: Boolean(hasTransferForm),
-        priorAuthorizations: Array.isArray(priorAuthorizations) ? priorAuthorizations : [],
-        isValid: true,
-        isActive: true,
-        replacedAt: null,
-        verifiedAt: new Date(),
-        manuallyVerified: true,
-        verifiedBy: req.user.id,
-        note: note || "",
+        $set: {
+          hospitalId: req.user.hospitalId,
+          patientId,
+          visitId: visitId || null,
+          ...cardEnc,
+          objectCode: card.objectCode,
+          benefitLevel: card.benefitLevel,
+          coverageRate: card.coverageRate,
+          expiresAt: new Date(expiresAt),
+          registrationPlace: registrationPlace || "",
+          patientName: String(holder.name || "").trim(),
+          holderBirthDate: String(holderBirthDate || "").trim(),
+          holderGender: holderGender || "",
+          mismatches,
+          mismatchNote: mismatches.length ? String(mismatchNote).trim() : "",
+          annualCap: Number(annualCap) || 72000000,
+          isOutOfNetwork: Boolean(isOutOfNetwork),
+          treatmentType,
+          hasTransferForm: Boolean(hasTransferForm),
+          priorAuthorizations: Array.isArray(priorAuthorizations) ? priorAuthorizations : [],
+          isValid: true,
+          isActive: true,
+          replacedAt: null,
+          verifiedAt: new Date(),
+          manuallyVerified: true,
+          verifiedBy: req.user.id,
+          note: note || "",
+        },
+        $setOnInsert: {
+          usedThisYear: Number(usedThisYear) || 0,
+        },
       },
       { upsert: true, new: true }
     );
@@ -291,30 +295,17 @@ export const calculateCopay = async (req, res) => {
     let rejectedItems = [];
 
     if (Array.isArray(items) && items.length > 0) {
-      let nonCoveredItemAmount = 0;
-      items.forEach((item) => {
-        const desc = (item.description || item.name || "").toLowerCase();
-        const isSpecialDrug = desc.includes("bevacizumab") || desc.includes("avastin") || desc.includes("bev");
-        
-        if (isSpecialDrug) {
-          const hasPriorAuth = (bhyt.priorAuthorizations || []).some((pa) => {
-            const codeMatch = pa.drugCode && (pa.drugCode.toLowerCase().includes("bev") || pa.drugCode.toLowerCase().includes("bevacizumab"));
-            const notExpired = !pa.expiresAt || new Date(pa.expiresAt) >= new Date();
-            return codeMatch && notExpired;
-          });
-
-          if (!hasPriorAuth) {
-            nonCoveredItemAmount += Number(item.amount || 0);
-            rejectedItems.push({
-              description: item.description || item.name,
-              amount: item.amount,
-              reason: "Thiếu giấy phê duyệt điều trị đặc biệt/hội chẩn chuyên khoa theo Thông tư 30/2018/TT-BYT"
-            });
-          }
-        }
+      const { excludedItems } = computeBhytEligibleTotal(items, {
+        priorAuthApproved: Boolean(req.body?.priorAuthApproved),
+        priorAuthorizations: bhyt.priorAuthorizations || [],
       });
-
-      if (nonCoveredItemAmount > 0) {
+      if (excludedItems.length > 0) {
+        const nonCoveredItemAmount = excludedItems.reduce((sum, it) => sum + Number(it.amount || 0), 0);
+        rejectedItems = excludedItems.map((it) => ({
+          description: it.description,
+          amount: it.amount,
+          reason: it.reason,
+        }));
         eligibleAmount = Math.max(0, totalAmount - nonCoveredItemAmount);
         priorAuthWarning = `Đã loại trừ ${nonCoveredItemAmount.toLocaleString("vi-VN")}đ thuốc đặc trị (Bevacizumab) do chưa có phê duyệt Prior Authorization.`;
       }
@@ -378,7 +369,7 @@ export const applyBhytToInvoice = async (req, res) => {
     }
 
     const { invoiceId } = req.params;
-    const { bhytId, treatmentType = "outpatient", isOutOfNetwork = false, hasTransferForm = false } = req.body;
+    const { bhytId, treatmentType, isOutOfNetwork = false, hasTransferForm = false, priorAuthApproved = false } = req.body;
 
     const invoice = await Invoice.findOne({ _id: invoiceId, hospitalId: req.user.hospitalId });
     if (!invoice) return errorResponse(res, "Không tìm thấy hóa đơn.", 404);
@@ -386,7 +377,13 @@ export const applyBhytToInvoice = async (req, res) => {
     const bhyt = bhytId ? await BhytInfo.findById(bhytId) : null;
     if (bhytId && !bhyt) return errorResponse(res, "Không tìm thấy thẻ BHYT.", 404);
 
-    const result = await applyBhytCore(invoice, { bhyt, treatmentType, isOutOfNetwork, hasTransferForm });
+    const result = await applyBhytCore(invoice, {
+      bhyt,
+      treatmentType,
+      isOutOfNetwork,
+      hasTransferForm,
+      priorAuthApproved: Boolean(priorAuthApproved),
+    });
     if (!result.ok) {
       const status = { NO_CARD: 404, PAID_BEFORE_BHYT: 409, PAYOS_IN_FLIGHT: 409, CAP_CHANGED: 409, APPLY_IN_PROGRESS: 409 }[result.code] || 400;
       return res.status(status).json({ success: false, code: result.code, message: result.message });
@@ -426,32 +423,39 @@ export const exportBhytClaims = async (req, res) => {
     const startDate = new Date(year, month - 1, 1);
     const endDate = new Date(year, month, 0, 23, 59, 59);
 
-    // Lấy danh sách BHYT đã áp dụng trong tháng
-    const bhytRecords = await BhytInfo.find({
+    // Lấy danh sách hóa đơn đã thanh toán có hưởng BHYT trong tháng
+    const paidBhytInvoices = await Invoice.find({
       hospitalId: req.user.hospitalId,
-      invoiceId: { $ne: null },
-      createdAt: { $gte: startDate, $lte: endDate },
+      status: "đã thanh toán",
+      "bhytInfo.bhytAmount": { $gt: 0 },
+      $or: [
+        { paidAt: { $gte: startDate, $lte: endDate } },
+        { paidAt: null, createdAt: { $gte: startDate, $lte: endDate } },
+      ],
     })
       .populate("patientId", "profile.name profile.medicalId")
-      .populate("visitId", "date status")
-      .populate("invoiceId", "totalAmount status patientPayAmount")
+      .populate("visitId", "date createdAt status")
       .lean();
 
     // R.3 — Tạo cấu trúc XML giám định (theo chuẩn 4210/QĐ-BHXH — đơn giản hóa)
-    // Trong thực tế cần dùng thư viện XML builder và đúng chuẩn của BHXH
-    const claimsData = bhytRecords.map((r, idx) => ({
-      stt: idx + 1,
-      soThe: `****${bhytCardLast4(r)}`,
-      hoTen: r.patientId?.profile?.name || r.patientName,
-      maYTe: r.patientId?.profile?.medicalId,
-      ngayKham: r.visitId?.date,
-      tyLeHuong: r.coverageRate,
-      tongChiPhi: r.invoiceId?.totalAmount || 0,
-      bhytChiTra: r.invoiceId?.totalAmount
-        ? Math.round(r.invoiceId.totalAmount * (r.coverageRate / 100))
-        : 0,
-      benhNhanDongChiTra: r.invoiceId?.patientPayAmount || 0,
-    }));
+    const claimsData = paidBhytInvoices.map((inv, idx) => {
+      const bhytChiTra = Number(inv.bhytInfo?.bhytAmount) || 0;
+      const tongChiPhi = Number(inv.totalAmount) || 0;
+      const benhNhanDongChiTra = inv.patientPayAmount !== undefined && inv.patientPayAmount !== null
+        ? Number(inv.patientPayAmount)
+        : Math.max(0, tongChiPhi - bhytChiTra);
+      return {
+        stt: idx + 1,
+        soThe: inv.bhytInfo?.cardNumber || "****",
+        hoTen: inv.patientId?.profile?.name || "Bệnh nhân",
+        maYTe: inv.patientId?.profile?.medicalId || "",
+        ngayKham: inv.visitId?.date || inv.visitId?.createdAt || inv.paidAt,
+        tyLeHuong: inv.bhytInfo?.coverageRate || 0,
+        tongChiPhi,
+        bhytChiTra,
+        benhNhanDongChiTra,
+      };
+    });
 
     const totalBhytAmount = claimsData.reduce((sum, c) => sum + c.bhytChiTra, 0);
     const totalPatientAmount = claimsData.reduce((sum, c) => sum + c.benhNhanDongChiTra, 0);

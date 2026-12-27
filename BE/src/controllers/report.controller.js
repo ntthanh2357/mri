@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { Invoice } from "../models/invoice.model.js";
 import { AiJob } from "../models/aiJob.model.js";
 import { ImagingResult } from "../models/imagingResult.model.js";
@@ -26,14 +27,10 @@ const SLA_STAGE_MAP = [
 
 export const getSlaReport = async (req, res) => {
   try {
-    if (!["admin", "system_admin", "hospital_admin", "department_head"].includes(req.user.role)) {
+    if (!["hospital_admin", "department_head"].includes(req.user.role)) {
       return errorResponse(res, "Chỉ Quản trị viên bệnh viện mới xem được báo cáo năng suất & SLA.", 403);
     }
     const hospitalId = req.user.hospitalId;
-
-    // Super Admin (admin/system_admin) chưa gán bệnh viện → tổng hợp toàn hệ
-    // thống thay vì lọc hospitalId: null (sẽ âm thầm trả 0 bản ghi như các
-    // report cũ). Hospital Admin luôn có hospitalId nên luồng chuẩn không đổi.
     const scopeFilter = hospitalId ? { hospitalId } : {};
 
     let days = parseInt(req.query.days, 10);
@@ -49,15 +46,35 @@ export const getSlaReport = async (req, res) => {
       .select("visitId stepNumber status startedAt completedAt deadlineAt createdAt")
       .lean();
 
+    // Nhóm task theo lượt khám trước để tính thời gian chờ của từng chặng kể từ mốc xong bước trước
+    const byVisit = new Map();
+    for (const t of tasks) {
+      const vid = String(t.visitId);
+      if (!byVisit.has(vid)) byVisit.set(vid, []);
+      byVisit.get(vid).push(t);
+    }
+
     // ── 1. Thời gian qua từng khâu (map 8 bước Kanban → 5 khâu nghiệp vụ) ──
     const stageStats = SLA_STAGE_MAP.map((stage) => {
       const stageTasks = tasks.filter((t) => stage.stepNumbers.includes(t.stepNumber));
       const completed = stageTasks.filter((t) => t.status === "completed" && t.completedAt);
       const inProgress = stageTasks.filter((t) => t.status === "in_progress");
 
-      const waitMinutes = completed.map((t) =>
-        Math.max(0, (new Date(t.completedAt) - new Date(t.createdAt)) / 60000)
-      );
+      const waitMinutes = completed.map((t) => {
+        const targetMs = new Date(t.startedAt || t.completedAt).getTime();
+        const siblings = byVisit.get(String(t.visitId)) || [];
+        let prevCompletedMs = null;
+        for (const other of siblings) {
+          if (other.stepNumber < t.stepNumber && other.completedAt) {
+            const doneMs = new Date(other.completedAt).getTime();
+            if (doneMs <= targetMs && (prevCompletedMs === null || doneMs > prevCompletedMs)) {
+              prevCompletedMs = doneMs;
+            }
+          }
+        }
+        const stageReadyMs = prevCompletedMs ?? new Date(t.createdAt).getTime();
+        return Math.max(0, (targetMs - stageReadyMs) / 60000);
+      });
       const activeMinutes = completed
         .filter((t) => t.startedAt)
         .map((t) => Math.max(0, (new Date(t.completedAt) - new Date(t.startedAt)) / 60000));
@@ -86,13 +103,6 @@ export const getSlaReport = async (req, res) => {
     });
 
     // ── 2. Hành trình end-to-end theo visit (toàn bộ 8 bước) ──────────────
-    const byVisit = new Map();
-    for (const t of tasks) {
-      const vid = String(t.visitId);
-      if (!byVisit.has(vid)) byVisit.set(vid, []);
-      byVisit.get(vid).push(t);
-    }
-
     let completedVisits = 0;
     let inProgressVisits = 0;
     let onTimeCompletedVisits = 0;
@@ -152,45 +162,108 @@ export const getSlaReport = async (req, res) => {
 // @access Private (Hospital_admin, Admin)
 export const getRevenueReport = async (req, res) => {
   try {
-    if (!["admin", "system_admin", "hospital_admin", "department_head"].includes(req.user.role)) {
+    if (!["hospital_admin", "department_head"].includes(req.user.role)) {
       return errorResponse(res, "Chỉ admin mới xem được báo cáo doanh thu.", 403);
     }
     const hospitalId = req.user.hospitalId;
+    const hospitalObjId = mongoose.Types.ObjectId.isValid(hospitalId)
+      ? new mongoose.Types.ObjectId(String(hospitalId))
+      : hospitalId;
     const { from, to, groupBy = 'day' } = req.query;
 
     const startDate = from ? new Date(from) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const endDate = to ? new Date(to) : new Date();
 
-    const invoices = await Invoice.find({
-      hospitalId,
-      status: "đã thanh toán",
-      paidAt: { $gte: startDate, $lte: endDate }
-    }).lean();
+    const [facetResult] = await Invoice.aggregate([
+      {
+        $match: {
+          hospitalId: hospitalObjId,
+          $or: [
+            { status: "đã thanh toán", paidAt: { $gte: startDate, $lte: endDate } },
+            { status: "thanh toán một phần", paidAmount: { $gt: 0 }, updatedAt: { $gte: startDate, $lte: endDate } },
+          ],
+        },
+      },
+      {
+        $project: {
+          status: 1,
+          netAmount: {
+            $max: [
+              0,
+              {
+                $subtract: [
+                  {
+                    $cond: [
+                      { $eq: ["$status", "thanh toán một phần"] },
+                      { $min: [{ $ifNull: ["$paidAmount", 0] }, { $ifNull: ["$totalAmount", 0] }] },
+                      { $ifNull: ["$totalAmount", 0] },
+                    ],
+                  },
+                  { $ifNull: ["$refundAmount", 0] },
+                ],
+              },
+            ],
+          },
+          pm: { $toLower: { $trim: { input: { $ifNull: ["$paymentMethod", ""] } } } },
+          items: { $ifNull: ["$items", []] },
+        },
+      },
+      {
+        $facet: {
+          summary: [
+            {
+              $group: {
+                _id: null,
+                totalInvoicesCount: { $sum: 1 },
+                totalRevenue: { $sum: "$netAmount" },
+                cash: { $sum: { $cond: [{ $in: ["$pm", ["tiền mặt", "cash"]] }, "$netAmount", 0] } },
+                payos: { $sum: { $cond: [{ $in: ["$pm", ["vietqr", "payos"]] }, "$netAmount", 0] } },
+                bhyt: {
+                  $sum: {
+                    $cond: [{ $gte: [{ $indexOfBytes: ["$pm", "bhyt"] }, 0] }, "$netAmount", 0],
+                  },
+                },
+              },
+            },
+          ],
+          services: [
+            { $match: { status: "đã thanh toán" } },
+            { $unwind: "$items" },
+            {
+              $match: {
+                "items.isRefunded": { $ne: true },
+                "items.type": { $in: ["exam", "mri", "ai", "drug"] },
+              },
+            },
+            {
+              $group: {
+                _id: "$items.type",
+                total: { $sum: { $ifNull: ["$items.amount", 0] } },
+              },
+            },
+          ],
+        },
+      },
+    ]);
 
-    // Thống kê doanh thu theo loại dịch vụ
-    let totalRevenue = 0;
-    let examRevenue = 0;
-    let mriRevenue = 0;
-    let aiRevenue = 0;
-    let drugRevenue = 0;
-    const paymentMethods = { cash: 0, transfer: 0, payos: 0 };
+    const summary = facetResult?.summary?.[0] || {};
+    const totalInvoicesCount = summary.totalInvoicesCount || 0;
+    const totalRevenue = summary.totalRevenue || 0;
+    const cash = summary.cash || 0;
+    const payos = summary.payos || 0;
+    const bhyt = summary.bhyt || 0;
+    const transfer = Math.max(0, totalRevenue - cash - payos - bhyt);
 
-    invoices.forEach(inv => {
-      totalRevenue += inv.totalAmount || 0;
-      if (inv.paymentMethod === 'tiền mặt') paymentMethods.cash += inv.totalAmount;
-      else paymentMethods.transfer += inv.totalAmount;
-
-      (inv.items || []).forEach(item => {
-        if (item.type === 'exam') examRevenue += item.amount;
-        if (item.type === 'mri') mriRevenue += item.amount;
-        if (item.type === 'ai') aiRevenue += item.amount;
-        if (item.type === 'drug') drugRevenue += item.amount;
-      });
-    });
+    const svcMap = Object.fromEntries((facetResult?.services || []).map((s) => [s._id, s.total || 0]));
+    const examRevenue = svcMap.exam || 0;
+    const mriRevenue = svcMap.mri || 0;
+    const aiRevenue = svcMap.ai || 0;
+    const drugRevenue = svcMap.drug || 0;
+    const paymentMethods = { cash, transfer, payos, bhyt };
 
     return successResponse(res, {
       timeframe: { from: startDate, to: endDate },
-      totalInvoicesCount: invoices.length,
+      totalInvoicesCount,
       totalRevenue,
       breakdownByService: { examRevenue, mriRevenue, aiRevenue, drugRevenue },
       breakdownByPaymentMethod: paymentMethods,
@@ -205,47 +278,95 @@ export const getRevenueReport = async (req, res) => {
 // @access Private (Hospital_admin, Admin)
 export const getAiPerformanceReport = async (req, res) => {
   try {
-    if (!["admin", "system_admin", "hospital_admin", "department_head"].includes(req.user.role)) {
+    if (!["hospital_admin", "department_head"].includes(req.user.role)) {
       return errorResponse(res, "Chỉ admin xem được báo cáo AI.", 403);
     }
     const hospitalId = req.user.hospitalId;
+    const hospitalObjId = mongoose.Types.ObjectId.isValid(hospitalId)
+      ? new mongoose.Types.ObjectId(String(hospitalId))
+      : hospitalId;
 
-    const [totalJobs, completedJobs, failedJobs] = await Promise.all([
-      AiJob.countDocuments({ hospitalId }),
-      AiJob.countDocuments({ hospitalId, status: 'completed' }),
-      AiJob.countDocuments({ hospitalId, status: 'failed' }),
+    const [jobStatsAgg, tumorDistAgg] = await Promise.all([
+      AiJob.aggregate([
+        { $match: { hospitalId: hospitalObjId } },
+        {
+          $group: {
+            _id: null,
+            totalJobs: { $sum: 1 },
+            completedJobs: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] } },
+            failedJobs: { $sum: { $cond: [{ $eq: ["$status", "failed"] }, 1, 0] } },
+            avgDurationSec: {
+              $avg: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ["$status", "completed"] },
+                      { $ne: ["$startedAt", null] },
+                      { $ne: ["$completedAt", null] },
+                    ],
+                  },
+                  {
+                    $max: [
+                      0,
+                      { $divide: [{ $subtract: ["$completedAt", "$startedAt"] }, 1000] },
+                    ],
+                  },
+                  null,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+      ImagingResult.aggregate([
+        { $match: { hospitalId: hospitalObjId, aiReport: { $ne: null } } },
+        {
+          $project: {
+            tumorLabel: {
+              $toLower: {
+                $convert: {
+                  input: {
+                    $ifNull: [
+                      "$aiReport.class_name",
+                      { $ifNull: ["$aiReport.predicted_class", { $ifNull: ["$aiReport.tumorType", ""] }] },
+                    ],
+                  },
+                  to: "string",
+                  onError: "",
+                  onNull: "",
+                },
+              },
+            },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            glioma: { $sum: { $cond: [{ $gte: [{ $indexOfBytes: ["$tumorLabel", "glioma"] }, 0] }, 1, 0] } },
+            meningioma: { $sum: { $cond: [{ $gte: [{ $indexOfBytes: ["$tumorLabel", "meningioma"] }, 0] }, 1, 0] } },
+            pituitary: { $sum: { $cond: [{ $gte: [{ $indexOfBytes: ["$tumorLabel", "pituitary"] }, 0] }, 1, 0] } },
+            total: { $sum: 1 },
+          },
+        },
+      ]),
     ]);
+
+    const jStat = jobStatsAgg[0] || {};
+    const totalJobs = jStat.totalJobs || 0;
+    const completedJobs = jStat.completedJobs || 0;
+    const failedJobs = jStat.failedJobs || 0;
 
     // 0012: không ép thành công 100% khi chưa có job nào — trả null để FE hiển thị "—"
     const successRate = totalJobs > 0 ? Math.round((completedJobs / totalJobs) * 100) : null;
+    const averageProcessingTimeSeconds =
+      jStat.avgDurationSec != null ? Math.round(jStat.avgDurationSec) : null;
 
-    // 0012: bỏ giá trị hardcode 145s — tính trung bình thật từ startedAt→completedAt
-    // của các AiJob đã hoàn tất (null khi chưa có job đo được, FE hiển thị "—")
-    const completedJobDocs = await AiJob.find({ hospitalId, status: 'completed' })
-      .select("startedAt completedAt")
-      .lean();
-    const durationsSec = completedJobDocs
-      .filter((j) => j.startedAt && j.completedAt)
-      .map((j) => Math.max(0, (new Date(j.completedAt) - new Date(j.startedAt)) / 1000));
-    const averageProcessingTimeSeconds = durationsSec.length
-      ? Math.round(durationsSec.reduce((s, v) => s + v, 0) / durationsSec.length)
-      : null;
-
-    // Lấy các kết quả AI đã có
-    const imagingResults = await ImagingResult.find({
-      hospitalId,
-      aiReport: { $ne: null }
-    }).select("aiReport procedure").lean();
-
-    // Thống kê phân bố u phát hiện
-    const tumorTypesCount = { glioma: 0, meningioma: 0, pituitary: 0, no_tumor: 0 };
-    imagingResults.forEach(res => {
-      const type = res.aiReport?.tumorType?.toLowerCase();
-      if (type?.includes('glioma')) tumorTypesCount.glioma++;
-      else if (type?.includes('meningioma')) tumorTypesCount.meningioma++;
-      else if (type?.includes('pituitary')) tumorTypesCount.pituitary++;
-      else tumorTypesCount.no_tumor++;
-    });
+    const tDist = tumorDistAgg[0] || {};
+    const glioma = tDist.glioma || 0;
+    const meningioma = tDist.meningioma || 0;
+    const pituitary = tDist.pituitary || 0;
+    const noTumor = Math.max(0, (tDist.total || 0) - glioma - meningioma - pituitary);
+    const tumorTypesCount = { glioma, meningioma, pituitary, no_tumor: noTumor };
 
     return successResponse(res, {
       totalJobsProcessed: totalJobs,
@@ -265,7 +386,7 @@ export const getAiPerformanceReport = async (req, res) => {
 // @access Private (Hospital_admin, Admin)
 export const getDepartmentOperationReport = async (req, res) => {
   try {
-    if (!["admin", "system_admin", "hospital_admin", "department_head"].includes(req.user.role)) {
+    if (!["hospital_admin", "department_head"].includes(req.user.role)) {
       return errorResponse(res, "Chỉ admin xem được báo cáo vận hành.", 403);
     }
     const hospitalId = req.user.hospitalId;
@@ -301,34 +422,169 @@ export const getClinicalAnalyticsDashboard = async (req, res) => {
   try {
     const hospitalId = req.user.hospitalId;
 
-    if (!["admin", "system_admin", "hospital_admin", "department_head", "doctor", "radiologist"].includes(req.user.role)) {
+    if (!["hospital_admin", "department_head", "doctor", "radiologist"].includes(req.user.role)) {
       return errorResponse(res, "Bạn không có quyền xem dashboard thống kê lâm sàng.", 403);
     }
-    const imagingResults = await ImagingResult.find({ hospitalId }).lean();
 
-    let totalCases = imagingResults.length;
-    let highMalignancyCount = 0;
-    let midlineShiftCasesCount = 0;
+    const hospitalObjId = mongoose.Types.ObjectId.isValid(hospitalId)
+      ? new mongoose.Types.ObjectId(String(hospitalId))
+      : hospitalId;
 
-    const regionDistribution = { frontal: 0, temporal: 0, parietal: 0, occipital: 0, cerebellum: 0, brainstem: 0, other: 0 };
+    const [statsAgg] = await ImagingResult.aggregate([
+      { $match: { hospitalId: hospitalObjId } },
+      {
+        $project: {
+          aiClass: {
+            $toLower: {
+              $convert: {
+                input: {
+                  $ifNull: [
+                    "$aiReport.class_name",
+                    { $ifNull: ["$aiReport.predicted_class", { $ifNull: ["$aiReport.tumorType", ""] }] },
+                  ],
+                },
+                to: "string",
+                onError: "",
+                onNull: "",
+              },
+            },
+          },
+          malignancyScore: {
+            $convert: { input: "$aiReport.malignancyScore", to: "double", onError: 0, onNull: 0 },
+          },
+          malignancyLevel: "$aiReport.malignancyLevel",
+          enhancementPattern: "$structuredReport.enhancementPattern",
+          midlineShift: {
+            $convert: {
+              input: {
+                $ifNull: ["$structuredReport.midlineShiftMm", { $ifNull: ["$aiReport.midlineShiftMm", 0] }],
+              },
+              to: "double",
+              onError: 0,
+              onNull: 0,
+            },
+          },
+          region: {
+            $toLower: {
+              $convert: {
+                input: {
+                  $ifNull: [
+                    "$structuredReport.lobe",
+                    { $ifNull: ["$aiReport.anatomicalLocation", { $ifNull: ["$aiReport.brainRegion", ""] }] },
+                  ],
+                },
+                to: "string",
+                onError: "",
+                onNull: "",
+              },
+            },
+          },
+        },
+      },
+      {
+        $project: {
+          isHighMalignancy: {
+            $or: [
+              { $gt: ["$malignancyScore", 0.7] },
+              { $eq: ["$malignancyLevel", "high"] },
+              { $eq: ["$enhancementPattern", "ring_enhancing"] },
+              { $gte: [{ $indexOfBytes: ["$aiClass", "glioma"] }, 0] },
+            ],
+          },
+          isMidlineShift: { $gt: ["$midlineShift", 5] },
+          regionBucket: {
+            $switch: {
+              branches: [
+                {
+                  case: {
+                    $or: [
+                      { $gte: [{ $indexOfBytes: ["$region", "frontal"] }, 0] },
+                      { $gte: [{ $indexOfBytes: ["$region", "trán"] }, 0] },
+                    ],
+                  },
+                  then: "frontal",
+                },
+                {
+                  case: {
+                    $or: [
+                      { $gte: [{ $indexOfBytes: ["$region", "temporal"] }, 0] },
+                      { $gte: [{ $indexOfBytes: ["$region", "thái dương"] }, 0] },
+                    ],
+                  },
+                  then: "temporal",
+                },
+                {
+                  case: {
+                    $or: [
+                      { $gte: [{ $indexOfBytes: ["$region", "parietal"] }, 0] },
+                      { $gte: [{ $indexOfBytes: ["$region", "đỉnh"] }, 0] },
+                    ],
+                  },
+                  then: "parietal",
+                },
+                {
+                  case: {
+                    $or: [
+                      { $gte: [{ $indexOfBytes: ["$region", "occipital"] }, 0] },
+                      { $gte: [{ $indexOfBytes: ["$region", "chẩm"] }, 0] },
+                    ],
+                  },
+                  then: "occipital",
+                },
+                {
+                  case: {
+                    $or: [
+                      { $gte: [{ $indexOfBytes: ["$region", "cerebell"] }, 0] },
+                      { $gte: [{ $indexOfBytes: ["$region", "tiểu não"] }, 0] },
+                    ],
+                  },
+                  then: "cerebellum",
+                },
+                {
+                  case: {
+                    $or: [
+                      { $gte: [{ $indexOfBytes: ["$region", "stem"] }, 0] },
+                      { $gte: [{ $indexOfBytes: ["$region", "thân não"] }, 0] },
+                    ],
+                  },
+                  then: "brainstem",
+                },
+              ],
+              default: "other",
+            },
+          },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalCases: { $sum: 1 },
+          highMalignancyCount: { $sum: { $cond: ["$isHighMalignancy", 1, 0] } },
+          midlineShiftCasesCount: { $sum: { $cond: ["$isMidlineShift", 1, 0] } },
+          frontal: { $sum: { $cond: [{ $eq: ["$regionBucket", "frontal"] }, 1, 0] } },
+          temporal: { $sum: { $cond: [{ $eq: ["$regionBucket", "temporal"] }, 1, 0] } },
+          parietal: { $sum: { $cond: [{ $eq: ["$regionBucket", "parietal"] }, 1, 0] } },
+          occipital: { $sum: { $cond: [{ $eq: ["$regionBucket", "occipital"] }, 1, 0] } },
+          cerebellum: { $sum: { $cond: [{ $eq: ["$regionBucket", "cerebellum"] }, 1, 0] } },
+          brainstem: { $sum: { $cond: [{ $eq: ["$regionBucket", "brainstem"] }, 1, 0] } },
+          other: { $sum: { $cond: [{ $eq: ["$regionBucket", "other"] }, 1, 0] } },
+        },
+      },
+    ]);
 
-    imagingResults.forEach(r => {
-      if (r.aiReport?.malignancyScore > 0.7 || r.aiReport?.malignancyLevel === 'high') {
-        highMalignancyCount++;
-      }
-      if (r.aiReport?.midlineShiftMm > 5) {
-        midlineShiftCasesCount++;
-      }
-
-      const region = (r.aiReport?.brainRegion || "").toLowerCase();
-      if (region.includes('frontal')) regionDistribution.frontal++;
-      else if (region.includes('temporal')) regionDistribution.temporal++;
-      else if (region.includes('parietal')) regionDistribution.parietal++;
-      else if (region.includes('occipital')) regionDistribution.occipital++;
-      else if (region.includes('cerebell')) regionDistribution.cerebellum++;
-      else if (region.includes('stem')) regionDistribution.brainstem++;
-      else regionDistribution.other++;
-    });
+    const agg = statsAgg || {};
+    const totalCases = agg.totalCases || 0;
+    const highMalignancyCount = agg.highMalignancyCount || 0;
+    const midlineShiftCasesCount = agg.midlineShiftCasesCount || 0;
+    const regionDistribution = {
+      frontal: agg.frontal || 0,
+      temporal: agg.temporal || 0,
+      parietal: agg.parietal || 0,
+      occipital: agg.occipital || 0,
+      cerebellum: agg.cerebellum || 0,
+      brainstem: agg.brainstem || 0,
+      other: agg.other || 0,
+    };
 
     return successResponse(res, {
       totalAnalyzedCases: totalCases,

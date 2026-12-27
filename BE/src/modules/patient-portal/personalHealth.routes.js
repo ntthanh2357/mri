@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { protect } from "../../middlewares/auth.middleware.js";
+import { protect, checkRole, denyPlatformAdmin } from "../../middlewares/auth.middleware.js";
 import {
   getVitalsTrend,
   getMedicineReminders,
@@ -9,6 +9,8 @@ import {
 
 const router = Router();
 router.use(protect);
+router.use(denyPlatformAdmin);
+router.use(checkRole(["patient", "doctor", "department_head", "nurse", "radiologist"]));
 
 router.get("/vitals-trend", getVitalsTrend);
 router.get("/medicine-reminders", getMedicineReminders);

@@ -33,9 +33,14 @@ export async function getRosterOnDuty(hospitalId) {
     const { User } = await import("../models/user.model.js");
     const { WorkSchedule } = await import("../models/workSchedule.model.js");
 
-    const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    const vnDateStr = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Ho_Chi_Minh",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+    const startOfDay = new Date(`${vnDateStr}T00:00:00.000+07:00`);
+    const endOfDay = new Date(`${vnDateStr}T23:59:59.999+07:00`);
 
     const todaySchedules = await WorkSchedule.find({
       hospitalId,
@@ -224,8 +229,12 @@ export const inpatientTrigger = async (req, res) => {
       return errorResponse(res, "Thiếu ID bệnh nhân để phát lệnh cấp cứu.", 400);
     }
 
-    // Kiểm tra bệnh nhân
-    const patient = await User.findOne({ _id: patientId, hospitalId });
+    // Kiểm tra bệnh nhân (hỗ trợ cả bệnh nhân B2C chưa gán cứng hospitalId nhưng có Visit/MedicalRecord tại viện)
+    const patient = await User.findOne({
+      _id: patientId,
+      role: "patient",
+      $or: [{ hospitalId }, { hospitalId: null }],
+    });
     if (!patient) {
       return errorResponse(res, "Không tìm thấy thông tin bệnh nhân.", 404);
     }
@@ -238,11 +247,19 @@ export const inpatientTrigger = async (req, res) => {
     }).sort({ createdAt: -1 });
 
     // [BUG-EMR-001 FIX]: Tìm theo cả patientId (string/medicalId) và userId (ObjectId)
+    const recordOrConditions = [{ patientId: String(patientId) }, { userId: patientId }];
+    if (patient.profile?.medicalId) {
+      recordOrConditions.push({ patientId: patient.profile.medicalId });
+    }
     const medicalRecord = await MedicalRecord.findOne({
       hospitalId,
-      $or: [{ patientId: String(patientId) }, { userId: patientId }],
+      $or: recordOrConditions,
       status: "Đang điều trị"
     }).sort({ createdAt: -1 });
+
+    if (String(patient.hospitalId || "") !== String(hospitalId || "") && !visit && !medicalRecord) {
+      return errorResponse(res, "Không tìm thấy thông tin bệnh nhân tại bệnh viện này.", 404);
+    }
 
     // Tra cứu kíp trực đích danh từ Roster
     const assignedRoster = await getRosterOnDuty(hospitalId);
@@ -371,6 +388,7 @@ export const edHandoff = async (req, res) => {
       patient = await User.findOne({
         hospitalId,
         $or: [
+          { "profile.medicalId": hisPatientCode },
           { "profile.patientId": hisPatientCode },
           { "profile.identityCardNumber": hisPatientCode }
         ]
@@ -389,7 +407,7 @@ export const edHandoff = async (req, res) => {
         passwordHash: "$2a$10$abcdefghijklmnopqrstuvwxyz0123456789dummyhashforpatient",
         role: "patient",
         profile: {
-          patientId: generatedCode,
+          medicalId: generatedCode,
           name: patientName || (isUnidentifiedPatient ? `Bệnh nhân Vô Danh (${generatedCode})` : "Bệnh nhân cấp cứu ED"),
           age: Number(age) > 0 ? Number(age) : null, // chưa rõ thì để trống
           gender: ["Nam", "Nữ", "Khác"].includes(gender) ? gender : "", // chưa rõ thì để trống
@@ -429,7 +447,7 @@ export const edHandoff = async (req, res) => {
       triggeredAt: new Date(),
       status: 'triggered',
       isbarHandoff: {
-        hisPatientCode: hisPatientCode || patient.profile?.patientId,
+        hisPatientCode: hisPatientCode || patient.profile?.medicalId || patient.profile?.patientId || null,
         isUnidentifiedPatient,
         edDoctorName: edDoctorName || req.user.profile?.name || "Bác sĩ Cấp cứu ED",
         situation: situation || "",
@@ -717,9 +735,17 @@ export const createVerbalOrder = async (req, res) => {
       record = await MedicalRecord.findOne({ _id: medicalRecordId || event.medicalRecordId, hospitalId });
     }
     if (!record && event.patientId) {
+      const ptDoc = await User.findById(event.patientId)
+        
+        .select("profile.medicalId")
+        .lean();
+      const recordOr = [{ patientId: String(event.patientId) }, { userId: event.patientId }];
+      if (ptDoc?.profile?.medicalId) {
+        recordOr.push({ patientId: ptDoc.profile.medicalId });
+      }
       record = await MedicalRecord.findOne({
         hospitalId,
-        $or: [{ patientId: String(event.patientId) }, { userId: event.patientId }],
+        $or: recordOr,
         status: { $in: ["Đang điều trị", "Cấp cứu"] }
       }).sort({ createdAt: -1 });
     }
@@ -1501,7 +1527,21 @@ export const getAlertHistory = async (req, res) => {
     const { page = 1, limit = 20, status } = req.query;
 
     const filter = { hospitalId };
-    if (status) filter.status = status;
+    if (status) {
+      const raw = String(status).trim();
+      if (raw === "in_progress") {
+        filter.status = { $in: ["active", "triggered", "acknowledged", "in_progress", "escalated"] };
+      } else if (raw === "closed") {
+        filter.status = { $in: ["closed", "resolved"] };
+      } else if (raw === "cancelled_false_alarm") {
+        filter.status = { $in: ["cancelled_false_alarm", "cancelled"] };
+      } else if (raw.includes(",")) {
+        const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+        if (parts.length > 0) filter.status = { $in: parts };
+      } else {
+        filter.status = raw;
+      }
+    }
 
     const total = await EmergencyAlert.countDocuments(filter);
     const alerts = await EmergencyAlert.find(filter)

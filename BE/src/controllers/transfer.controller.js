@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
-import crypto from "crypto";
 import { TransferForm } from "../models/transferForm.model.js";
 import { Hospital } from "../models/hospital.model.js";
+import { getPrimaryHospitalId } from "../modules/hospital/hospitalConfig.service.js";
 import { HospitalBed } from "../models/hospitalBed.model.js";
 import { User } from "../models/user.model.js";
 import { ImagingResult } from "../models/imagingResult.model.js";
@@ -34,8 +34,9 @@ const buildImagingPackageSnapshot = (imagingResult) => {
       filename: imagingResult.dicomZipFilename || null,
       studyInstanceUID: imagingResult.dicomMetadata?.studyInstanceUID || "",
     },
-    // Báo cáo AI chuyên biệt u não
+    // Báo cáo AI chuyên biệt u não & báo cáo CĐHA có cấu trúc
     aiReport: imagingResult.aiReport || null,
+    structuredReport: imagingResult.structuredReport || null,
     // 3D Model GLTF
     model3dUrl: imagingResult.model3dUrl || null,
     // Mặt cắt & phân đoạn
@@ -54,12 +55,11 @@ export const createTransferRequest = async (req, res) => {
       return errorResponse(res, "Chỉ bác sĩ mới có quyền khởi tạo gói chuyển viện.", 403);
     }
 
-    const hospitalId = req.user.hospitalId;
+    const hospitalId = req.user.hospitalId || (await getPrimaryHospitalId());
     const rawPatientId = req.body.patient_id || req.body.patientId;
     const {
       visitId,
       imagingResultId,
-      targetHospitalId,
       transferTo,
       transferNo,
       hospitalNo,
@@ -86,24 +86,16 @@ export const createTransferRequest = async (req, res) => {
       return errorResponse(res, "Vui lòng cung cấp đầy đủ ID bệnh nhân và chẩn đoán bệnh chính.", 400);
     }
 
-    // 1. Bệnh nhân phải thuộc phạm vi viện gửi (User không có tenancy plugin: trước đây tìm được bệnh nhân viện bất kỳ)
+    // 1. Xác minh quyền truy cập hồ sơ bệnh nhân của nhân viên y tế
     const patientDoc = await checkPatientTenancy(patient_id, req.user);
     if (!patientDoc) {
-      return errorResponse(res, "Không tìm thấy hồ sơ bệnh nhân thuộc bệnh viện của bạn.", 404);
+      return errorResponse(res, "Không tìm thấy hồ sơ bệnh nhân tại bệnh viện.", 404);
     }
     const patient = typeof patientDoc.toObject === "function" ? patientDoc.toObject() : patientDoc;
     patient_id = String(patient._id); // nhận cả mã y tế (BN...), lưu bằng _id thật
-    // Viện nhận (nếu chọn) phải tồn tại và khác viện gửi
-    if (targetHospitalId) {
-      if (!mongoose.Types.ObjectId.isValid(String(targetHospitalId))) return errorResponse(res, "Bệnh viện nhận không hợp lệ.", 400);
-      if (String(targetHospitalId) === String(hospitalId)) return errorResponse(res, "Bệnh viện nhận phải khác bệnh viện gửi.", 400);
-      if (!(await Hospital.exists({ _id: targetHospitalId }))) return errorResponse(res, "Không tìm thấy bệnh viện nhận.", 400);
-    }
     const finalRecipientEmail = (recipientEmail || resolvePatientNotificationEmail(patient) || "").trim();
 
     // 2. Tìm hoặc tự động phát hiện ca chụp MRI / CT mới nhất của bệnh nhân
-    // Chỉ nhận phim CỦA ĐÚNG bệnh nhân này (theo mã bệnh nhân / mã y tế). Trước đây: phim theo id do client gửi
-    // không kiểm tra chủ, và nếu chưa có phim thì lấy phim mới nhất của NGƯỜI TRÙNG TÊN trong viện để gửi kèm email.
     const ownsImaging = [{ patientId: patient_id }, ...(patient.profile?.medicalId ? [{ medicalId: patient.profile.medicalId }] : [])];
     let imagingDoc = null;
     if (imagingResultId) {
@@ -120,21 +112,16 @@ export const createTransferRequest = async (req, res) => {
     // 3. Đóng gói snapshot đầy đủ: DICOM, AI Report, 3D model, slices
     const packageSnapshot = buildImagingPackageSnapshot(imagingDoc);
 
-    // Tên nơi tiếp nhận
-    let destinationName = transferTo || "";
-    if (!destinationName && targetHospitalId) {
-      const targetHosp = await Hospital.findById(targetHospitalId).lean();
-      if (targetHosp) destinationName = targetHosp.name;
-    }
-    // Nơi chuyển đến ghi trên giấy chuyển tuyến: bác sĩ phải chọn, không điền sẵn "Bệnh viện tuyến trên"
-    if (!String(destinationName).trim()) {
-      return errorResponse(res, "Vui lòng chọn hoặc nhập nơi chuyển đến.", 400);
+    // Tên bệnh viện tuyến ngoài tiếp nhận (bắt buộc nhập rõ ràng trên Giấy chuyển tuyến)
+    const destinationName = String(transferTo || "").trim();
+    if (!destinationName) {
+      return errorResponse(res, "Vui lòng nhập tên cơ sở y tế tuyến ngoài chuyển đến.", 400);
     }
 
     // 4. Tạo bản ghi TransferForm ở trạng thái 'draft' (chờ Lễ tân kiểm tra & gửi email)
     const transferForm = new TransferForm({
       hospitalId,
-      targetHospitalId: targetHospitalId || null,
+      targetHospitalId: null,
       patient_id,
       visitId: visitId || null,
       imagingResultId: imagingDoc ? imagingDoc._id : null,
@@ -230,14 +217,17 @@ export const sendTransferEmail = async (req, res) => {
     const { id } = req.params;
     const { overrideEmail } = req.body;
 
+    if (!mongoose.Types.ObjectId.isValid(String(id))) {
+      return errorResponse(res, "ID hồ sơ chuyển viện không hợp lệ.", 400);
+    }
+
     const transfer = await TransferForm.findById(id).populate("patient_id").populate("hospitalId");
     if (!transfer) {
       return errorResponse(res, "Không tìm thấy hồ sơ chuyển viện.", 404);
     }
 
-    // Kiểm tra quyền sở hữu viện
-    if (!req.user.hospitalId || transfer.hospitalId?._id?.toString() !== req.user.hospitalId?.toString()) {
-      return errorResponse(res, "Không có quyền gửi hồ sơ của cơ sở y tế khác.", 403);
+    if (transfer.status === "cancelled") {
+      return errorResponse(res, "Hồ sơ chuyển viện đã bị hủy, không thể gửi email.", 400);
     }
 
     const patient = transfer.patient_id;
@@ -289,16 +279,17 @@ export const sendTransferEmail = async (req, res) => {
         console.warn("⚠️ Lỗi ghi audit log gửi email chuyển viện:", auditErr.message);
       }
 
-      // Thông báo cho bác sĩ điều trị
+      // Thông báo cho bác sĩ điều trị (chỉ khi khớp đúng tên bác sĩ điều trị trên phiếu)
       try {
-        const doctorUser = await User.findOne({
-          hospitalId: transfer.hospitalId?._id || req.user.hospitalId,
-          $or: [
-            { "profile.name": transfer.doctor_name },
-            { name: transfer.doctor_name },
-            { role: "doctor" }
-          ]
-        }).select("_id").lean();
+        const doctorUser = transfer.doctor_name
+          ? await User.findOne({
+              hospitalId: transfer.hospitalId?._id || req.user.hospitalId,
+              $or: [
+                { "profile.name": transfer.doctor_name },
+                { name: transfer.doctor_name },
+              ]
+            }).select("_id").lean()
+          : null;
 
         if (doctorUser) {
           await createNotificationInternal({
@@ -347,49 +338,29 @@ export const sendTransferEmail = async (req, res) => {
   }
 };
 
-// ─── Lấy danh sách gói chuyển viện ───────────────────────────────────────────
+// ─── Lấy danh sách phiếu chuyển tuyến ngoại viện ─────────────────────────────
 // @route GET /api/v1/transfers
-// @access Private (Doctor, Nurse, Receptionist, Admin, Hospital Admin)
+// @access Private (Doctor, Department Head, Radiologist, Nurse, Receptionist, Hospital Admin)
 export const getTransfers = async (req, res) => {
   try {
-    // khớp route: bác sĩ, trưởng khoa, CĐHA, điều dưỡng, BGĐ, lễ tân (trước đây chặn nhầm trưởng khoa, CĐHA)
     if (!["doctor", "department_head", "radiologist", "nurse", "hospital_admin", "receptionist"].includes(req.user?.role)) {
-      return errorResponse(res, "Không có quyền xem danh sách chuyển viện của cơ sở y tế.", 403);
+      return errorResponse(res, "Không có quyền xem danh sách chuyển tuyến của cơ sở y tế.", 403);
     }
 
-    const hospitalId = req.user.hospitalId;
-    const { status, search, type } = req.query;
-
+    const { status, search } = req.query;
     const filter = {};
-    if (!hospitalId) {
-      return errorResponse(res, "Tài khoản chưa được gán vào bệnh viện nào.", 403);
-    }
-    // incoming: phiếu viện khác gửi TỚI viện mình. Phiếu lưu hospitalId = viện gửi, nên bộ lọc tenancy (ép hospitalId = viện
-    // mình) làm danh sách này luôn rỗng; bỏ qua tenancy có chủ đích và lọc tường minh theo viện nhận.
-    const incoming = type === "incoming";
-    if (incoming) {
-      filter.targetHospitalId = hospitalId;
-      filter.hospitalId = { $ne: hospitalId };
-    } else {
-      filter.hospitalId = hospitalId;
-    }
-
     if (status && status !== "all") {
       filter.status = status;
     }
 
-    let query = TransferForm.find(filter)
-      .populate("patient_id", "profile.name profile.fullName profile.phone profile.gender profile.dob email")
+    const transfers = await TransferForm.find(filter)
+      .populate("patient_id", "profile.name profile.fullName profile.phone profile.notificationEmail profile.email profile.gender profile.dob email")
       .populate("hospitalId", "name code")
-      .populate("targetHospitalId", "name code")
-      .populate({ path: "imagingResultId", options: incoming ? { bypassTenancy: true } : {} })
+      .populate("imagingResultId")
       .populate("sentBy", "profile.name email")
-      .sort({ createdAt: -1 });
-    if (incoming) query = query.setOptions({ bypassTenancy: true });
+      .sort({ createdAt: -1 })
+      .lean();
 
-    const transfers = await query.lean();
-
-    // Lọc theo từ khóa tìm kiếm nếu có
     const filtered = search
       ? transfers.filter((t) => {
           const s = search.toLowerCase();
@@ -403,59 +374,52 @@ export const getTransfers = async (req, res) => {
         })
       : transfers;
 
-    return successResponse(res, filtered, "Lấy danh sách chuyển viện thành công.");
+    return successResponse(res, filtered, "Lấy danh sách chuyển tuyến thành công.");
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);
   }
 };
 
-// ─── Chi tiết một gói chuyển viện ─────────────────────────────────────────────
+// ─── Chi tiết một phiếu chuyển tuyến ngoại viện ──────────────────────────────
 // @route GET /api/v1/transfers/:id
-// @access Private (Doctor, Nurse, Receptionist, Admin, Hospital Admin)
+// @access Private (Doctor, Department Head, Radiologist, Nurse, Receptionist, Hospital Admin)
 export const getTransferById = async (req, res) => {
   try {
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(String(id))) {
-      return errorResponse(res, "Không tìm thấy hồ sơ chuyển viện.", 404);
+      return errorResponse(res, "Không tìm thấy hồ sơ chuyển tuyến.", 404);
     }
-    // Bỏ qua tenancy có chủ đích để viện NHẬN cũng đọc được phiếu; quyền xem kiểm tra tường minh ngay bên dưới
-    // (chỉ viện gửi hoặc viện nhận). Trước đây tenancy ép hospitalId = viện mình nên viện nhận luôn nhận 404.
     const transfer = await TransferForm.findById(id)
-      .setOptions({ bypassTenancy: true })
-      .populate("patient_id", "profile.name profile.fullName profile.phone profile.gender profile.dob email")
+      .populate("patient_id", "profile.name profile.fullName profile.phone profile.notificationEmail profile.email profile.gender profile.dob email")
       .populate("hospitalId", "name code address phone")
-      .populate("targetHospitalId", "name code address")
-      .populate({ path: "imagingResultId", options: { bypassTenancy: true } })
+      .populate("imagingResultId")
       .populate("sentBy", "profile.name email")
       .lean();
 
     if (!transfer) {
-      return errorResponse(res, "Không tìm thấy hồ sơ chuyển viện.", 404);
-    }
-    // Chỉ viện gửi hoặc viện nhận được xem; tài khoản chưa gán viện bị chặn
-    const mine = String(req.user.hospitalId || "");
-    const owners = [transfer.hospitalId?._id || transfer.hospitalId, transfer.targetHospitalId?._id || transfer.targetHospitalId].map((x) => String(x || ""));
-    if (!mine || !owners.includes(mine)) {
-      return errorResponse(res, "Không tìm thấy hồ sơ chuyển viện.", 404);
+      return errorResponse(res, "Không tìm thấy hồ sơ chuyển tuyến.", 404);
     }
 
-    return successResponse(res, transfer, "Lấy chi tiết hồ sơ chuyển viện thành công.");
+    return successResponse(res, transfer, "Lấy chi tiết hồ sơ chuyển tuyến thành công.");
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);
   }
 };
 
-// ─── Hủy / Xóa gói chuyển viện ở trạng thái draft ───────────────────────────
+// ─── Hủy phiếu chuyển tuyến ở trạng thái draft ──────────────────────────────
 // @route DELETE /api/v1/transfers/:id
-// @access Private (Doctor, Admin, Receptionist)
+// @access Private (Doctor, Department Head, Hospital Admin, Receptionist)
 export const deleteTransfer = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(String(id))) {
+      return errorResponse(res, "ID hồ sơ chuyển tuyến không hợp lệ.", 400);
+    }
     const transfer = await TransferForm.findById(id);
-    if (!transfer) return errorResponse(res, "Không tìm thấy hồ sơ chuyển viện.", 404);
+    if (!transfer) return errorResponse(res, "Không tìm thấy hồ sơ chuyển tuyến.", 404);
 
-    if (transfer.status === "sent") {
-      return errorResponse(res, "Hồ sơ đã được gửi email cho bệnh nhân, không thể hủy bỏ trực tiếp.", 400);
+    if (["sent", "accepted", "completed"].includes(transfer.status)) {
+      return errorResponse(res, "Hồ sơ chuyển tuyến đã được gửi, không thể hủy bỏ trực tiếp.", 400);
     }
 
     transfer.status = "cancelled";
@@ -468,107 +432,37 @@ export const deleteTransfer = async (req, res) => {
         entityId: transfer._id,
         performedBy: req.user.id,
         hospitalId: transfer.hospitalId,
-        details: `Đã hủy gói chuyển viện ${transfer.transferNo}`,
+        details: `Đã hủy gói chuyển tuyến ${transfer.transferNo}`,
       });
     } catch (_) {}
 
-    return successResponse(res, { id: transfer._id }, "Đã hủy gói chuyển viện thành công.");
+    return successResponse(res, { id: transfer._id }, "Đã hủy gói chuyển tuyến thành công.");
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);
   }
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Compatibility Stubs (Giữ lại để các module / test cũ không bị crash)
-// ─────────────────────────────────────────────────────────────────────────────
-
+// Kiểm tra năng lực giường phẫu thuật nội viện (chỉ bật khi ENABLE_OUT_OF_SCOPE=true)
 export const checkSurgeryCapacity = async (req, res) => {
   try {
-    const { targetHospitalId, departmentId = "KUTN-SURG" } = req.body;
-    if (!targetHospitalId) return errorResponse(res, "Thiếu ID bệnh viện đích.", 400);
+    const { departmentId = "KUTN-SURG" } = req.body || {};
+    const hospitalId = req.user.hospitalId || (await getPrimaryHospitalId());
+    const hospital = hospitalId ? await Hospital.findById(hospitalId).lean() : null;
 
-    const targetHospital = await Hospital.findById(targetHospitalId).lean();
-    if (!targetHospital || !targetHospital.isActive) {
-      return errorResponse(res, "Bệnh viện đích không tồn tại hoặc ngừng hoạt động.", 404);
-    }
-
-    const bedQuery = { hospitalId: targetHospitalId, status: "available" };
+    const bedQuery = { status: "available" };
     if (departmentId && departmentId !== "all") {
       bedQuery.departmentId = { $in: ["KUTN-SURG", "KNT", "ICU", "KUTN-ICU"] };
     }
     const availableBeds = await HospitalBed.countDocuments(bedQuery);
     return successResponse(res, {
-      targetHospitalId,
-      targetHospitalName: targetHospital.name,
+      hospitalName: hospital?.name || "Bệnh viện",
       availableBeds,
       canAccept: availableBeds > 0,
       message: availableBeds > 0
-        ? `Bệnh viện ${targetHospital.name} có ${availableBeds} giường trống.`
-        : `Bệnh viện ${targetHospital.name} hiện hết giường trống.`
+        ? `Cơ sở hiện có ${availableBeds} giường phẫu thuật trống.`
+        : "Cơ sở hiện hết giường phẫu thuật trống.",
     });
   } catch (err) {
     return errorResponse(res, err.message, 500);
   }
-};
-
-// Chỉ viện NHẬN (targetHospitalId) được chấp nhận/từ chối, và viện nhận phải khác viện gửi.
-// Trước đây viện gửi tự chấp nhận phiếu của mình (tenancy plugin chỉ cho viện gửi thấy phiếu), mà phiếu "accepted"
-// lại là căn cứ checkPatientTenancy cấp quyền xem hồ sơ xuyên viện.
-const findTransferForReceiver = async (req) => {
-  if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) return { status: 404 };
-  const transfer = await TransferForm.findById(req.params.id).setOptions({ bypassTenancy: true });
-  const mine = String(req.user?.hospitalId || "");
-  if (!transfer || !mine) return { status: 404 };
-  const isReceiver = transfer.targetHospitalId && String(transfer.targetHospitalId) === mine && String(transfer.hospitalId) !== mine;
-  if (!isReceiver) return { status: String(transfer.hospitalId) === mine ? 403 : 404 };
-  if (["accepted", "rejected", "completed", "cancelled"].includes(transfer.status)) return { status: 409, transfer };
-  return { transfer };
-};
-// Cập nhật nguyên tử, chỉ khi phiếu chưa được xử lý (2 người bấm cùng lúc thì một người nhận 409); không đổi viện gửi
-const decideTransfer = (transfer, set) => TransferForm.findOneAndUpdate(
-  { _id: transfer._id, targetHospitalId: transfer.targetHospitalId, status: { $nin: ["accepted", "rejected", "completed", "cancelled"] } },
-  { $set: set },
-  { new: true }
-).setOptions({ bypassTenancy: true });
-const RECEIVER_ERRORS = {
-  403: "Chỉ bệnh viện nhận mới được chấp nhận hoặc từ chối hồ sơ chuyển viện.",
-  404: "Không tìm thấy yêu cầu chuyển viện.",
-  409: "Hồ sơ chuyển viện đã được xử lý.",
-};
-
-export const acceptTransferRequest = async (req, res) => {
-  try {
-    const { transfer, status } = await findTransferForReceiver(req);
-    if (status) return errorResponse(res, RECEIVER_ERRORS[status], status);
-    const updated = await decideTransfer(transfer, { status: "accepted", acceptedAt: new Date(), acceptedByUserId: req.user.id });
-    if (!updated) return errorResponse(res, RECEIVER_ERRORS[409], 409);
-    return successResponse(res, { transfer: updated }, "Đã cập nhật trạng thái chấp nhận.");
-  } catch (err) {
-    return errorResponse(res, err.message, 500);
-  }
-};
-
-export const rejectTransferRequest = async (req, res) => {
-  try {
-    const { transfer, status } = await findTransferForReceiver(req);
-    if (status) return errorResponse(res, RECEIVER_ERRORS[status], status);
-    const updated = await decideTransfer(transfer, { status: "rejected" });
-    if (!updated) return errorResponse(res, RECEIVER_ERRORS[409], 409);
-    return successResponse(res, { transfer: updated }, "Đã từ chối yêu cầu.");
-  } catch (err) {
-    return errorResponse(res, err.message, 500);
-  }
-};
-
-// Xem chéo liên viện đã thay bằng gửi gói chuyển viện qua email: hai route cũ báo đã ngừng, không báo thành công giả
-export const grantCrossHospitalView = async (req, res) => {
-  return errorResponse(res, "Chức năng xem chéo liên viện đã ngừng; hồ sơ chuyển viện được gửi qua email.", 410);
-};
-
-export const revokeCrossHospitalView = async (req, res) => {
-  return errorResponse(res, "Chức năng xem chéo liên viện đã ngừng; hồ sơ chuyển viện được gửi qua email.", 410);
-};
-
-export const accessCrossHospitalView = async (req, res) => {
-  return errorResponse(res, "Liên kết đã chuyển sang hệ thống gửi hồ sơ điện tử qua email.", 410);
 };

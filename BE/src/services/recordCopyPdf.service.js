@@ -19,9 +19,16 @@ export const SECTION_TITLES = {
 /** Chuỗi do bệnh nhân tự nhập → 1 dòng, cắt độ dài: không chèn được dòng/đoạn giả vào văn bản mang chữ ký số của bệnh viện. */
 export const oneLine = (s, max = 200) => String(s ?? "").replace(/[\u0000-\u001F\u007F\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 
-const GENDER = { male: "Nam", female: "Nữ", other: "Khác", Nam: "Nam", "Nữ": "Nữ" };
+const GENDER = { male: "Nam", female: "Nữ", other: "Khác", nam: "Nam", nu: "Nữ", khac: "Khác", Nam: "Nam", "Nữ": "Nữ", "Khác": "Khác" };
 const ROLE = { receptionist: "Lễ tân", hospital_admin: "Quản lý bệnh viện" };
 const join = (parts, sep = ", ") => parts.filter((p) => p !== undefined && p !== null && String(p).trim() !== "").join(sep);
+const fmtBp = (bp) => {
+  if (!bp) return "";
+  if (typeof bp === "object") {
+    return bp.systolic && bp.diastolic ? `${bp.systolic}/${bp.diastolic}` : "";
+  }
+  return String(bp).trim();
+};
 
 /** Mỗi nhóm → danh sách mục { title, lines[] } để in. */
 const entriesOf = (section, s) => {
@@ -53,11 +60,14 @@ const entriesOf = (section, s) => {
           + (r.is_abnormal ? (r.abnormal_direction === "LOW" ? ", thấp hơn tham chiếu" : ", cao hơn tham chiếu") : "")) : ["Chưa có kết quả."],
       }));
     case "vitals":
-      return (s.vitals || []).map((v) => ({
-        title: fmtDate(v.recorded_at, true) || "Lần đo",
-        lines: [join([v.blood_pressure ? `Huyết áp ${v.blood_pressure} mmHg` : "", v.pulse ? `mạch ${v.pulse} lần/phút` : "", v.spo2 ? `SpO2 ${v.spo2}%` : "",
-          v.temperature ? `thân nhiệt ${v.temperature} °C` : "", v.weight ? `cân nặng ${v.weight} kg` : ""])],
-      }));
+      return (s.vitals || []).map((v) => {
+        const bpStr = fmtBp(v.blood_pressure);
+        return {
+          title: fmtDate(v.recorded_at, true) || "Lần đo",
+          lines: [join([bpStr ? `Huyết áp ${bpStr} mmHg` : "", v.pulse ? `mạch ${v.pulse} lần/phút` : "", v.spo2 ? `SpO2 ${v.spo2}%` : "",
+            v.temperature ? `thân nhiệt ${v.temperature} °C` : "", v.weight ? `cân nặng ${v.weight} kg` : ""])],
+        };
+      });
     case "inpatient":
       return (s.inpatientRecords || []).map((r) => ({
         title: join([fmtDate(r.createdAt), r.department ? `Khoa ${r.department}` : "Bệnh án nội trú"], ": "),

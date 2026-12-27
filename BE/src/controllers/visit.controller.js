@@ -27,7 +27,11 @@ import { recordAuditLog, AUDIT_ACTIONS } from "../services/auditLog.service.js";
 import { putFile } from "../services/storage/storageService.js";
 import { getMriRoomBlockMessage } from "../services/mriRoomGuard.service.js";
 import { MriSlot } from "../modules/hospital/models/mriSlot.model.js";
+import { ImagingResult } from "../modules/imaging/models/imagingResult.model.js";
+import { HospitalBed } from "../modules/hospital/models/hospitalBed.model.js";
+import { MedicalRecord } from "../modules/emr/models/medicalRecord.model.js";
 import { publishQueueEvent } from "../services/queueEvents.service.js";
+import { allocateVisitQueueNumber } from "../services/queueTicket.service.js";
 
 
 // @desc    Lấy danh sách nhân viên (Bác sĩ, Điều dưỡng) cho bệnh viện hiện tại
@@ -155,10 +159,8 @@ export const createVisit = async (req, res) => {
       return res.status(400).json({ message: `Đã đạt số lượng bệnh nhân tối đa trong ngày (${maxPatients} bệnh nhân)!` });
     }
 
-    // Số phiếu = số lớn nhất đã cấp trong ngày + 1 (không dùng số lượt còn lại → tránh trùng khi có lượt bị hủy / xóa)
-    const lastTicket = await Visit.findOne({ hospitalId, createdAt: { $gte: startOfDay, $lte: endOfDay }, queueNumber: { $ne: null } })
-      .sort({ queueNumber: -1 }).select("queueNumber").lean();
-    const nextQueueNumber = (lastTicket?.queueNumber || 0) + 1;
+    // Cấp số thứ tự lượt khám nguyên tử theo bệnh viện + ngày (tránh trùng khi 2 quầy bấm cùng lúc)
+    const nextQueueNumber = await allocateVisitQueueNumber(hospitalId, { startOfDay, endOfDay });
 
     const visit = new Visit({
       hospitalId,
@@ -189,21 +191,16 @@ export const createVisit = async (req, res) => {
       });
     }
 
-    // ── Module I.2 — Tự động tạo 8 task theo quy trình ──────────────────
-    try {
-      const { createTasksForVisit } = await import("./task.controller.js");
-      await createTasksForVisit(visit._id, hospitalId);
-    } catch (taskErr) {
-      console.warn("⚠️ Không thể tự động tạo task quy trình:", taskErr.message);
-    }
-
-    // ── Gửi thông báo tự động cho Bác sĩ và Điều dưỡng ────────────────────
-    try {
-      const patient = await User.findById(patientId).lean();
-      const patientName = patient?.profile?.name || patient?.profile?.fullName || "Bệnh nhân";
-
-      // Thông báo bác sĩ
-      await createNotificationInternal({
+    // ── Tạo task quy trình + thông báo bác sĩ/điều dưỡng + tên bác sĩ (chạy song song) ──
+    const patientName = patientDoc?.profile?.name || patientDoc?.profile?.fullName || "Bệnh nhân";
+    const [, , , doctorDoc] = await Promise.all([
+      import("./task.controller.js")
+        .then(({ createTasksForVisit }) => createTasksForVisit(visit._id, hospitalId))
+        .catch((taskErr) => {
+          console.warn("⚠️ Không thể tự động tạo task quy trình:", taskErr.message);
+          return null;
+        }),
+      createNotificationInternal({
         hospitalId,
         recipientId: doctorId,
         senderId: req.user.id,
@@ -211,10 +208,11 @@ export const createVisit = async (req, res) => {
         title: "🩺 Lượt khám mới",
         message: `Bệnh nhân ${patientName} đang ở hàng đợi của bạn. Lý do khám: "${reason || 'Kiểm tra thần kinh'}".`,
         relatedId: visit._id,
-      });
-
-      // Thông báo điều dưỡng
-      await createNotificationInternal({
+      }).catch((notifErr) => {
+        console.warn("⚠️ Không thể gửi thông báo bác sĩ khi tạo lượt khám:", notifErr.message);
+        return null;
+      }),
+      createNotificationInternal({
         hospitalId,
         recipientId: nurseId,
         senderId: req.user.id,
@@ -222,14 +220,14 @@ export const createVisit = async (req, res) => {
         title: "🏥 Phân công hỗ trợ khám",
         message: `Hỗ trợ bác sĩ khám bệnh nhân ${patientName}. Chuẩn bị đo sinh hiệu khi bệnh nhân vào phòng.`,
         relatedId: visit._id,
-      });
-    } catch (notifErr) {
-      console.warn("⚠️ Không thể gửi thông báo khi tạo lượt khám:", notifErr.message);
-    }
-    // ───────────────────────────────────────────────────────────────────────
+      }).catch((notifErr) => {
+        console.warn("⚠️ Không thể gửi thông báo điều dưỡng khi tạo lượt khám:", notifErr.message);
+        return null;
+      }),
+      User.findById(doctorId).select("profile.name").lean().catch(() => null),
+    ]);
 
     // Email xác nhận số thứ tự (không chặn phản hồi nếu gửi lỗi / chưa cấu hình SMTP)
-    const doctorDoc = await User.findById(doctorId).select("profile.name").lean().catch(() => null);
     const emailSent = await sendVisitCreatedEmail({
       toEmail: notifyEmail,
       patientName: patientDoc.profile?.name || patientDoc.profile?.fullName || "Quý bệnh nhân",
@@ -308,52 +306,99 @@ export const getMyQueue = async (req, res) => {
     // Lễ tân hoặc Admin lấy hết theo hospitalId nhưng giới hạn trong ngày hôm nay để tránh quá tải
     if (["receptionist", "admin", "system_admin", "hospital_admin"].includes(role) || req.query.today === "true") {
       // Mọi lượt còn cần xử lý (bất kể ngày) + lượt đã kết thúc trong hôm nay
-      filter.$or = [
+      const dayOr = [
         { createdAt: { $gte: startOfDay } },
         { status: { $nin: ["hoàn tất", "đã đóng", "đã hủy", "no_show"] } },
       ];
+      if (filter.$or) {
+        filter.$and = [...(filter.$and || []), { $or: filter.$or }, { $or: dayOr }];
+        delete filter.$or;
+      } else if (filter.$and) {
+        filter.$and.push({ $or: dayOr });
+      } else {
+        filter.$or = dayOr;
+      }
     }
 
     if (req.query.status) {
       filter.status = req.query.status;
     }
 
-    const visits = await Visit.find(filter)
-      .populate("patientId", "email profile")
-      .populate("doctorId", "profile.name")
-      .populate("nurseId", "profile.name")
-      .populate("technicianId", "profile.name")
-      .populate("invoiceId", "status totalAmount items paymentMethod paidAt")
-      .populate("mriOrder.imagingResultId", "aiReport aiStatus isSigned imagingType")
-      .sort({ createdAt: -1 })
-      .lean();
+    const [visits, hospitalDoc] = await Promise.all([
+      Visit.find(filter)
+        .populate("patientId", "email profile")
+        .populate("doctorId", "profile.name")
+        .populate("nurseId", "profile.name")
+        .populate("technicianId", "profile.name")
+        .populate("invoiceId", "status totalAmount patientPayAmount paidAmount items paymentMethod billingType bhytInfo paidAt")
+        .populate(
+          "mriOrder.imagingResultId",
+          "aiStatus isSigned imagingType aiReport.class_name aiReport.confidence aiReport.predicted_class aiReport.tumorType"
+        )
+        .sort({ createdAt: -1 })
+        .lean(),
+      hospitalId
+        ? Hospital.findById(hospitalId).select("billingPolicy.partialPaymentDebtThreshold").lean()
+        : Promise.resolve(null),
+    ]);
+    const partialPaymentDebtThreshold = Number(hospitalDoc?.billingPolicy?.partialPaymentDebtThreshold || 0);
+    if (partialPaymentDebtThreshold > 0) {
+      for (const v of visits) v.partialPaymentDebtThreshold = partialPaymentDebtThreshold;
+    }
 
-    // UC-PAT-06: kèm trạng thái phiếu đồng thuận cản quang (1 truy vấn cho cả danh sách)
+    // UC-PAT-06 + Lịch chụp + Hóa đơn MRI: gộp chung 1 Promise.all thay vì đợi nối tiếp
     const contrastVisitIds = visits.filter((v) => v.mriOrder?.withContrast).map((v) => v._id);
-    if (contrastVisitIds.length) {
-      const consents = await ConsentForm.find({ visitId: { $in: contrastVisitIds }, hospitalId, procedureName: CONTRAST_PROCEDURE })
-        .select("visitId patientChecklistAt patientSigned patientSignedAt patientSignature patientSignatureKind patientSignatureSvg riskLevel isBlockedByChecklist isDoctorOverridden doctorOverrideReason allergyChecklist")
-        .lean();
-      const byVisit = new Map(consents.map((c) => [String(c.visitId), c]));
-      for (const v of visits) if (v.mriOrder?.withContrast) v.contrastConsent = byVisit.get(String(v._id)) || null;
-    }
-
     const mriVisitIds = visits.filter((v) => v.mriOrder?.orderedAt).map((v) => v._id);
-    if (mriVisitIds.length) {
-      const mriSlots = await MriSlot.find({ visitId: { $in: mriVisitIds }, hospitalId, status: { $in: ["booked", "in_progress"] } })
-        .sort({ startTime: -1 })
-        .populate("roomId", "name status location")
-        .select("visitId roomId startTime endTime status priority")
-        .lean();
-      const slotByVisit = new Map();
-      for (const s of mriSlots) {
-        const key = String(s.visitId);
-        if (!slotByVisit.has(key)) slotByVisit.set(key, s);
+    if (contrastVisitIds.length || mriVisitIds.length) {
+      const [consents, mriSlots, mriInvoices] = await Promise.all([
+        contrastVisitIds.length
+          ? ConsentForm.find({ visitId: { $in: contrastVisitIds }, hospitalId, procedureName: CONTRAST_PROCEDURE })
+              .select("visitId patientChecklistAt patientSigned patientSignedAt patientSignature patientSignatureKind patientSignatureSvg riskLevel isBlockedByChecklist isDoctorOverridden doctorOverrideReason allergyChecklist")
+              .lean()
+          : Promise.resolve([]),
+        mriVisitIds.length
+          ? MriSlot.find({ visitId: { $in: mriVisitIds }, hospitalId, status: { $in: ["booked", "in_progress"] } })
+              .sort({ startTime: -1 })
+              .populate("roomId", "name status location")
+              .select("visitId roomId startTime endTime status priority")
+              .lean()
+          : Promise.resolve([]),
+        mriVisitIds.length
+          ? Invoice.find({ visitId: { $in: mriVisitIds }, hospitalId, "items.type": "mri", status: { $ne: "hủy" } })
+              .sort({ createdAt: -1 })
+              .select("visitId status totalAmount patientPayAmount paidAmount items paymentMethod billingType bhytInfo paidAt")
+              .lean()
+          : Promise.resolve([]),
+      ]);
+
+      if (contrastVisitIds.length) {
+        const byVisit = new Map(consents.map((c) => [String(c.visitId), c]));
+        for (const v of visits) if (v.mriOrder?.withContrast) v.contrastConsent = byVisit.get(String(v._id)) || null;
       }
-      for (const v of visits) if (v.mriOrder?.orderedAt) v.mriSlot = slotByVisit.get(String(v._id)) || null;
+
+      if (mriVisitIds.length) {
+        const slotByVisit = new Map();
+        for (const s of mriSlots) {
+          const key = String(s.visitId);
+          if (!slotByVisit.has(key)) slotByVisit.set(key, s);
+        }
+        const mriInvByVisit = new Map();
+        for (const inv of mriInvoices) {
+          const key = String(inv.visitId);
+          if (!mriInvByVisit.has(key)) mriInvByVisit.set(key, inv);
+        }
+        for (const v of visits) {
+          if (!v.mriOrder?.orderedAt) continue;
+          const key = String(v._id);
+          v.mriSlot = slotByVisit.get(key) || null;
+          // Ưu tiên hóa đơn MRI mới nhất (khớp assertPaymentGateOpen khi hóa đơn khám đã thu trước)
+          const mriInv = mriInvByVisit.get(key);
+          if (mriInv) v.invoiceId = mriInv;
+        }
+      }
     }
 
-    res.status(200).json({ visits });
+    res.status(200).json({ visits, billingPolicy: { partialPaymentDebtThreshold } });
   } catch (error) {
     res.status(500).json({ message: "Lỗi máy chủ", error: error.message });
   }
@@ -527,6 +572,12 @@ export const updateVitals = async (req, res) => {
       return res.status(403).json({ message: "Không có quyền thao tác" });
     }
 
+    if (["hoàn tất", "đã đóng", "đã hủy", "no_show"].includes(visit.status)) {
+      return res.status(409).json({
+        message: `Lượt khám đang ở trạng thái "${visit.status}", không thể cập nhật sinh hiệu.`,
+      });
+    }
+
     // Lấy thông tin tuổi & giới tính của bệnh nhân để phân tầng ngưỡng an toàn (UC-NUR-02)
     const patientDoc = visit.patientId
       ? await User.findById(visit.patientId).select("profile age gender dateOfBirth").lean()
@@ -568,7 +619,7 @@ export const updateVitals = async (req, res) => {
 
     // UC-PAT-12: chép sang VitalSign để bệnh nhân xem diễn biến (lỗi đồng bộ không chặn việc lưu lượt khám)
     try {
-      await syncVisitVitals(visit);
+      await syncVisitVitals(visit, vitals);
     } catch (syncErr) {
       console.warn("⚠️ Không đồng bộ được sinh hiệu sang VitalSign:", syncErr.message);
     }
@@ -597,11 +648,8 @@ export const getVisitById = async (req, res) => {
   try {
     const visit = await Visit.findById(req.params.id).lean();
     if (!visit) return res.status(404).json({ message: "Không tìm thấy lượt khám" });
-    if (!["admin", "system_admin"].includes(req.user.role) && String(visit.hospitalId) !== String(req.user.hospitalId)) {
-      return res.status(403).json({ message: "Không có quyền xem lượt khám này" });
-    }
-    const invoice = await Invoice.findOne({ visitId: visit._id, status: { $in: ["chờ thanh toán", "đã thanh toán"] } })
-      .select("items totalAmount status").lean();
+    const invoice = await Invoice.findOne({ visitId: visit._id, status: { $in: ["chờ thanh toán", "thanh toán một phần", "đã thanh toán"] } })
+      .select("items totalAmount paidAmount patientPayAmount status").lean();
     // Danh sách viện phí dự kiến theo phiếu chỉ định & bảng giá (khi chưa lập phiếu thu)
     let feeItems = [];
     if (visit.serviceOrder?.services?.length) {
@@ -621,9 +669,6 @@ export const saveServiceOrder = async (req, res) => {
   try {
     const visit = await Visit.findById(req.params.id);
     if (!visit) return res.status(404).json({ message: "Không tìm thấy lượt khám" });
-    if (!["admin", "system_admin"].includes(req.user.role) && String(visit.hospitalId) !== String(req.user.hospitalId)) {
-      return res.status(403).json({ message: "Không có quyền thao tác" });
-    }
     if (["đã đóng", "đã hủy"].includes(visit.status)) {
       return res.status(400).json({ message: `Lượt khám đã ${visit.status}, không thể chỉ định thêm.` });
     }
@@ -749,6 +794,33 @@ export const createMriOrder = async (req, res) => {
       resolvedEgfr = await findLatestPatientEgfr(visit.hospitalId, visit.patientId);
     }
 
+    let resolvedPriorStudyId = priorStudyId || null;
+    if (!resolvedPriorStudyId && ["surveillance_rano", "post_op_72h"].includes(clinicalScenario)) {
+      try {
+        const { ImagingResult } = await import("../modules/imaging/models/imagingResult.model.js");
+        const pUser = await User.findById(visit.patientId).select("profile.medicalId").lean();
+        const priorVisits = await Visit.find({
+          hospitalId: visit.hospitalId,
+          patientId: visit.patientId,
+          _id: { $ne: visit._id },
+        }).select("_id").lean();
+        const orClauses = [
+          ...(pUser?.profile?.medicalId ? [{ medicalId: pUser.profile.medicalId }] : []),
+          ...(priorVisits.length > 0 ? [{ visitId: { $in: priorVisits.map((pv) => pv._id) } }] : []),
+        ];
+        if (orClauses.length > 0) {
+          const latest = await ImagingResult.findOne({
+            hospitalId: visit.hospitalId,
+            isSigned: true,
+            $or: orClauses,
+          }).sort({ reportDate: -1, createdAt: -1 }).select("_id").lean();
+          resolvedPriorStudyId = latest?._id || null;
+        }
+      } catch {
+        resolvedPriorStudyId = null;
+      }
+    }
+
     visit.technicianId = technicianId;
     visit.mriOrder = {
       region: region || "Sọ não",
@@ -760,7 +832,7 @@ export const createMriOrder = async (req, res) => {
         : "initial_diagnosis",
       protocolCode: protocolCode || "BRAIN_TUMOR_STANDARD",
       mriStatus: "ordered",
-      priorStudyId: priorStudyId || ((["surveillance_rano", "post_op_72h"].includes(clinicalScenario)) ? (await (async () => { try { const { ImagingResult } = await import("../modules/imaging/models/imagingResult.model.js"); const pUser = await User.findById(visit.patientId).select("profile.medicalId").lean(); const q = { hospitalId: visit.hospitalId }; if (pUser?.profile?.medicalId) q.medicalId = pUser.profile.medicalId; else q.visitId = { $ne: visit._id }; const latest = await ImagingResult.findOne(q).sort({ reportDate: -1, createdAt: -1 }).select("_id").lean(); return latest?._id || null; } catch { return null; } })()) : null),
+      priorStudyId: resolvedPriorStudyId,
       creatinineEgfr: resolvedEgfr,
       slotId: slotId || null,
       orderedAt: new Date()
@@ -849,6 +921,25 @@ const ENTER_SCANNER_ROLES = ["technician", "radiologist", "doctor", "department_
 const MRI_WAITING_STATUSES = ["chờ chụp", "chờ chụp lại", "chờ chụp sau phẫu thuật"];
 const VISIT_TYPE_EDITOR_ROLES = ["doctor", "department_head"];
 
+// Phân quyền chuyển trạng thái lượt khám theo đúng thẩm quyền lâm sàng bệnh viện
+const STATUS_TRANSITION_ROLES = {
+  "đang khám": ["doctor", "department_head", "nurse", "hospital_admin", "admin"],
+  "chờ chụp": ["doctor", "department_head", "radiologist", "technician", "hospital_admin", "admin"],
+  "chờ chụp sau phẫu thuật": ["doctor", "department_head", "radiologist", "technician", "hospital_admin", "admin"],
+  "đang chụp": ENTER_SCANNER_ROLES,
+  "chờ kết quả AI": ["technician", "radiologist", "doctor", "department_head"],
+  "lỗi AI": ["technician", "radiologist", "doctor", "department_head"],
+  "chờ bác sĩ đọc": ["technician", "radiologist", "doctor", "department_head"],
+  "chờ chụp lại": ["technician", "radiologist", "doctor", "department_head"],
+  "hoàn tất": ["doctor", "department_head", "radiologist"],
+  "chờ hội chẩn": ["doctor", "department_head", "radiologist"],
+  "chờ nhập viện": ["doctor", "department_head", "radiologist"],
+  "tái khám định kỳ": ["doctor", "department_head", "radiologist"],
+  "đã đóng": ["receptionist", "nurse", "doctor", "department_head", "hospital_admin", "admin"],
+  "no_show": ["receptionist", "nurse", "doctor", "department_head", "hospital_admin", "admin"],
+  "đã hủy": ["doctor", "department_head", "radiologist", "technician", "hospital_admin", "admin"],
+};
+
 // @desc    Cập nhật trạng thái
 // @route   PUT /api/v1/visits/:id/status
 // @access  Private
@@ -868,19 +959,72 @@ export const updateStatus = async (req, res) => {
     let oldStatus = visit.status;
 
     if (status && status !== visit.status) {
+      const allowedRoles = STATUS_TRANSITION_ROLES[status];
+      if (allowedRoles && !allowedRoles.includes(req.user.role)) {
+        return res.status(403).json({
+          message: `Vai trò '${req.user.role}' không có thẩm quyền chuyển lượt khám sang trạng thái '${status}'.`,
+        });
+      }
       const allowedNext = ALLOWED_TRANSITIONS[visit.status];
       if (allowedNext && !allowedNext.includes(status)) {
         return res.status(400).json({ 
           message: `Chuyển trạng thái không hợp lệ: Không thể chuyển từ '${visit.status}' sang '${status}'.` 
         });
       }
-      // UC-REC-10: chỉ được đóng lượt khám khi bệnh nhân đã thanh toán đủ công nợ
+      // Chốt an toàn lâm sàng trước khi hoàn tất ca khám có chụp MRI
+      if (status === "hoàn tất" && visit.mriOrder?.imagingResultId) {
+        const linkedImg = await ImagingResult.findById(visit.mriOrder.imagingResultId)
+          .select("isSigned criticalFinding")
+          .lean();
+        if (linkedImg && linkedImg.isSigned !== true) {
+          return res.status(409).json({
+            code: "ERR_IMAGING_UNSIGNED",
+            message: "Chưa thể hoàn tất ca khám: kết quả phim MRI chưa được Bác sĩ CĐHA ký duyệt.",
+          });
+        }
+        if (linkedImg?.criticalFinding?.isCritical && !linkedImg?.criticalFinding?.acknowledgedAt) {
+          return res.status(409).json({
+            code: "ERR_CRITICAL_FINDING_UNACKNOWLEDGED",
+            message: "Chưa thể hoàn tất ca khám: Cảnh báo Đỏ CĐHA (Critical Finding) chưa được bác sĩ xác nhận tiếp nhận.",
+          });
+        }
+      }
+      // UC-REC-10: chỉ được đóng lượt khám khi đã thanh toán đủ công nợ, trả giường nội trú và hoàn tất y lệnh miệng
       if (status === "đã đóng") {
-        const unpaid = await Invoice.findOne({ visitId: visit._id, status: "chờ thanh toán" }).lean();
+        const [unpaid, occupiedBed, pendingVerbalOrder] = await Promise.all([
+          Invoice.findOne({
+            visitId: visit._id,
+            status: { $in: ["chờ thanh toán", "thanh toán một phần", "đang xử lý"] },
+          }).lean(),
+          HospitalBed.findOne({
+            hospitalId: visit.hospitalId,
+            currentVisitId: visit._id,
+            status: "occupied",
+          }).select("bedNumber roomNumber").lean(),
+          MedicalRecord.exists({
+            hospitalId: visit.hospitalId,
+            patientId: visit.patientId,
+            verbalOrders: { $elemMatch: { status: { $in: ["pending_readback", "readback_confirmed"] } } },
+          }),
+        ]);
         if (unpaid) {
           const owed = unpaid.patientPayAmount ?? (unpaid.totalAmount - (unpaid.bhytInfo?.bhytAmount || 0));
+          const paidAmt = unpaid.status === "thanh toán một phần" ? Number(unpaid.paidAmount || 0) : 0;
+          const remaining = Math.max(0, owed - paidAmt);
           return res.status(400).json({
-            message: `Không thể đóng lượt khám: còn hóa đơn chưa thanh toán (${Math.round(owed).toLocaleString("vi-VN")}đ). Vui lòng thu viện phí trước.`,
+            message: `Không thể đóng lượt khám: còn hóa đơn chưa hoàn tất thanh toán (${Math.round(remaining).toLocaleString("vi-VN")}đ, trạng thái: ${unpaid.status}). Vui lòng thu viện phí trước.`,
+          });
+        }
+        if (occupiedBed) {
+          return res.status(409).json({
+            code: "ERR_BED_STILL_OCCUPIED",
+            message: `Không thể đóng lượt khám: bệnh nhân vẫn đang sử dụng giường ${occupiedBed.bedNumber}. Vui lòng làm thủ tục trả giường trước.`,
+          });
+        }
+        if (pendingVerbalOrder) {
+          return res.status(409).json({
+            code: "ERR_VERBAL_ORDER_PENDING",
+            message: "Không thể đóng lượt khám: còn y lệnh miệng chưa hoàn tất đọc lại hoặc chưa được bác sĩ ký bổ sung.",
           });
         }
       }
@@ -933,7 +1077,7 @@ export const updateStatus = async (req, res) => {
       try {
         const hospital = await Hospital.findById(visit.hospitalId);
         if (hospital) {
-          const examFee = hospital?.pricing?.examFee ?? 50000;
+          const examFee = hospital?.pricing?.examFee ?? 150000;
           const mriFee = hospital?.pricing?.mriFee ?? 1500000;
           const aiFee = hospital?.pricing?.aiFee ?? 200000;
 
@@ -964,12 +1108,20 @@ export const updateStatus = async (req, res) => {
               drugItems.push({
                 description: `Thuốc: ${pDrug.name} (SL: ${pDrug.quantity} ${pDrug.unit || 'Viên'})`,
                 amount: totalDrugPrice,
-                type: "drug"
+                type: "drug",
+                drugId: dbDrug ? dbDrug._id : null,
+                drugName: pDrug.name,
+                quantity: pDrug.quantity,
+                unitPrice,
+                unit: pDrug.unit || dbDrug?.stock?.unit || 'Viên',
+                dosage: pDrug.dosage || null,
               });
             }
           }
 
-          let existingInvoice = await Invoice.findOne({ visitId: visit._id });
+          let existingInvoice =
+            (await Invoice.findOne({ visitId: visit._id, status: "chờ thanh toán" }).sort({ createdAt: -1 })) ||
+            (await Invoice.findOne({ visitId: visit._id, status: { $ne: "hủy" } }).sort({ createdAt: -1 }));
 
           if (!existingInvoice) {
             // Trường hợp 1: Chưa từng có hóa đơn tạm tính -> Tạo hóa đơn hoàn chỉnh
@@ -996,7 +1148,6 @@ export const updateStatus = async (req, res) => {
             visit.invoiceId = invoice._id;
 
             if (prescription && drugItems.length > 0) {
-              prescription.isBilled = true;
               prescription.invoiceId = invoice._id;
               if (!prescription.visitId) prescription.visitId = visit._id;
               await prescription.save();
@@ -1006,7 +1157,7 @@ export const updateStatus = async (req, res) => {
             let modified = false;
             for (const dItem of drugItems) {
               const alreadyExists = existingInvoice.items.some(
-                i => i.type === "drug" && i.description === dItem.description
+                i => i.type === "drug" && (i.description === dItem.description || (i.drugName && dItem.drugName && i.drugName.toLowerCase() === dItem.drugName.toLowerCase()))
               );
               if (!alreadyExists) {
                 existingInvoice.items.push(dItem);
@@ -1014,15 +1165,40 @@ export const updateStatus = async (req, res) => {
               }
             }
             if (modified) {
-              existingInvoice.totalAmount = existingInvoice.items.reduce((sum, item) => sum + item.amount, 0);
-              await existingInvoice.save();
+              const { releasePayOSLink, markInvoicePaidByPayOS, MONEY_IN_FLIGHT } = await import("../modules/billing/payosLink.util.js");
+              const { reconcileBhytAfterTotalChange } = await import("../modules/billing/bhytApply.service.js");
+              const released = await releasePayOSLink(existingInvoice, "Cập nhật đơn thuốc khi hoàn tất khám");
+              if (released.status === "PAID" || MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
+                if (released.status === "PAID") {
+                  await markInvoicePaidByPayOS(existingInvoice, "CompleteVisit", existingInvoice.orderCode, released.amountPaid);
+                }
+                const totalDrugAmount = drugItems.reduce((sum, item) => sum + item.amount, 0);
+                if (drugItems.length > 0) {
+                  const suppInv = await new Invoice({
+                    hospitalId: visit.hospitalId,
+                    patientId: visit.patientId,
+                    visitId: visit._id,
+                    items: drugItems,
+                    totalAmount: totalDrugAmount,
+                    status: "chờ thanh toán",
+                  }).save();
+                  if (prescription) {
+                    prescription.invoiceId = suppInv._id;
+                    if (!prescription.visitId) prescription.visitId = visit._id;
+                    await prescription.save();
+                  }
+                }
+              } else {
+                existingInvoice.totalAmount = existingInvoice.items.reduce((sum, item) => sum + item.amount, 0);
+                await existingInvoice.save();
+                await reconcileBhytAfterTotalChange(existingInvoice);
+              }
             }
             if (!visit.invoiceId) {
               visit.invoiceId = existingInvoice._id;
             }
 
             if (prescription && drugItems.length > 0) {
-              prescription.isBilled = true;
               prescription.invoiceId = existingInvoice._id;
               if (!prescription.visitId) prescription.visitId = visit._id;
               await prescription.save();
@@ -1041,7 +1217,6 @@ export const updateStatus = async (req, res) => {
             await supplementaryInvoice.save();
 
             if (prescription) {
-              prescription.isBilled = true;
               prescription.invoiceId = supplementaryInvoice._id;
               if (!prescription.visitId) prescription.visitId = visit._id;
               await prescription.save();
@@ -1261,11 +1436,23 @@ export const getDebtApprovalCandidates = async (req, res) => {
         .lean(),
       Hospital.findById(req.user.hospitalId).select("billingPolicy").lean(),
     ]);
+    const visitIds = visits.map((v) => v._id);
+    const mriInvoices = visitIds.length
+      ? await Invoice.find({ visitId: { $in: visitIds }, hospitalId: req.user.hospitalId, "items.type": "mri" })
+          .sort({ createdAt: -1 })
+          .select("visitId status totalAmount patientPayAmount paidAmount paymentMethod billingType bhytInfo")
+          .lean()
+      : [];
+    const mriInvoiceByVisit = new Map();
+    for (const inv of mriInvoices) {
+      const k = String(inv.visitId);
+      if (!mriInvoiceByVisit.has(k)) mriInvoiceByVisit.set(k, inv);
+    }
     const partialDebtThreshold = Number(hospital?.billingPolicy?.partialPaymentDebtThreshold || 0);
     const data = visits
-      .filter((visit) => shouldEnforcePaymentGate(visit, visit.invoiceId, { partialDebtThreshold }).enforce)
-      .map((visit) => {
-        const inv = visit.invoiceId;
+      .map((visit) => ({ visit, inv: mriInvoiceByVisit.get(String(visit._id)) || visit.invoiceId }))
+      .filter(({ visit, inv }) => inv && shouldEnforcePaymentGate(visit, inv, { partialDebtThreshold }).enforce)
+      .map(({ visit, inv }) => {
         const owed = inv.patientPayAmount ?? (inv.totalAmount - (inv.bhytInfo?.bhytAmount || 0));
         const paid = inv.status === "thanh toán một phần" ? Number(inv.paidAmount || 0) : 0;
         return {

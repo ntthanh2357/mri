@@ -123,7 +123,8 @@ export const buildMultiSliceAiReport = (
       clarityScore: item.clarityScore ?? null,
       class_name: single.class_name,
       confidence: single.confidence,
-      probabilities: single.probabilities || null,
+      probabilities: single.all_probabilities || single.probabilities || null,
+      all_probabilities: single.all_probabilities || single.probabilities || null,
       tumor_location: isNoTumor ? null : (single.tumor_location || null),
       bounding_box: isNoTumor ? null : (single.bounding_box || null),
       heatmapStreamUrl: single.heatmapStreamUrl || null,
@@ -224,11 +225,11 @@ export const applyMultiSliceAiResultToImaging = async ({
     representativeSliceUrl: multiReport.representativeSliceUrl || null,
   });
 
-  if (baseApplied.updated && Array.isArray(multiReport.top5SlicesUrls) && multiReport.top5SlicesUrls.length > 0) {
+  if ((baseApplied.applied || baseApplied.updated) && Array.isArray(multiReport.top5SlicesUrls) && multiReport.top5SlicesUrls.length > 0) {
     await ImagingResult.updateOne(
       { _id: imagingResultId, hospitalId, isSigned: { $ne: true } },
       { $set: { top5SlicesUrls: multiReport.top5SlicesUrls } }
-    ).setOptions({ bypassTenancy: true });
+    );
   }
 
   return baseApplied;
@@ -281,17 +282,30 @@ export const applyDoctorSliceOverride = ({
     ];
   }
 
+  const stripQueryHash = (u) => String(u || "").trim().split(/[?#]/)[0];
   let matchedIdx = -1;
   if (imageUrl) {
     matchedIdx = report.sliceResults.findIndex((s) => s?.imageUrl === imageUrl);
+    if (matchedIdx < 0) {
+      const targetBase = stripQueryHash(imageUrl);
+      if (targetBase) {
+        matchedIdx = report.sliceResults.findIndex((s) => stripQueryHash(s?.imageUrl) === targetBase);
+      }
+    }
   }
-  if (matchedIdx < 0 && Number.isInteger(Number(sliceIndex)) && Number(sliceIndex) >= 0) {
+  if (matchedIdx < 0 && sliceIndex !== null && sliceIndex !== undefined && Number.isInteger(Number(sliceIndex)) && Number(sliceIndex) >= 0) {
     matchedIdx = report.sliceResults.findIndex((s, idx) => Number(s?.sliceIndex ?? idx) === Number(sliceIndex));
     if (matchedIdx < 0 && Number(sliceIndex) < report.sliceResults.length) {
       matchedIdx = Number(sliceIndex);
     }
   }
-  if (matchedIdx < 0) matchedIdx = 0;
+  if (matchedIdx < 0) {
+    if (report.sliceResults.length === 1) {
+      matchedIdx = 0;
+    } else {
+      throw Object.assign(new Error("Không tìm thấy lát cắt tương ứng để ghi nhận chỉnh sửa của bác sĩ."), { statusCode: 404 });
+    }
+  }
 
   const targetSlice = report.sliceResults[matchedIdx];
   const doctorOverride = {

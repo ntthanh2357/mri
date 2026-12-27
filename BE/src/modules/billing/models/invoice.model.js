@@ -1,5 +1,5 @@
 import { Schema, model } from 'mongoose';
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const invoiceItemSchema = new Schema({
   description: { type: String, required: true },
@@ -37,14 +37,15 @@ const invoiceItemSchema = new Schema({
   dispensedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
   // Hoàn tiền từng phần (Partial Refund Tracking)
   isRefunded: { type: Boolean, default: false },
-  refundedQuantity: { type: Number, default: 0 }
+  refundedQuantity: { type: Number, default: 0 },
+  dispensedQuantity: { type: Number, default: 0 }
 }, { _id: false });
 
 const invoiceSchema = new Schema(
   {
     // Ghi chú nghiệp vụ, ví dụ vết hoàn tiền
     notes: { type: String, default: "" },
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
     patientId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     visitId: { type: Schema.Types.ObjectId, ref: 'Visit', index: true },
     items: [invoiceItemSchema],
@@ -76,6 +77,7 @@ const invoiceSchema = new Schema(
       },
     ],
     paidOrderCode: { type: Number, default: null }, // Mã VietQR thực sự nhận tiền cho hóa đơn
+    creditedOrderCodes: { type: [Number], default: [] }, // Danh sách mã VietQR đã cộng tiền (chống cộng dồn lặp)
     // Chuyển khoản lễ tân ghi nhận tay theo sao kê ngân hàng (vd. tiền chuyển vào mã VietQR đã hủy / hết hạn)
     bankTransfers: [
       {
@@ -211,12 +213,16 @@ const invoiceSchema = new Schema(
   { timestamps: true }
 );
 
-invoiceSchema.plugin(tenancyPlugin);
+invoiceSchema.plugin(patientIsolationPlugin);
 
-// Compound indexes tối ưu hiệu năng lọc hóa đơn theo bệnh viện và trạng thái thanh toán
-invoiceSchema.index({ hospitalId: 1, status: 1, createdAt: -1 });
-invoiceSchema.index({ hospitalId: 1, "refundApproval.approvalStatus": 1 });
-invoiceSchema.index({ hospitalId: 1, patientId: 1, createdAt: -1 });
+// Compound indexes tối ưu lọc hóa đơn (mô hình 1 bệnh viện, chuẩn ESR)
+invoiceSchema.index({ status: 1, createdAt: -1 });
+invoiceSchema.index({ createdAt: -1 });
+invoiceSchema.index({ status: 1, paidAt: -1 });
+invoiceSchema.index({ "refundApproval.approvalStatus": 1 });
+invoiceSchema.index({ patientId: 1, createdAt: -1 });
+invoiceSchema.index({ "payosLinks.orderCode": 1 }, { sparse: true });
+invoiceSchema.index({ "payosLinks.status": 1, "payosLinks.createdAt": 1 });
 
 export const Invoice = model('Invoice', invoiceSchema);
 export default Invoice;

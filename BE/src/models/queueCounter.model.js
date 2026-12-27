@@ -6,10 +6,11 @@ import { Schema, model } from "mongoose";
  */
 const queueCounterSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: "Hospital", required: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: "Hospital", required: false, default: null },
     dateKey: { type: String, required: true },
-    lastNumber: { type: Number, default: 0 }, // số cuối đã cấp
-    cursor: { type: Number, default: 0 },     // số lớn nhất đã gọi theo thứ tự (số đang gọi)
+    lastNumber: { type: Number, default: 0 },      // số cuối đã cấp (số online)
+    cursor: { type: Number, default: 0 },          // số lớn nhất đã gọi theo thứ tự (số đang gọi)
+    visitLastNumber: { type: Number, default: 0 }, // số thứ tự lượt khám tiếp đón tại quầy trong ngày
   },
   { timestamps: true }
 );

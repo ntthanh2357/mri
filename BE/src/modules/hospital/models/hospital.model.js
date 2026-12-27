@@ -8,9 +8,6 @@ const hospitalSchema = new Schema(
     taxCode: { type: String, trim: true, default: '' },
     licenseFile: { type: String, default: '' },
 
-    loginEmail: { type: String, trim: true, lowercase: true, default: '' },
-    tempUsername: { type: String, default: '' },
-
     address: {
       street: { type: String, default: '' },
       ward: { type: String, default: '' },
@@ -37,8 +34,8 @@ const hospitalSchema = new Schema(
 
     status: {
       type: String,
-      enum: ['provisioned', 'submitted', 'active', 'rejected'],
-      default: 'provisioned',
+      enum: ['active', 'maintenance'],
+      default: 'active',
     },
 
     // UC-PAT-03 — lấy số tiếp đón: số phút tiếp nhận trung bình mỗi người (để ước tính giờ tới lượt)
@@ -71,20 +68,6 @@ const hospitalSchema = new Schema(
       allowOrderingDoctorSign: { type: Boolean, default: false },
     },
 
-    subscriptionPlan: {
-      type: String,
-      enum: ['trial', 'basic', 'pro'],
-      default: 'trial',
-    },
-    subscriptionExpiresAt: {
-      type: Date,
-      default: () => new Date(Date.now() + 3 * 365 * 24 * 60 * 60 * 1000), // Mặc định 3 năm để tránh lỗi hết hạn ngầm
-    },
-    subscriptionStatus: {
-      type: String,
-      enum: ['active', 'expired', 'suspended'],
-      default: 'active',
-    },
     isActive: { type: Boolean, default: true },
 
     // Google Drive Configurations
@@ -114,6 +97,14 @@ const hospitalSchema = new Schema(
   },
   { timestamps: true }
 );
+
+// Tương thích ngược với bản ghi MongoDB cũ từng có status SaaS (provisioned/submitted/rejected)
+hospitalSchema.pre('validate', function (next) {
+  if (this.status && !['active', 'maintenance'].includes(this.status)) {
+    this.status = this.isActive === false ? 'maintenance' : 'active';
+  }
+  next();
+});
 
 export const Hospital = model('Hospital', hospitalSchema);
 export default Hospital;

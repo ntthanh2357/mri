@@ -213,7 +213,7 @@ export const getOrCreatePatientFolder = async (userId, patientName = "Bệnh nh�
 
 
 /**
- * Upload a file from Express buffer or Readable stream to a specific Drive folder and make it public (view only)
+ * Upload a file from Express buffer or Readable stream to a specific Drive folder (private by default — NO public 'anyone' permission)
  */
 export const uploadToDrive = async (fileBufferOrStream, originalName, mimeType, targetFolderId) => {
   const drive = getDriveClient();
@@ -245,21 +245,12 @@ export const uploadToDrive = async (fileBufferOrStream, originalName, mimeType, 
 
     const fileId = response.data.id;
 
-    // Grant public read permission so it can be retrieved by clients/frontend
-    await drive.permissions.create({
-      fileId: fileId,
-      requestBody: {
-        role: "reader",
-        type: "anyone",
-      },
-    });
-
+    // Bảo mật y tế: KHÔNG cấp quyền công khai (role: reader, type: anyone) trên Google Drive.
+    // Tệp chỉ được truy cập nội bộ bởi Service Account / quyền thư mục đã cấp.
     return {
       fileId: fileId,
-      // WebViewLink is for viewing on Google Drive web interface
-      webViewLink: response.data.webViewLink,
-      // Direct link suitable for <img src="..."> tags
-      downloadUrl: `https://lh3.googleusercontent.com/u/0/d/${fileId}`,
+      webViewLink: response.data.webViewLink || null,
+      downloadUrl: null,
     };
   } catch (error) {
     console.error("Error uploading file to Google Drive:", error);

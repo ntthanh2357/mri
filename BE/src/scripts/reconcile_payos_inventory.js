@@ -38,7 +38,7 @@ export async function reconcilePayOSInventory({ dryRun = true } = {}) {
     const payosInvoices = await Invoice.find({
       $or: [{ orderCode: { $ne: null } }, { paymentMethod: "vietqr" }],
       status: "đã thanh toán"
-    }).setOptions({ bypassTenancy: true }).lean();
+    }).lean();
 
     console.log(`📋 Tìm thấy ${payosInvoices.length} hóa đơn PayOS đã thanh toán.`);
 
@@ -131,7 +131,7 @@ export async function reconcilePayOSInventory({ dryRun = true } = {}) {
     const stuckInvoices = await Invoice.find({
       status: "đang xử lý",
       updatedAt: { $lt: tenMinutesAgo }
-    }).setOptions({ bypassTenancy: true });
+    });
 
     console.log(`📋 Tìm thấy ${stuckInvoices.length} hóa đơn đang kẹt trạng thái 'đang xử lý' (>10 phút).`);
     const stuckResolved = [];
@@ -163,7 +163,7 @@ export async function reconcilePayOSInventory({ dryRun = true } = {}) {
             console.log(`   ℹ️ Hóa đơn ${stuck._id} bị thiếu kho (SHORTAGE_FLAGGED). Giữ nguyên 'đang xử lý' cho Dược sĩ giải quyết.`);
           } else {
             // Thử trừ kho và hoàn tất
-            await tenantStorage.run({ hospitalId: hospitalIdStr, bypassTenancy: !hospitalIdStr }, async () => {
+            await tenantStorage.run({ hospitalId: hospitalIdStr, bypassPatientIsolation: true }, async () => {
               const stockRes = await deductStockForInvoice({
                 invoice: stuck,
                 performedBy: null,

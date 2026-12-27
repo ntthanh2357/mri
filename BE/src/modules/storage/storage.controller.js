@@ -78,10 +78,16 @@ export const safeFileResponseHeaders = (mimeType, fileName) => {
  * Không xác định được chủ sở hữu → danh sách rỗng → bị từ chối (fail-closed).
  */
 const resolveFileOwnerHospitalIds = async (file) => {
+  const hospitalIds = new Set();
+  if (file?.hospitalId) hospitalIds.add(String(file.hospitalId));
   const ownerIds = [file.patientId, file.uploadedBy].filter(Boolean);
-  if (ownerIds.length === 0) return [];
-  const owners = await User.find({ _id: { $in: ownerIds } }).select("hospitalId").lean();
-  return owners.map((o) => o.hospitalId).filter(Boolean);
+  if (ownerIds.length > 0) {
+    const owners = await User.find({ _id: { $in: ownerIds } }).select("hospitalId").lean();
+    for (const o of owners) {
+      if (o.hospitalId) hospitalIds.add(String(o.hospitalId));
+    }
+  }
+  return Array.from(hospitalIds);
 };
 
 /** Kiểm tra quyền đọc tệp — bệnh nhân chỉ tệp của mình, nhân viên phải cùng bệnh viện. */
@@ -98,21 +104,31 @@ const ensureFileAccess = async (file, user) => {
 export const streamStoredFile = async (req, res) => {
   try {
     const { fileId } = req.params;
-    const { stream, file } = await storageService.get(fileId);
 
-    // Kiểm tra quyền truy cập (chống IDOR giữa bệnh nhân và giữa các bệnh viện)
-    if (!req.signedFileAccess && !(await ensureFileAccess(file, req.user))) {
-      return res.status(403).json({
-        success: false,
-        message: "Bạn không có quyền truy cập tệp tin y tế này.",
-      });
+    // Kiểm tra quyền truy cập TRƯỚC khi mở file stream hoặc khôi phục từ Drive (chống rò rỉ FD & Drive restore oracle)
+    if (!req.signedFileAccess) {
+      const fileMeta = await StoredMedicalFile.findOne({ fileId }).lean();
+      if (!fileMeta) {
+        return res.status(404).json({
+          success: false,
+          message: "Không tìm thấy tệp tin y tế.",
+        });
+      }
+      if (!(await ensureFileAccess(fileMeta, req.user))) {
+        return res.status(403).json({
+          success: false,
+          message: "Bạn không có quyền truy cập tệp tin y tế này.",
+        });
+      }
     }
+
+    const { stream, file } = await storageService.get(fileId);
 
     // Thiết lập Header HTTP Stream (Content-Type theo danh sách cho phép, không tin mimeType client tự khai)
     for (const [k, v] of Object.entries(safeFileResponseHeaders(file.mimeType, file.fileName))) res.setHeader(k, v);
     res.setHeader("Content-Length", file.sizeBytes);
     res.setHeader("ETag", file.sha256);
-    res.setHeader("Cache-Control", "private, max-age=86400"); // Cache 1 ngày trên browser bệnh nhân
+    res.setHeader("Cache-Control", "private, no-store");
 
     // Lỗi khi đang gửi (vd. thẻ xác thực GCM không khớp = tệp bị sửa): cắt kết nối, không gửi phần còn lại
     stream.on("error", (err) => {
@@ -294,6 +310,7 @@ export const initChunkedUpload = async (req, res) => {
  * @access Private
  */
 export const uploadChunkPart = async (req, res) => {
+  const tempUploadPath = req.file?.path || null;
   try {
     const { uploadSessionId, chunkIndex, chunkBase64 } = req.body;
     const session = getOwnedSession(uploadSessionId, req.user);
@@ -313,9 +330,8 @@ export const uploadChunkPart = async (req, res) => {
     }
 
     let chunkBuffer = null;
-    if (req.file && req.file.path) {
-      chunkBuffer = await fs.promises.readFile(req.file.path);
-      await fs.promises.unlink(req.file.path).catch(() => {});
+    if (tempUploadPath) {
+      chunkBuffer = await fs.promises.readFile(tempUploadPath);
     } else if (typeof chunkBase64 === "string" && chunkBase64.length > 0) {
       const cleaned = chunkBase64.replace(/^data:[^;]+;base64,/, "");
       chunkBuffer = Buffer.from(cleaned, "base64");
@@ -352,6 +368,10 @@ export const uploadChunkPart = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
+  } finally {
+    if (tempUploadPath) {
+      await fs.promises.unlink(tempUploadPath).catch(() => {});
+    }
   }
 };
 

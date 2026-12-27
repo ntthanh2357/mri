@@ -18,21 +18,32 @@ const resolvedPath = serviceAccountPath.startsWith("./")
   ? path.resolve(__dirname, "../../", serviceAccountPath)
   : path.resolve(serviceAccountPath);
 
-if (fs.existsSync(resolvedPath)) {
-  try {
-    const serviceAccount = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
-    
-    initializeApp({
-      credential: cert(serviceAccount),
-      storageBucket: storageBucket
-    });
-    
-    console.log("Firebase Admin SDK initialized successfully.");
-  } catch (error) {
-    console.error("Failed to initialize Firebase Admin SDK:", error);
+if (!getApps().length) {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    try {
+      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+      initializeApp({
+        credential: cert(serviceAccount),
+        storageBucket: storageBucket
+      });
+      console.log("Firebase Admin SDK initialized successfully from FIREBASE_SERVICE_ACCOUNT.");
+    } catch (error) {
+      console.error("Failed to initialize Firebase Admin SDK from env JSON:", error);
+    }
+  } else if (fs.existsSync(resolvedPath)) {
+    try {
+      const serviceAccount = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+      initializeApp({
+        credential: cert(serviceAccount),
+        storageBucket: storageBucket
+      });
+      console.log("Firebase Admin SDK initialized successfully.");
+    } catch (error) {
+      console.error("Failed to initialize Firebase Admin SDK:", error);
+    }
+  } else {
+    console.warn(`WARNING: Firebase service account key not found at ${resolvedPath}. Firebase features will be disabled.`);
   }
-} else {
-  console.warn(`WARNING: Firebase service account key not found at ${resolvedPath}. Firebase features will be disabled.`);
 }
 
 export const bucket = getApps().length ? getStorage().bucket() : null;

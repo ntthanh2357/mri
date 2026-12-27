@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * DicomStudy — Bản ghi Study DICOM (Module B.4)
@@ -7,13 +7,13 @@ import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
  */
 const dicomStudySchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
     patientId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true, index: true },
     imagingResultId: { type: Schema.Types.ObjectId, ref: 'ImagingResult', default: null },
     // DICOM identifiers
     studyDate: { type: Date, default: null },
-    studyUID: { type: String, default: "", index: true }, // StudyInstanceUID từ DICOM
+    studyUID: { type: String, default: "" }, // StudyInstanceUID từ DICOM (index unique partial bên dưới)
     accessionNumber: { type: String, default: "" },
     // Thông tin Study
     seriesCount: { type: Number, default: 0 },
@@ -44,7 +44,17 @@ const dicomStudySchema = new Schema(
   { timestamps: true }
 );
 
-dicomStudySchema.plugin(tenancyPlugin);
+dicomStudySchema.index(
+  { studyUID: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { studyUID: { $type: "string", $gt: "" } },
+  }
+);
+dicomStudySchema.index({ visitId: 1, createdAt: -1 });
+dicomStudySchema.index({ status: 1, createdAt: -1 });
+
+dicomStudySchema.plugin(patientIsolationPlugin);
 
 export const DicomStudy = model("DicomStudy", dicomStudySchema);
 export default DicomStudy;

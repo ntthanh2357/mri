@@ -1,4 +1,30 @@
 import { Drug } from "../models/drug.model.js";
+import { DrugStockMovement } from "../models/drugStockMovement.model.js";
+
+// Giới hạn cửa sổ lịch sử nhúng trên Drug (tránh mảng tăng vô hạn chạm 16MB); toàn bộ lịch sử được lưu bền vững ở DrugStockMovement
+const EMBEDDED_MOVEMENT_WINDOW = 200;
+
+export const persistStockMovementsLedger = async (drug, movements, sessOpts = {}) => {
+  if (!drug?._id || !Array.isArray(movements) || movements.length === 0) return;
+  try {
+    const docs = movements.map((m) => ({
+      hospitalId: drug.hospitalId || null,
+      drugId: drug._id,
+      type: m.type,
+      quantity: m.quantity,
+      invoiceId: m.invoiceId || null,
+      visitId: m.visitId || null,
+      performedBy: m.performedBy || null,
+      reason: m.reason || "",
+      batchNumber: m.batchNumber || null,
+      balanceAfter: m.balanceAfter ?? 0,
+      timestamp: m.timestamp || new Date(),
+    }));
+    await DrugStockMovement.insertMany(docs, { ordered: false, ...sessOpts });
+  } catch (err) {
+    console.warn("[PharmacyLedger] Không ghi được bản ghi sổ cái DrugStockMovement (không chặn giao dịch kho):", err.message);
+  }
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DỊCH VỤ TỒN KHO THEO LÔ (UC-PHA-07) — nguyên tắc FEFO
@@ -175,11 +201,12 @@ export async function deductDrugStockFEFO({
           // Thuốc chưa chuyển sang chế độ theo lô: giữ nguyên lối $inc truyền thống
           $set: { "stock.quantity": newTotal, "stock.lastUpdated": now },
         };
-    update.$push = { stockMovements: { $each: movements } };
+    update.$push = { stockMovements: { $each: movements, $slice: -EMBEDDED_MOVEMENT_WINDOW } };
 
     const filter = { _id: drug._id, "stock.quantity": total };
     const res = await Drug.updateOne(filter, update, sessOpts);
     if (res.modifiedCount === 1) {
+      await persistStockMovementsLedger(drug, movements, sessOpts);
       return { ok: true, breakdown, dispensed, shortage, expiredQty, balanceAfter: newTotal, legacy: !hasBatches };
     }
     // modifiedCount = 0 → có giao dịch khác đổi kho giữa lúc đọc và ghi → đọc lại, tính lại FEFO
@@ -300,11 +327,12 @@ export async function restockDrugBatch({
         },
       };
     }
-    update.$push = { stockMovements: { $each: movements } };
+    update.$push = { stockMovements: { $each: movements, $slice: -EMBEDDED_MOVEMENT_WINDOW } };
 
     const filter = { _id: drug._id, "stock.quantity": total };
     const res = await Drug.updateOne(filter, update, sessOpts);
     if (res.modifiedCount === 1) {
+      await persistStockMovementsLedger(drug, movements, sessOpts);
       return { ok: true, added: amount, balanceAfter: newTotal, batches: adds };
     }
     lastError = new Error(`Xung đột đồng thời khi hoàn vị kho thuốc ${drug._id} (lần ${attempt + 1})`);
@@ -365,17 +393,21 @@ export async function importDrugBatch({
     }
 
     const newTotal = total + amount;
+    const importMovement = {
+      type: "import",
+      quantity: amount,
+      performedBy: performedBy || null,
+      reason: reason || `Nhập kho lô ${number}`,
+      batchNumber: number,
+      balanceAfter: newTotal,
+      timestamp: now,
+    };
     const update = {
       $set: { batches: nextBatches, "stock.quantity": newTotal, "stock.lastUpdated": now },
       $push: {
         stockMovements: {
-          type: "import",
-          quantity: amount,
-          performedBy: performedBy || null,
-          reason: reason || `Nhập kho lô ${number}`,
-          batchNumber: number,
-          balanceAfter: newTotal,
-          timestamp: now,
+          $each: [importMovement],
+          $slice: -EMBEDDED_MOVEMENT_WINDOW,
         },
       },
     };
@@ -383,6 +415,7 @@ export async function importDrugBatch({
     const filter = { _id: drug._id, "stock.quantity": total };
     const res = await Drug.updateOne(filter, update, sessOpts);
     if (res.modifiedCount === 1) {
+      await persistStockMovementsLedger(drug, [importMovement], sessOpts);
       return { ok: true, batchNumber: number, added: amount, balanceAfter: newTotal };
     }
     lastError = new Error(`Xung đột khi nhập lô thuốc ${drug._id} (lần ${attempt + 1})`);

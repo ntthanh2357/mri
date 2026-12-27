@@ -20,7 +20,14 @@ describe('Unit & Integration Tests: Gói Chuyển Viện Thông Minh & Gửi Ema
   let patientUser;
   let imagingResult;
 
+  let prevEmailUser;
+  let prevEmailPass;
+
   beforeAll(async () => {
+    prevEmailUser = process.env.EMAIL_USER;
+    prevEmailPass = process.env.EMAIL_PASS;
+    process.env.EMAIL_USER = '';
+    process.env.EMAIL_PASS = '';
     const mongoUri = process.env.TEST_MONGO_URI || 'mongodb://127.0.0.1:27017/neuroscan_test_logic';
     if (mongoose.connection.readyState === 0) {
       await mongoose.connect(mongoUri);
@@ -113,6 +120,10 @@ describe('Unit & Integration Tests: Gói Chuyển Viện Thông Minh & Gửi Ema
   });
 
   afterAll(async () => {
+    if (prevEmailUser === undefined) delete process.env.EMAIL_USER;
+    else process.env.EMAIL_USER = prevEmailUser;
+    if (prevEmailPass === undefined) delete process.env.EMAIL_PASS;
+    else process.env.EMAIL_PASS = prevEmailPass;
     await TransferForm.deleteMany({ hospitalId: hospital._id });
     await ImagingResult.deleteMany({ hospitalId: hospital._id });
     await User.deleteMany({ hospitalId: hospital._id });

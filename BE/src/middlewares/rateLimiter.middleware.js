@@ -4,8 +4,11 @@
  * Zero-dependency, memory-safe, automatic eviction.
  */
 
-class MemoryStore {
-  constructor() {
+const MAX_STORE_SIZE = 10000;
+
+export class MemoryStore {
+  constructor(maxSize = MAX_STORE_SIZE) {
+    this.maxSize = maxSize;
     this.hits = new Map();
     // Cleanup expired entries every 2 minutes
     this.cleanupInterval = setInterval(() => this.cleanup(), 2 * 60 * 1000);
@@ -19,6 +22,14 @@ class MemoryStore {
   }
 
   setRecord(key, record) {
+    if (!this.hits.has(key) && this.hits.size >= this.maxSize) {
+      this.cleanup();
+      while (this.hits.size >= this.maxSize) {
+        const oldestKey = this.hits.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.hits.delete(oldestKey);
+      }
+    }
     this.hits.set(key, record);
   }
 
@@ -54,11 +65,23 @@ export const tokenUserKey = (prefix) => (req, ip) => {
 
 export const createRateLimiter = ({
   windowMs = 60 * 1000, // 1 minute window
-  maxRequests = 10,     // Max requests per window
+  maxRequests = 10,     // Max requests per window (per key)
+  maxRequestsPerIp = 0, // Optional secondary IP ceiling across rotating emails/phones (anti password-spraying)
   message = "Bạn đã thực hiện quá nhiều yêu cầu. Vui lòng thử lại sau.",
   skip = () => false,
   keyGenerator = null, // (req, ip) => string — khoá đếm riêng; mặc định: IP + baseUrl (+ email)
 }) => {
+  const bumpBucket = (bucketKey, now) => {
+    let rec = defaultStore.getRecord(bucketKey);
+    if (!rec || now > rec.resetTime) {
+      rec = { count: 1, resetTime: now + windowMs };
+      defaultStore.setRecord(bucketKey, rec);
+    } else {
+      rec.count += 1;
+    }
+    return rec;
+  };
+
   return (req, res, next) => {
     // Kích hoạt khi ở production hoặc khi có biến ENABLE_RATE_LIMIT=true
     const isRateLimitActive = process.env.NODE_ENV === "production" || process.env.ENABLE_RATE_LIMIT === "true";
@@ -76,26 +99,22 @@ export const createRateLimiter = ({
     const key = keyGenerator ? String(keyGenerator(req, ip)) : `${ip}:${routeKey}${accountIdentifier}`;
     const now = Date.now();
 
-    let record = defaultStore.getRecord(key);
+    const record = bumpBucket(key, now);
+    const ipRecord = maxRequestsPerIp > 0 ? bumpBucket(`ip_ceiling:${ip}:${routeKey}`, now) : null;
 
-    if (!record || now > record.resetTime) {
-      record = {
-        count: 1,
-        resetTime: now + windowMs,
-      };
-      defaultStore.setRecord(key, record);
-    } else {
-      record.count += 1;
-    }
+    const remainingKey = Math.max(0, maxRequests - record.count);
+    const remainingIp = ipRecord ? Math.max(0, maxRequestsPerIp - ipRecord.count) : Number.POSITIVE_INFINITY;
+    const exceededIp = Boolean(ipRecord && ipRecord.count > maxRequestsPerIp);
+    const exceededKey = record.count > maxRequests;
+    const activeRecord = exceededIp && !exceededKey ? ipRecord : record;
+    const activeLimit = exceededIp && !exceededKey ? maxRequestsPerIp : maxRequests;
+    const retryAfterSec = Math.ceil((activeRecord.resetTime - now) / 1000);
 
-    const remaining = Math.max(0, maxRequests - record.count);
-    const retryAfterSec = Math.ceil((record.resetTime - now) / 1000);
+    res.setHeader("X-RateLimit-Limit", activeLimit);
+    res.setHeader("X-RateLimit-Remaining", Math.min(remainingKey, remainingIp));
+    res.setHeader("X-RateLimit-Reset", Math.ceil(activeRecord.resetTime / 1000));
 
-    res.setHeader("X-RateLimit-Limit", maxRequests);
-    res.setHeader("X-RateLimit-Remaining", remaining);
-    res.setHeader("X-RateLimit-Reset", Math.ceil(record.resetTime / 1000));
-
-    if (record.count > maxRequests) {
+    if (exceededKey || exceededIp) {
       res.setHeader("Retry-After", retryAfterSec);
       return res.status(429).json({
         success: false,
@@ -122,6 +141,7 @@ export const createRateLimiter = ({
 export const authRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   maxRequests: 10,
+  maxRequestsPerIp: 30, // Dual-bucket: chặn password spraying khi kẻ tấn công xoay liên tục nhiều email/SĐT từ cùng 1 IP
   message: "Quá nhiều lần thử xác thực hoặc đăng nhập thất bại.",
   skip: (req) => {
     const p = (req.path || "").replace(/\/+$/, "");

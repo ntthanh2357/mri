@@ -4,7 +4,6 @@ import { AuditLog } from "../models/auditLog.model.js";
 import { recordAuditLog } from "./auditLog.service.js";
 import { Dataset } from "../models/dataset.model.js";
 import { Visit } from "../models/visit.model.js";
-import { Invoice } from "../models/invoice.model.js";
 import { authCache } from "../utils/authCache.util.js";
 import { isRoleInScope } from "../config/roleScope.js";
 
@@ -189,61 +188,76 @@ export const getUserById = async (id) => {
 };
 
 export const getSystemStats = async () => {
-  const [totalUsers, totalDoctors, totalDatasets, totalAuditLogs, pendingDoctors, totalAiScans, paidInvoices] = await Promise.all([
+  const now = new Date();
+  const startOfThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+
+  const monthBuckets = Array.from({ length: 12 }, (_, idx) => {
+    const i = 11 - idx;
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const start = new Date(d.getFullYear(), d.getMonth(), 1);
+    const end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59, 999);
+    const label = `T${d.getMonth() + 1}/${String(d.getFullYear()).substring(2)}`;
+    return { key: `m${idx}`, start, end, label };
+  });
+  const scanWindowStart = monthBuckets[0].start;
+  const scanWindowEnd = monthBuckets[11].end;
+  const scanGroupExpr = Object.fromEntries(
+    monthBuckets.map((b) => [
+      b.key,
+      { $sum: { $cond: [{ $and: [{ $gte: ["$createdAt", b.start] }, { $lte: ["$createdAt", b.end] }] }, 1, 0] } },
+    ])
+  );
+  // Vai trò ngoài phạm vi (vệ sinh, dược sĩ) không tính vào số nhân sự khi phạm vi đồ án đang thu hẹp
+  const staffRoles = ["admin", "system_admin", "hospital_admin", "department_head", "radiologist", "technician", "lab_technician", "nurse", "receptionist", "pharmacist", "cleaner"].filter(isRoleInScope);
+
+  const [
+    totalUsers,
+    totalDoctors,
+    totalDatasets,
+    totalAuditLogs,
+    pendingDoctors,
+    totalAiScans,
+    monthlyScansAgg,
+    usersThisMonth,
+    usersLastMonth,
+    patientsCount,
+    staffCount,
+    recentAuditLogs,
+  ] = await Promise.all([
     User.countDocuments({ isDeleted: { $ne: true } }),
     User.countDocuments({ role: "doctor", isDeleted: { $ne: true } }),
     Dataset.countDocuments(),
     AuditLog.countDocuments(),
     User.countDocuments({ role: "doctor", isVerified: false, isDeleted: { $ne: true } }),
     Visit.countDocuments({ "mriOrder.requestAiAnalysis": true }),
-    Invoice.find({ status: "đã thanh toán" }),
-  ]);
-
-  const totalRevenue = paidInvoices.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
-
-  const now = new Date();
-
-  // Compile monthly scans dynamically for the last 12 months
-  const monthlyScans = [];
-  for (let i = 11; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const start = new Date(d.getFullYear(), d.getMonth(), 1);
-    const end = new Date(d.getFullYear(), d.getMonth() + 1, 0, 23, 59, 59, 999);
-
-    const count = await Visit.countDocuments({
-      "mriOrder.requestAiAnalysis": true,
-      createdAt: { $gte: start, $lte: end }
-    });
-
-    const monthLabel = `T${d.getMonth() + 1}/${String(d.getFullYear()).substring(2)}`;
-    monthlyScans.push({ label: monthLabel, value: count });
-  }
-
-  // Growth calculations (this month vs last month)
-  const startOfThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-
-  const [usersThisMonth, usersLastMonth] = await Promise.all([
+    Visit.aggregate([
+      {
+        $match: {
+          "mriOrder.requestAiAnalysis": true,
+          createdAt: { $gte: scanWindowStart, $lte: scanWindowEnd },
+        },
+      },
+      { $group: { _id: null, ...scanGroupExpr } },
+    ]),
     User.countDocuments({ isDeleted: { $ne: true }, createdAt: { $gte: startOfThisMonth } }),
     User.countDocuments({ isDeleted: { $ne: true }, createdAt: { $gte: startOfLastMonth, $lt: startOfThisMonth } }),
+    User.countDocuments({ role: "patient", isDeleted: { $ne: true } }),
+    User.countDocuments({ role: { $in: staffRoles }, isDeleted: { $ne: true } }),
+    AuditLog.find({}).sort({ createdAt: -1 }).limit(6).lean(),
   ]);
-  const userGrowth = usersLastMonth > 0 ? ((usersThisMonth - usersLastMonth) / usersLastMonth * 100) : (usersThisMonth > 0 ? 100 : 0);
 
-  const invoicesThisMonth = paidInvoices.filter(inv => inv.updatedAt && new Date(inv.updatedAt) >= startOfThisMonth);
-  const invoicesLastMonth = paidInvoices.filter(inv => inv.updatedAt && new Date(inv.updatedAt) >= startOfLastMonth && new Date(inv.updatedAt) < startOfThisMonth);
-  const revThisMonth = invoicesThisMonth.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
-  const revLastMonth = invoicesLastMonth.reduce((sum, inv) => sum + (inv.totalAmount || 0), 0);
-  const revenueGrowth = revLastMonth > 0 ? ((revThisMonth - revLastMonth) / revLastMonth * 100) : (revThisMonth > 0 ? 100 : 0);
+  const scanRow = monthlyScansAgg[0] || {};
+  const monthlyScans = monthBuckets.map((b) => ({
+    label: b.label,
+    value: scanRow[b.key] || 0,
+  }));
+
+  const userGrowth = usersLastMonth > 0 ? ((usersThisMonth - usersLastMonth) / usersLastMonth * 100) : (usersThisMonth > 0 ? 100 : 0);
 
   const lastMonthScan = monthlyScans[11]?.value || 0;
   const prevMonthScan = monthlyScans[10]?.value || 0;
   const scanGrowth = prevMonthScan > 0 ? ((lastMonthScan - prevMonthScan) / prevMonthScan * 100) : (lastMonthScan > 0 ? 100 : 0);
-
-  // User role distribution counts
-  const patientsCount = await User.countDocuments({ role: "patient", isDeleted: { $ne: true } });
-  // Vai trò ngoài phạm vi (vệ sinh, dược sĩ) không tính vào số nhân sự khi phạm vi đồ án đang thu hẹp
-  const staffRoles = ["admin", "system_admin", "hospital_admin", "technician", "nurse", "receptionist", "pharmacist", "cleaner"].filter(isRoleInScope);
-  const staffCount = await User.countDocuments({ role: { $in: staffRoles }, isDeleted: { $ne: true } });
 
   const userDistribution = {
     patient: patientsCount,
@@ -251,14 +265,6 @@ export const getSystemStats = async () => {
     staff: staffCount,
     total: patientsCount + totalDoctors + staffCount
   };
-
-  // Compile monthly scans dynamically for the last 12 months (recalculated based on loop above)
-  
-  // Retrieve actual recent activities from AuditLog
-  const recentAuditLogs = await AuditLog.find({})
-    .sort({ createdAt: -1 })
-    .limit(6)
-    .lean();
 
   const userIds = recentAuditLogs.map(l => l.performedBy).filter(id => mongoose.Types.ObjectId.isValid(id));
   const users = await User.find({ _id: { $in: userIds } }).select("profile.name email").lean();
@@ -285,6 +291,48 @@ export const getSystemStats = async () => {
     };
   });
 
+  // Phân bổ độ tin cậy AI thật từ ImagingResult.aiReport.confidence (chuẩn hóa thang 0..100)
+  const aiConfidenceDistribution = { bucket90: 0, bucket80: 0, bucket70: 0, bucket60: 0, under60: 0 };
+  try {
+    const { ImagingResult } = await import("../modules/imaging/models/imagingResult.model.js");
+    const confRows = await ImagingResult.aggregate([
+      { $match: { "aiReport.confidence": { $type: "number" } } },
+      {
+        $project: {
+          pct: {
+            $cond: [
+              { $lte: ["$aiReport.confidence", 1] },
+              { $multiply: ["$aiReport.confidence", 100] },
+              "$aiReport.confidence",
+            ],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: {
+            $switch: {
+              branches: [
+                { case: { $gte: ["$pct", 90] }, then: "bucket90" },
+                { case: { $gte: ["$pct", 80] }, then: "bucket80" },
+                { case: { $gte: ["$pct", 70] }, then: "bucket70" },
+                { case: { $gte: ["$pct", 60] }, then: "bucket60" },
+              ],
+              default: "under60",
+            },
+          },
+          count: { $sum: 1 },
+        },
+      },
+    ]);
+    for (const row of confRows) {
+      if (row?._id && Object.prototype.hasOwnProperty.call(aiConfidenceDistribution, row._id)) {
+        aiConfidenceDistribution[row._id] = row.count;
+      }
+    }
+  } catch { /* non-blocking if collection empty or mocked */ }
+
+  // Phân tách trách nhiệm (Separation of Duties): system_admin chỉ nhận chỉ số hạ tầng/tài khoản/AI/Audit, KHÔNG đọc doanh thu viện phí
   return {
     totalUsers,
     totalDoctors,
@@ -292,12 +340,11 @@ export const getSystemStats = async () => {
     totalAuditLogs,
     pendingDoctors,
     totalAiScans,
-    totalRevenue,
+    aiConfidenceDistribution,
     userDistribution,
     monthlyScans,
     recentActivities,
     userGrowth,
     scanGrowth,
-    revenueGrowth
   };
 };

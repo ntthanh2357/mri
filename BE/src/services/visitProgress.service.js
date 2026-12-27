@@ -135,7 +135,7 @@ export const findCurrentVisit = async (patientId, now = new Date()) => {
     .limit(20)
     .populate("doctorId", "profile.name")
     .select("status createdAt updatedAt date vitals.measuredAt vitals.bloodPressure mriOrder doctorId hospitalId patientId patientMriScreening.level patientMriScreening.declaredAt mriSafetyChecklist.isScreened")
-    .setOptions({ bypassTenancy: true }) // lọc tường minh theo đúng bệnh nhân
+     // lọc tường minh theo đúng bệnh nhân
     .lean();
   const today = vnDay(now);
   return visits.find((v) => {

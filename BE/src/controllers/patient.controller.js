@@ -15,24 +15,32 @@ import { LabOrder } from "../models/labOrder.model.js";
 import { Prescription } from "../models/prescription.model.js";
 import { DischargePaper } from "../models/dischargePaper.model.js";
 import { TransferForm } from "../models/transferForm.model.js";
+import { MedicalRecord } from "../modules/emr/models/medicalRecord.model.js";
+import { CareSheet } from "../modules/emr/models/careSheet.model.js";
 import { Drug } from "../models/drug.model.js";
 import { MedicineReminder } from "../models/medicineReminder.model.js";
 import { successResponse, errorResponse } from "../utils/response.util.js";
 import { hasRealEmail } from "../services/email.service.js";
 import { checkPatientTenancy } from "../utils/tenancy.util.js";
+import { resolvePatientAccessScope } from "../utils/patientScope.util.js";
 import { actorDisplayName } from "../utils/actorName.util.js";
 import { scheduleFor, getReminderTimes } from "../services/medicineReminder.service.js";
 import { getDayRangeVN } from "../utils/date.util.js";
 import { assessPrescriptionSafety } from "../modules/pharmacy/services/drugSafety.service.js";
-import { normalizeTemperature } from "../services/vitalSign.service.js";
+import { FEATURES } from "../config/features.config.js";
+import { normalizeTemperature, parseLooseVitalEntry } from "../services/vitalSign.service.js";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 
 import { inputErrorStatus } from "../utils/inputError.util.js";
-// ── UC-REC-01: băm định danh (cùng salt với auth.controller để khớp dữ liệu cũ) ──
-const hmac = (salt, value) => crypto.createHmac("sha256", salt).update(String(value)).digest("hex");
-const hashPhone = (phone) => hmac(process.env.PHONE_SALT || "neuroscan_phone_salt", phone);
-const hashCccd = (cccd) => hmac(process.env.CCCD_SALT || "neuroscan_cccd_salt", cccd);
+import { hashPhone, hashCccd, isHashedPhone } from "../utils/piiHash.util.js";
+const sanitizePatientPhone = (obj) => {
+  if (!obj) return obj;
+  if (isHashedPhone(obj.phone)) {
+    obj.phone = obj.profile?.phoneLast4 ? `•••• ${obj.profile.phoneLast4}` : "";
+  }
+  return obj;
+};
 // SĐT có thể được lưu dạng 0xxx hoặc +84xxx → thử cả hai
 const phoneHashVariants = (raw) => {
   const p = String(raw).replace(/[\s.-]/g, "");
@@ -47,8 +55,8 @@ const phoneHashVariants = (raw) => {
 // @access  Private (Receptionist, Nurse, Hospital Admin, Admin)
 export const createPatientAtDesk = async (req, res) => {
   try {
-    const hospitalId = req.user.hospitalId;
-    if (!hospitalId) return errorResponse(res, "Bạn chưa được gán vào bệnh viện nào.", 403);
+    const { getPrimaryHospitalId } = await import("../modules/hospital/hospitalConfig.service.js");
+    const hospitalId = req.user.hospitalId || (await getPrimaryHospitalId()) || null;
 
     // Ca cấp cứu: bệnh nhân có thể bất tỉnh / chưa rõ danh tính → cho tạo hồ sơ tạm, bổ sung giấy tờ sau
     const emergency = req.body.emergency === true;
@@ -112,7 +120,7 @@ export const createPatientAtDesk = async (req, res) => {
       },
     });
 
-    const safe = patient.toObject();
+    const safe = sanitizePatientPhone(patient.toObject());
     delete safe.passwordHash;
     return successResponse(res, safe, `Đã tạo hồ sơ bệnh nhân mới — mã y tế ${medicalId}.`, 201);
   } catch (error) {
@@ -131,8 +139,18 @@ export const updatePatientEmail = async (req, res) => {
     if (!hasRealEmail(email)) return errorResponse(res, "Email không hợp lệ.", 400);
     const patient = await User.findOne({ _id: req.params.patientId, role: "patient" });
     if (!patient) return errorResponse(res, "Không tìm thấy bệnh nhân.", 404);
-    if (!["admin", "system_admin"].includes(req.user.role) && String(patient.hospitalId) !== String(req.user.hospitalId)) {
-      return errorResponse(res, "Không có quyền cập nhật bệnh nhân của bệnh viện khác.", 403);
+    if (!patient.hospitalId) {
+      const [{ Visit }, { QueueTicket }] = await Promise.all([
+        import("../models/visit.model.js"),
+        import("../models/queueTicket.model.js"),
+      ]);
+      const [hasVisit, hasTicket] = await Promise.all([
+        Visit.exists({ patientId: patient._id }),
+        QueueTicket.exists({ patientId: patient._id }),
+      ]);
+      if (!hasVisit && !hasTicket) {
+        return errorResponse(res, "Bệnh nhân tự đăng ký chưa có lượt tiếp đón tại bệnh viện.", 403);
+      }
     }
     const emailTakenByOther = Boolean(await User.exists({ email, _id: { $ne: patient._id } }));
     patient.profile = patient.profile || {};
@@ -193,34 +211,17 @@ export const generateRemindersForPrescription = async (prescription) => {
 
 // checkPatientTenancy đã được chuẩn hóa và tách vào src/utils/tenancy.util.js
 
-// Lấy danh sách bệnh nhân kèm thống kê (đã tối ưu hóa O(1) truy vấn, chống N+1 và hỗ trợ phân trang)
+// Lấy danh sách bệnh nhân kèm thống kê (mô hình 1 bệnh viện, chống N+1 và hỗ trợ phân trang)
 export const getPatients = async (req, res) => {
   try {
     const userRole = req.user?.role;
-    const userHospitalId = req.user?.hospitalId;
-
-    // Bắt buộc phải có hospitalId (trừ Admin cấp cao)
-    if (!userHospitalId && userRole !== "admin") {
-      return errorResponse(res, "Bạn chưa được gán vào bệnh viện nào. Không thể truy xuất danh sách bệnh nhân.", 403);
+    if (["admin", "system_admin"].includes(userRole)) {
+      return errorResponse(res, "Tài khoản Quản trị Hệ thống (CNTT) không được phép truy cập danh sách bệnh nhân lâm sàng.", 403);
     }
 
-    // [BẢO MẬT ĐA CƠ SỞ & BẢO VỆ DỮ LIỆU B2C]:
-    // - Bác sĩ/Điều dưỡng/Lễ tân CHỈ ĐƯỢC XEM bệnh nhân thuộc bệnh viện của mình (hospitalId: req.user.hospitalId).
-    // - Bệnh nhân B2C tự do (hospitalId == null) được bảo vệ quyền riêng tư tuyệt đối,
-    //   không hiển thị tràn lan ra danh sách bệnh nhân của các bệnh viện khác.
-    // - Chỉ Admin hệ thống mới có thể xem toàn bộ hoặc lọc riêng bệnh nhân B2C (req.query.b2cOnly).
-    const query = { role: "patient" };
-
-    if (userRole === "admin" || userRole === "system_admin") {
-      if (req.query.b2cOnly === "true") {
-        query.$or = [{ hospitalId: null }, { hospitalId: { $exists: false } }];
-      } else if (userHospitalId && req.query.allHospitals !== "true") {
-        query.hospitalId = userHospitalId;
-      }
-    } else {
-      // Nhân viên y tế thông thường: Ép buộc 100% cô lập theo hospitalId của bệnh viện
-      query.hospitalId = userHospitalId;
-    }
+    // Nhân viên bệnh viện chỉ xem bệnh nhân đã lập hồ sơ tại bệnh viện (hospitalId != null),
+    // bảo vệ quyền riêng tư của tài khoản tự đăng ký cổng sức khỏe cá nhân chưa đến khám.
+    const query = { role: "patient", hospitalId: { $ne: null } };
     
     // [SECURITY FIX] Khắc phục ReDoS & bảo vệ triệt để ranh giới bệnh viện (Cross-tenant Isolation)
     if (req.query.search && req.query.search.trim()) {
@@ -284,16 +285,21 @@ export const getPatients = async (req, res) => {
 
     const patientIds = patients.map((p) => p._id);
 
-    // TỐI ƯU HÓA N+1: Gom toàn bộ thống kê bằng Aggregate Bulk Group O(1)
-    const [totalOrdersAgg, completedOrdersAgg, latestVitalsAgg] = await Promise.all([
+    // TỐI ƯU HÓA N+1 & ESR INDEX (Mô hình 1 bệnh viện): gộp 2 lần quét LabOrder thành 1 lần $group duy nhất.
+    const [labOrdersAgg, latestVitalsAgg] = await Promise.all([
       LabOrder.aggregate([
         { $match: { patient_id: { $in: patientIds } } },
-        { $group: { _id: "$patient_id", count: { $sum: 1 } } }
-      ]),
-      LabOrder.aggregate([
-        // [P2-7] Kết quả chỉ được tính hoàn tất sau khi bác sĩ duyệt; giữ COMPLETED cho dữ liệu cũ
-        { $match: { patient_id: { $in: patientIds }, status: { $in: ["RESULTED", "VERIFIED", "COMPLETED"] } } },
-        { $group: { _id: "$patient_id", count: { $sum: 1 } } }
+        {
+          $group: {
+            _id: "$patient_id",
+            total: { $sum: 1 },
+            completed: {
+              $sum: {
+                $cond: [{ $in: ["$status", ["RESULTED", "VERIFIED", "COMPLETED"]] }, 1, 0]
+              }
+            }
+          }
+        }
       ]),
       VitalSign.aggregate([
         { $match: { patient_id: { $in: patientIds } } },
@@ -311,14 +317,15 @@ export const getPatients = async (req, res) => {
     ]);
 
     // Tạo bảng tra cứu Map O(1)
-    const totalOrdersMap = new Map(totalOrdersAgg.map(item => [item._id.toString(), item.count]));
-    const completedOrdersMap = new Map(completedOrdersAgg.map(item => [item._id.toString(), item.count]));
+    const totalOrdersMap = new Map(labOrdersAgg.map(item => [item._id.toString(), item.total]));
+    const completedOrdersMap = new Map(labOrdersAgg.map(item => [item._id.toString(), item.completed]));
     const latestVitalsMap = new Map(latestVitalsAgg.map(item => [item._id.toString(), item]));
 
     const enrichedPatients = patients.map((patient) => {
       const pIdStr = patient._id.toString();
+      const safe = sanitizePatientPhone({ ...patient });
       return {
-        ...patient,
+        ...safe,
         stats: {
           total_lab_orders: totalOrdersMap.get(pIdStr) || 0,
           completed_lab_orders: completedOrdersMap.get(pIdStr) || 0,
@@ -354,6 +361,7 @@ export const getPatientById = async (req, res) => {
       return errorResponse(res, "Không tìm thấy bệnh nhân hoặc bạn không có quyền truy cập hồ sơ (vi phạm ranh giới bệnh viện và chưa có phiếu chuyển tuyến).", 403);
     }
     const { passwordHash, ...safePatient } = patient.toObject();
+    sanitizePatientPhone(safePatient);
     return successResponse(res, safePatient, "Lấy thông tin bệnh nhân thành công.");
   } catch (error) {
     console.error("Lỗi lấy chi tiết bệnh nhân:", error);
@@ -362,18 +370,169 @@ export const getPatientById = async (req, res) => {
 };
 
 
+// Bộ ghép kết quả sinh hóa/huyết học từ phiếu nhập tay trong Visit.documents (DocumentFormScreen)
+const MANUAL_LAB_FIELDS = {
+  hoa_sinh: [
+    ["ure", "Urê", "mmol/L", "2.5 - 7.5"],
+    ["glucose", "Glucose", "mmol/L", "3.9 - 6.4"],
+    [["creatininNam", "creatinine"], "Creatinin (Nam)", "μmol/L", "62 - 120"],
+    ["creatininNu", "Creatinin (Nữ)", "μmol/L", "53 - 100"],
+    ["acidUric", "Acid Uric", "μmol/L", "150 - 420"],
+    ["bilirubinTP", "Bilirubin TP", "μmol/L", "<= 17"],
+    ["proteinTP", "Protein TP", "g/L", "65 - 82"],
+    ["albumin", "Albumin", "g/L", "35 - 50"],
+    ["cholesterol", "Cholesterol", "mmol/L", "3.9 - 5.2"],
+    ["triglycerid", "Triglycerid", "mmol/L", "< 1.7"],
+    [["hdlCho", "hdl"], "HDL-cholesterol", "mmol/L", "> 1.0"],
+    [["ldlCho", "ldl"], "LDL-cholesterol", "mmol/L", "< 3.4"],
+    [["naPlus", "na"], "Na+", "mmol/L", "135 - 145"],
+    [["kPlus", "k"], "K+", "mmol/L", "3.5 - 5.0"],
+    ["clMinus", "Cl-", "mmol/L", "98 - 106"],
+    ["ast", "AST (GOT)", "U/L", "<= 37"],
+    ["alt", "ALT (GPT)", "U/L", "<= 40"],
+    ["ggt", "GGT", "U/L", "<= 55"],
+  ],
+  xet_nghiem_mau: [
+    [["hongCau", "rbc"], "Hồng cầu (RBC)", "T/L", "4.0 - 5.8"],
+    [["hemoglobin", "hgb"], "Hemoglobin (Hb)", "g/L", "120 - 165"],
+    [["hematocrit", "hct"], "Hematocrit", "%", "36 - 48"],
+    [["bachCau", "wbc"], "Bạch cầu (WBC)", "G/L", "4.0 - 10.0"],
+    [["tieuCau", "plt"], "Tiểu cầu (PLT)", "G/L", "150 - 400"],
+  ],
+};
+
+const manualLabResultsFromDoc = (docKey, manualData = {}) => {
+  const specs = MANUAL_LAB_FIELDS[docKey] || [];
+  const rows = [];
+  for (const [fieldSpec, name, unit, ref] of specs) {
+    const keys = Array.isArray(fieldSpec) ? fieldSpec : [fieldSpec];
+    let val;
+    for (const key of keys) {
+      const candidate = manualData[key];
+      if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+        val = candidate;
+        break;
+      }
+    }
+    if (val !== undefined) {
+      const parsed = Number(String(val).replace(",", "."));
+      rows.push({
+        biomarker_code: keys[0].toUpperCase(),
+        biomarker_name: name,
+        value_result: Number.isFinite(parsed) ? parsed : String(val).trim(),
+        unit,
+        reference_range_display: ref,
+        is_abnormal: false,
+      });
+    }
+  }
+  return rows;
+};
+
+const hasMatchingVitalSnapshot = (existingList, cand) => {
+  const ts = new Date(cand.recorded_at).getTime();
+  return existingList.some((v) => {
+    const vTs = new Date(v.recorded_at).getTime();
+    if (!Number.isFinite(ts) || !Number.isFinite(vTs) || Math.abs(ts - vTs) > 2 * 60 * 1000) return false;
+    const samePulse = cand.pulse !== undefined && v.pulse === cand.pulse;
+    const sameBp =
+      cand.blood_pressure &&
+      v.blood_pressure &&
+      v.blood_pressure.systolic === cand.blood_pressure.systolic &&
+      v.blood_pressure.diastolic === cand.blood_pressure.diastolic;
+    return samePulse || sameBp;
+  });
+};
+
 // Lấy lịch sử sinh hiệu bệnh nhân (sắp xếp tăng dần theo thời gian)
 export const getPatientVitals = async (req, res) => {
   try {
     let { patientId } = req.params;
     const patientExists = await checkPatientTenancy(patientId, req.user);
-    if (patientExists) patientId = String(patientExists._id); // nhận cả mã y tế (BN...) lẫn _id: truy vấn dữ liệu bằng _id thật
     if (!patientExists) {
       return errorResponse(res, "Không tìm thấy bệnh nhân hoặc không có quyền truy cập.", 403);
     }
 
-    const vitals = await VitalSign.find({ patient_id: patientId }).sort({ recorded_at: 1 });
-    return successResponse(res, vitals, "Lấy lịch sử sinh hiệu thành công.");
+    const scope = await resolvePatientAccessScope(patientExists, req.user);
+    const qOpts = scope.isSelfPatient ? { bypassPatientIsolation: true } : {};
+
+    const vitals = await VitalSign.find({ patient_id: { $in: scope.patientIds } })
+      .setOptions(qOpts)
+      .sort({ recorded_at: 1 })
+      .lean();
+
+    const merged = [...vitals];
+    const seenVisitIds = new Set(vitals.map((v) => (v.visit_id ? String(v.visit_id) : null)).filter(Boolean));
+
+    // Đồng bộ bổ sung các lượt đo từ Visit.vitals hoặc phiếu khám lưu trong Visit.documents mà chưa có bản ghi VitalSign
+    const visitFilter = scope.isSelfPatient
+      ? { $or: [{ patientId: { $in: scope.patientIds } }, { userId: { $in: scope.patientIds } }], isDeleted: { $ne: true } }
+      : { patientId: { $in: scope.patientIds }, isDeleted: { $ne: true } };
+
+    const visits = await Visit.find(visitFilter)
+      .setOptions(qOpts)
+      .select("_id patientId vitals documents createdAt updatedAt")
+      .lean();
+
+    for (const v of visits) {
+      const vIdStr = String(v._id);
+      if (v.vitals && !seenVisitIds.has(vIdStr)) {
+        const entry = parseLooseVitalEntry(v.vitals, {
+          id: `visit-${vIdStr}`,
+          visitId: v._id,
+          patientId: v.patientId || patientExists._id,
+          recordedAt: v.vitals.measuredAt || v.updatedAt || v.createdAt,
+          source: "visit",
+        });
+        if (entry) {
+          merged.push(entry);
+          seenVisitIds.add(vIdStr);
+        }
+      }
+
+      for (const doc of v.documents || []) {
+        if (doc?.isDeleted || doc?.docKey !== "mau_kham_benh" || !doc.manualData) continue;
+        const entry = parseLooseVitalEntry(doc.manualData, {
+          id: `doc-${String(doc._id || vIdStr)}`,
+          visitId: v._id,
+          patientId: v.patientId || patientExists._id,
+          recordedAt: doc.uploadedAt || v.createdAt,
+          source: "document",
+        });
+        if (entry && !hasMatchingVitalSnapshot(merged, entry)) {
+          merged.push(entry);
+        }
+      }
+    }
+
+    // Gộp thêm sinh hiệu từ Phiếu chăm sóc EMR (nếu có lượt đo chỉ lưu trong CareSheet hoặc đo từng phần)
+    const emrPatientCodes = [...new Set([...scope.patientIdStrings, ...scope.medicalIds])];
+    if (emrPatientCodes.length > 0) {
+      const emrQuery = scope.isSelfPatient
+        ? { patientId: { $in: emrPatientCodes } }
+        : { patientId: { $in: emrPatientCodes }, ...(req.user?.hospitalId ? { hospitalId: req.user.hospitalId } : {}) };
+      const emrRecords = await MedicalRecord.find(emrQuery).setOptions(qOpts).select("_id hospitalId").lean();
+      if (emrRecords.length > 0) {
+        const sheets = await CareSheet.find({ medicalRecordId: { $in: emrRecords.map((r) => r._id) } })
+          .setOptions(qOpts)
+          .select("_id pulse bloodPressure temperature respiratoryRate spo2 createdAt")
+          .lean();
+        for (const cs of sheets) {
+          const entry = parseLooseVitalEntry(cs, {
+            id: `caresheet-${String(cs._id)}`,
+            patientId: patientExists._id,
+            recordedAt: cs.createdAt,
+            source: "care_sheet",
+          });
+          if (entry && !hasMatchingVitalSnapshot(merged, entry)) {
+            merged.push(entry);
+          }
+        }
+      }
+    }
+
+    merged.sort((a, b) => new Date(a.recorded_at) - new Date(b.recorded_at));
+    return successResponse(res, merged, "Lấy lịch sử sinh hiệu thành công.");
   } catch (error) {
     console.error("Lỗi lấy lịch sử sinh hiệu:", error);
     return errorResponse(res, "Lỗi lấy lịch sử sinh hiệu.", inputErrorStatus(res, error));
@@ -427,13 +586,68 @@ export const getPatientLabOrders = async (req, res) => {
   try {
     let { patientId } = req.params;
     const patientExists = await checkPatientTenancy(patientId, req.user);
-    if (patientExists) patientId = String(patientExists._id); // nhận cả mã y tế (BN...) lẫn _id: truy vấn dữ liệu bằng _id thật
     if (!patientExists) {
       return errorResponse(res, "Không tìm thấy bệnh nhân hoặc không có quyền truy cập.", 403);
     }
 
-    const orders = await LabOrder.find({ patient_id: patientId }).sort({ ordered_at: -1 });
-    return successResponse(res, orders, "Lấy danh sách phiếu xét nghiệm thành công.");
+    const scope = await resolvePatientAccessScope(patientExists, req.user);
+    const qOpts = scope.isSelfPatient ? { bypassPatientIsolation: true } : {};
+
+    const orders = await LabOrder.find({ patient_id: { $in: scope.patientIds } })
+      .setOptions(qOpts)
+      .sort({ ordered_at: -1 })
+      .lean();
+
+    const visitFilter = scope.isSelfPatient
+      ? { $or: [{ patientId: { $in: scope.patientIds } }, { userId: { $in: scope.patientIds } }], isDeleted: { $ne: true } }
+      : { patientId: { $in: scope.patientIds }, isDeleted: { $ne: true } };
+
+    const visits = await Visit.find(visitFilter)
+      .setOptions(qOpts)
+      .select("_id documents createdAt updatedAt")
+      .lean();
+
+    const merged = [...orders];
+    for (const v of visits) {
+      for (const doc of v.documents || []) {
+        if (doc?.isDeleted || !["hoa_sinh", "xet_nghiem_mau"].includes(doc?.docKey)) continue;
+        const rows = manualLabResultsFromDoc(doc.docKey, doc.manualData || {});
+        if (rows.length === 0) continue;
+        const docTime = doc.uploadedAt || v.createdAt || new Date();
+        const cat = doc.docKey === "hoa_sinh" ? "HOA_SINH" : "HUYET_HOC";
+        merged.push({
+          _id: `doclab-${String(doc._id || v._id)}`,
+          visitId: v._id,
+          patient_id: patientExists._id,
+          barcode: doc.manualData?.barcode || `MANUAL-${String(doc._id || v._id).slice(-6).toUpperCase()}`,
+          patient_gender: patientExists?.profile?.gender || "",
+          category: cat,
+          status: "VERIFIED",
+          ordered_at: docTime,
+          resulted_at: docTime,
+          verified_at: docTime,
+          results: rows,
+          source: "manual_doc",
+        });
+      }
+    }
+
+    merged.sort((a, b) => new Date(b.ordered_at || b.createdAt || 0) - new Date(a.ordered_at || a.createdAt || 0));
+    const isPatientCaller = req.user?.role === "patient" || scope.isSelfPatient;
+    const sanitized = isPatientCaller
+      ? merged.map((o) => (
+          ["VERIFIED", "COMPLETED"].includes(o?.status)
+            ? o
+            : {
+                ...o,
+                results: [],
+                resulted_at: null,
+                hasCriticalValue: false,
+                criticalValues: [],
+              }
+        ))
+      : merged;
+    return successResponse(res, sanitized, "Lấy danh sách phiếu xét nghiệm thành công.");
   } catch (error) {
     console.error("Lỗi lấy danh sách phiếu xét nghiệm:", error);
     return errorResponse(res, "Lỗi lấy danh sách phiếu xét nghiệm.", inputErrorStatus(res, error));
@@ -468,8 +682,10 @@ export const createPatientLabOrder = async (req, res) => {
     const genderToUse = ["Nam", "Nữ"].includes(patient_gender) ? patient_gender : (["Nam", "Nữ"].includes(patient?.profile?.gender) ? patient.profile.gender : null);
 
     const newOrder = new LabOrder({
-      patient_id: patientId, visitId: await resolveVisitId(req, patientId), hospitalId: req.user?.hospitalId || null,
-      patient_gender: genderToUse, hospitalId: resolvedHospitalId,
+      patient_id: patientId,
+      visitId: await resolveVisitId(req, patientId),
+      patient_gender: genderToUse,
+      hospitalId: resolvedHospitalId,
       barcode,
       category,
       status: "PENDING",
@@ -489,12 +705,14 @@ export const getPatientPrescriptions = async (req, res) => {
   try {
     let { patientId } = req.params;
     const patientExists = await checkPatientTenancy(patientId, req.user);
-    if (patientExists) patientId = String(patientExists._id); // nhận cả mã y tế (BN...) lẫn _id: truy vấn dữ liệu bằng _id thật
     if (!patientExists) {
       return errorResponse(res, "Không tìm thấy bệnh nhân hoặc không có quyền truy cập.", 403);
     }
 
-    const items = await Prescription.find({ patient_id: patientId }).sort({ recorded_at: -1 });
+    const scope = await resolvePatientAccessScope(patientExists, req.user);
+    const items = await Prescription.find({ patient_id: { $in: scope.patientIds } })
+      .setOptions(scope.isSelfPatient ? { bypassPatientIsolation: true } : {})
+      .sort({ recorded_at: -1 });
     return successResponse(res, items, "Lấy danh sách đơn thuốc thành công.");
   } catch (error) {
     console.error("Lỗi lấy danh sách đơn thuốc:", error);
@@ -525,9 +743,10 @@ export const addPatientPrescription = async (req, res) => {
     // ── Kiểm tra an toàn dược lâm sàng tự động tại Backend (Enforce Safety Check) ──
     const safetyCheck = await assessPrescriptionSafety({
       patientId,
+      hospitalId: req.user?.hospitalId || patientExists?.hospitalId || null,
       medications: drugs,
       diagnosis,
-      requestAi: !!requestAi || !aiConsultation
+      requestAi: Boolean(requestAi)
     });
 
     // Nếu có cảnh báo mức CRITICAL hoặc HIGH mà bác sĩ không nhập lý do ghi đè hợp lệ (tối thiểu 15 ký tự, không lặp ký tự vô nghĩa)
@@ -575,6 +794,8 @@ export const addPatientPrescription = async (req, res) => {
     }
 
     const hasCriticalWarning = safetyCheck.warnings && safetyCheck.warnings.some(w => w.severity === "CRITICAL");
+    const isEmergencyBypass = overrideCategory === "ACUTE_EMERGENCY";
+    const requirePharmacyDualSign = FEATURES.ENABLE_OUT_OF_SCOPE && hasCriticalWarning && !isEmergencyBypass;
     const newItem = new Prescription({
       patient_id: patientId, visitId: await resolveVisitId(req, patientId), hospitalId: req.user?.hospitalId || null,
       doctorId: req.user?.id || null,
@@ -582,7 +803,7 @@ export const addPatientPrescription = async (req, res) => {
       diagnosis,
       drugs,
       note: note || "",
-      dispenseStatus: hasCriticalWarning ? "AWAITING_PHARMACY_VERIFICATION" : "PENDING_DISPENSE",
+      dispenseStatus: requirePharmacyDualSign ? "AWAITING_PHARMACY_VERIFICATION" : "PENDING_DISPENSE",
       clinicalSafety: {
         safetyScore: safetyCheck.safetyScore,
         status: safetyCheck.status,
@@ -594,15 +815,28 @@ export const addPatientPrescription = async (req, res) => {
         overrideReason: cleanOverride,
         overriddenBy: cleanOverride ? actorDisplayName(req.user) : "",
         overriddenAt: cleanOverride ? new Date() : null,
-        requiresDualSign: hasCriticalWarning,
-        dualSignStatus: hasCriticalWarning ? "PENDING_PHARMACY_VERIFICATION" : "NONE"
+        requiresDualSign: requirePharmacyDualSign,
+        dualSignStatus: requirePharmacyDualSign ? "PENDING_PHARMACY_VERIFICATION" : "NONE"
       }
     });
 
     await newItem.save();
 
     // Việc khấu trừ kho thuốc sẽ được thực hiện khi thanh toán hóa đơn thực tế (ở invoice.controller.js).
-    // Lịch nhắc uống thuốc (Medication Reminders) sẽ chỉ được kích hoạt khi Dược sĩ hoàn tất phát thuốc (DISPENSED) tại quầy Dược.
+    // Khi mô-đun quầy Dược mở rộng đang tắt (ENABLE_OUT_OF_SCOPE=false), tự động sinh lịch nhắc uống thuốc ngay khi bác sĩ lưu đơn.
+    try {
+      if (!FEATURES.ENABLE_OUT_OF_SCOPE) {
+        const hasReminders = await MedicineReminder.exists({
+          prescriptionId: newItem._id,
+          ...(newItem.hospitalId ? { hospitalId: newItem.hospitalId } : {}),
+        });
+        if (!hasReminders) {
+          await generateRemindersForPrescription(newItem);
+        }
+      }
+    } catch (remErr) {
+      console.warn("⚠️ Không thể tự động tạo lịch nhắc uống thuốc khi lưu đơn:", remErr.message);
+    }
 
     return successResponse(res, newItem, "Thêm đơn thuốc mới thành công.", 201);
   } catch (error) {
@@ -616,12 +850,14 @@ export const getPatientDischargePapers = async (req, res) => {
   try {
     let { patientId } = req.params;
     const patientExists = await checkPatientTenancy(patientId, req.user);
-    if (patientExists) patientId = String(patientExists._id); // nhận cả mã y tế (BN...) lẫn _id: truy vấn dữ liệu bằng _id thật
     if (!patientExists) {
       return errorResponse(res, "Không tìm thấy bệnh nhân hoặc không có quyền truy cập.", 403);
     }
 
-    const items = await DischargePaper.find({ patient_id: patientId }).sort({ recorded_at: -1 });
+    const scope = await resolvePatientAccessScope(patientExists, req.user);
+    const items = await DischargePaper.find({ patient_id: { $in: scope.patientIds } })
+      .setOptions(scope.isSelfPatient ? { bypassPatientIsolation: true } : {})
+      .sort({ recorded_at: -1 });
     return successResponse(res, items, "Lấy danh sách giấy ra viện thành công.");
   } catch (error) {
     console.error("Lỗi lấy danh sách giấy ra viện:", error);
@@ -650,8 +886,8 @@ export const addPatientDischargePaper = async (req, res) => {
       doctor_name: actorDisplayName(req.user),
       dischargeNo: dischargeNo || "",
       hospitalNo: hospitalNo || "",
-      dateIn: dateIn || new Date(),
-      dateOut: dateOut || new Date(),
+      dateIn: dateIn ? new Date(dateIn) : null,
+      dateOut: dateOut ? new Date(dateOut) : null,
       diagnosis: diagnosis || "",
       treatment: treatment || "",
       note: note || ""
@@ -670,12 +906,14 @@ export const getPatientTransferForms = async (req, res) => {
   try {
     let { patientId } = req.params;
     const patientExists = await checkPatientTenancy(patientId, req.user);
-    if (patientExists) patientId = String(patientExists._id); // nhận cả mã y tế (BN...) lẫn _id: truy vấn dữ liệu bằng _id thật
     if (!patientExists) {
       return errorResponse(res, "Không tìm thấy bệnh nhân hoặc không có quyền truy cập.", 403);
     }
 
-    const items = await TransferForm.find({ patient_id: patientId }).sort({ recorded_at: -1 });
+    const scope = await resolvePatientAccessScope(patientExists, req.user);
+    const items = await TransferForm.find({ patient_id: { $in: scope.patientIds } })
+      .setOptions(scope.isSelfPatient ? { bypassPatientIsolation: true } : {})
+      .sort({ recorded_at: -1 });
     return successResponse(res, items, "Lấy danh sách phiếu chuyển tuyến thành công.");
   } catch (error) {
     console.error("Lỗi lấy danh sách phiếu chuyển tuyến:", error);
@@ -706,16 +944,17 @@ export const addPatientTransferForm = async (req, res) => {
     let visitId = null;
     if (fields.visitId) {
       const visit = mongoose.Types.ObjectId.isValid(String(fields.visitId))
-        ? await Visit.findOne({ _id: fields.visitId, patientId, hospitalId: req.user?.hospitalId }).select("_id").lean()
+        ? await Visit.findOne({ _id: fields.visitId, patientId }).select("_id").lean()
         : null;
       if (!visit) return errorResponse(res, "Lượt khám không thuộc bệnh nhân này.", 400);
       visitId = visit._id;
     }
+    const { getPrimaryHospitalId } = await import("../modules/hospital/hospitalConfig.service.js");
     const newItem = new TransferForm({
       ...content,
       patient_id: patientId,
       visitId,
-      hospitalId: req.user?.hospitalId || null,
+      hospitalId: req.user?.hospitalId || (await getPrimaryHospitalId()) || null,
       doctor_name: actorDisplayName(req.user),
     });
 

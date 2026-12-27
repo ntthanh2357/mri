@@ -1,3 +1,8 @@
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import jwt from "jsonwebtoken";
+import mongoose from "mongoose";
 import { User } from "../models/user.model.js";
 import { PatientProfile } from "../models/patientProfile.model.js";
 import { Visit } from "../models/visit.model.js";
@@ -10,7 +15,32 @@ import { ImagingResult } from "../models/imagingResult.model.js";
 import { MedicalRecord } from "../modules/emr/models/medicalRecord.model.js";
 import { CareSheet } from "../modules/emr/models/careSheet.model.js";
 import { Consultation } from "../modules/emr/models/consultation.model.js";
+import { RecordShare } from "../models/recordShare.model.js";
+import { getJwtSecret } from "../config/jwt.config.js";
+import storageService from "./storage/storageService.js";
 import { listSharedDocuments, toPublicDoc } from "./scannedDocument.service.js";
+import { canPatientAccessImaging } from "../utils/patientScope.util.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const UPLOADS_ROOT = path.resolve(__dirname, "../../uploads");
+const IMAGING_TOKEN_PURPOSE = "shared-imaging-file";
+const imagingSecret = () => `${getJwtSecret()}:${IMAGING_TOKEN_PURPOSE}`;
+
+export const createSharedImagingToken = (imagingId, { shareId, filePath, expiresIn = "15m" }) =>
+  jwt.sign(
+    { iid: String(imagingId), sid: String(shareId), fp: String(filePath), purpose: IMAGING_TOKEN_PURPOSE },
+    imagingSecret(),
+    { algorithm: "HS256", expiresIn }
+  );
+
+export const verifySharedImagingToken = (token) => {
+  const payload = jwt.verify(String(token), imagingSecret(), { algorithms: ["HS256"] });
+  if (payload?.purpose !== IMAGING_TOKEN_PURPOSE || !payload?.iid || !payload?.sid || !payload?.fp) {
+    throw new Error("Token ảnh phim không hợp lệ.");
+  }
+  return payload;
+};
 
 /**
  * UC-PAT-09 — Gom bệnh án hoàn chỉnh của 1 bệnh nhân để người quét QR xem (chỉ đọc).
@@ -19,7 +49,7 @@ import { listSharedDocuments, toPublicDoc } from "./scannedDocument.service.js";
  * Mọi truy vấn bỏ qua tenancy (trang công khai không có phiên đăng nhập) nhưng luôn lọc theo đúng bệnh nhân.
  */
 
-const BYPASS = { bypassTenancy: true };
+const BYPASS = { bypassPatientIsolation: true };
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 
 /** Nhóm bệnh nhân chọn để chia sẻ (thông tin cơ bản: tên, tuổi, giới, mã BN luôn có). */
@@ -44,8 +74,102 @@ export const toSharedEmr = (record, { careSheets = [], consultations = [] } = {}
   consultations: consultations.map((c) => pick(c, ["meetingDate", "consultationType", "clinicalSummary", "diagnosis", "treatmentConclusion", "participants"])),
 });
 
-/** Phim chụp: chỉ phim bác sĩ đã ký. */
-export const toSharedImaging = (img) => (img?.isSigned ? pick(img, IMAGING_FIELDS) : null);
+/** Phim chụp: chỉ phim bác sĩ đã ký; khi có shareId thì bọc URL tệp nội bộ qua proxy gắn với lượt chia sẻ. */
+export const toSharedImaging = (img, { shareId = null } = {}) => {
+  if (!img?.isSigned) return null;
+  const data = pick(img, IMAGING_FIELDS);
+  if (!shareId || !img?._id) return data;
+  const wrapUrl = (u) => {
+    if (typeof u !== "string") return u;
+    const clean = u.trim();
+    if (!/^(\/api\/v1\/storage\/files\/|\/uploads\/)/.test(clean)) return u;
+    return `/api/v1/shared-records/imaging-file/${createSharedImagingToken(img._id, { shareId, filePath: clean })}`;
+  };
+  if (Array.isArray(data.images)) data.images = data.images.map(wrapUrl);
+  if (data.representativeSliceUrl) data.representativeSliceUrl = wrapUrl(data.representativeSliceUrl);
+  return data;
+};
+
+const IMAGING_FILE_MIME_MAP = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".dcm": "application/dicom",
+  ".pdf": "application/pdf",
+};
+const BLOCKED_UPLOAD_DIRS = ["/backups/", "/licenses/", "/private/", "/configs/"];
+
+export const resolveSharedImagingFile = async ({ iid, sid, fp }) => {
+  const notFound = () => httpError(404, "Không tìm thấy tệp phim chia sẻ.");
+  if (!mongoose.isValidObjectId(iid) || !mongoose.isValidObjectId(sid) || typeof fp !== "string") {
+    throw notFound();
+  }
+  const share = await RecordShare.findOne({ _id: sid, revokedAt: null })
+    .select("patientId sections itemIds expiresAt")
+    .setOptions(BYPASS)
+    .lean();
+  if (!share) throw notFound();
+  if (share.expiresAt && new Date(share.expiresAt) <= new Date()) throw notFound();
+  if (Array.isArray(share.sections) && !share.sections.includes("imaging")) throw notFound();
+  if (Array.isArray(share.itemIds?.imaging) && !share.itemIds.imaging.some((id) => String(id) === String(iid))) {
+    throw notFound();
+  }
+
+  const user = await User.findById(share.patientId).select("profile email hospitalId").setOptions(BYPASS).lean();
+  if (!user) throw notFound();
+
+  const img = await ImagingResult.findById(iid)
+    .select("visitId medicalId hospitalId isSigned images representativeSliceUrl")
+    .setOptions(BYPASS)
+    .lean();
+  if (!img || img.isSigned !== true) throw notFound();
+  const allowed = await canPatientAccessImaging(
+    {
+      id: String(share.patientId),
+      role: "patient",
+      hospitalId: user.hospitalId ? String(user.hospitalId) : null,
+    },
+    img
+  );
+  if (!allowed) throw notFound();
+
+  const allowedUrls = [
+    ...(Array.isArray(img.images) ? img.images : []),
+    ...(img.representativeSliceUrl ? [img.representativeSliceUrl] : []),
+  ].map((u) => String(u || "").trim());
+  const cleanFp = fp.trim();
+  if (!allowedUrls.includes(cleanFp)) throw notFound();
+
+  const storageMatch = cleanFp.match(/^\/api\/v1\/storage\/files\/([^/?#]+)$/);
+  if (storageMatch) {
+    const { stream, file } = await storageService.get(storageMatch[1]);
+    return { stream, mimeType: file?.mimeType || "application/octet-stream" };
+  }
+
+  const uploadMatch = cleanFp.match(/^\/uploads\/(.+)$/);
+  if (uploadMatch) {
+    const lowerPath = cleanFp.toLowerCase();
+    if (lowerPath.includes("..") || BLOCKED_UPLOAD_DIRS.some((d) => lowerPath.includes(d))) {
+      throw notFound();
+    }
+    const resolved = path.resolve(UPLOADS_ROOT, uploadMatch[1]);
+    if (!resolved.startsWith(UPLOADS_ROOT + path.sep) || !fs.existsSync(resolved)) {
+      throw notFound();
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    return {
+      stream: fs.createReadStream(resolved),
+      mimeType: IMAGING_FILE_MIME_MAP[ext] || "application/octet-stream",
+    };
+  }
+
+  throw notFound();
+};
 
 /** Thông tin an toàn: dị ứng thuốc + người liên hệ khẩn cấp (không lấy CCCD/BHYT). */
 export const toSharedSafety = (profile) => ({
@@ -53,28 +177,47 @@ export const toSharedSafety = (profile) => ({
   emergencyContact: pick(profile?.emergencyContact || {}, ["name", "relation", "phone"]),
 });
 
+const loadImagingScopeForShare = async (patientId, onlyHospitalId = null) => {
+  const visitFilter = {
+    patientId,
+    isDeleted: { $ne: true },
+    ...(onlyHospitalId ? { hospitalId: onlyHospitalId } : {}),
+  };
+  const visits = await Visit.find(visitFilter)
+    .select("_id mriOrder.imagingResultId hospitalId")
+    .setOptions(BYPASS)
+    .lean();
+  return {
+    visitIds: visits.map((v) => v._id),
+    linkedImagingIds: visits.map((v) => v.mriOrder?.imagingResultId).filter(Boolean),
+  };
+};
+
 /**
  * Truy vấn của từng nhóm dạng danh sách — LUÔN lọc theo đúng bệnh nhân; `ids` (mảng mã) = chỉ các mục đó.
  * Dùng chung cho: gom bệnh án chia sẻ, danh mục để bệnh nhân chọn, và kiểm tra mục được chọn có thuộc bệnh nhân không.
  * Mỗi nhóm trả 1 mảng truy vấn (nhóm "papers" gồm 2 loại giấy).
  */
-const sectionQueries = (patientId, medicalId, hospitalId, onlyHospitalId = null) => {
+const sectionQueries = (patientId, medicalId, hospitalId, onlyHospitalId = null, imagingScope = null) => {
   // `onlyHospitalId`: chỉ dữ liệu của 1 bệnh viện (bản sao bệnh án do bệnh viện đó cấp)
   const only = (ids) => ({ ...(ids ? { _id: { $in: ids } } : {}), ...(onlyHospitalId ? { hospitalId: onlyHospitalId } : {}) });
   // Mã bệnh nhân (BN001…) chỉ duy nhất trong 1 bệnh viện, và các truy vấn ở đây bỏ qua tenancy → tìm theo mã phải kèm bệnh viện
-  // của bệnh nhân, không thì lẫn phim / bệnh án của người trùng mã ở viện khác. Chưa gắn bệnh viện = không tìm theo mã.
+  // của bệnh nhân, không thì lẫn phim / bệnh án của người trùng mã ở viện khác. Hỗ trợ thêm B2C/liên viện qua visitId & mriOrder.imagingResultId.
   const byCode = medicalId && hospitalId && (!onlyHospitalId || String(onlyHospitalId) === String(hospitalId)) ? { medicalId, hospitalId } : null;
+  const imagingOr = [];
+  if (byCode) imagingOr.push(byCode);
+  if (imagingScope?.visitIds?.length) imagingOr.push({ visitId: { $in: imagingScope.visitIds } });
+  if (imagingScope?.linkedImagingIds?.length) imagingOr.push({ _id: { $in: imagingScope.linkedImagingIds } });
   return {
     visits: (ids) => [Visit.find({ patientId, isDeleted: { $ne: true }, ...only(ids) }).sort({ createdAt: -1 })], // lượt khám đã xoá mềm không đưa ra ngoài
     vitals: (ids) => [VitalSign.find({ patient_id: patientId, ...only(ids) }).sort({ recorded_at: -1 })],
-    labs: (ids) => [LabOrder.find({ patient_id: patientId, ...only(ids) }).sort({ ordered_at: -1 })],
+    labs: (ids) => [LabOrder.find({ patient_id: patientId, status: { $in: ["VERIFIED", "COMPLETED"] }, ...only(ids) }).sort({ ordered_at: -1 })],
     prescriptions: (ids) => [Prescription.find({ patient_id: patientId, ...only(ids) }).sort({ recorded_at: -1 })],
     papers: (ids) => [
       DischargePaper.find({ patient_id: patientId, ...only(ids) }).sort({ recorded_at: -1 }),
       TransferForm.find({ patient_id: patientId, ...only(ids) }).sort({ recorded_at: -1 }),
     ],
-    // chưa có mã bệnh án thì không có phim nào để truy vấn
-    imaging: (ids) => (byCode ? [ImagingResult.find({ ...byCode, isSigned: true, ...only(ids) }).sort({ reportDate: -1 })] : []),
+    imaging: (ids) => (imagingOr.length ? [ImagingResult.find({ $or: imagingOr, isSigned: true, ...only(ids) }).sort({ reportDate: -1 })] : []),
     // bệnh án nội trú gắn theo mã tài khoản là của đúng người; gắn theo mã bệnh nhân thì chỉ lấy ở bệnh viện của bệnh nhân
     inpatient: (ids) => [MedicalRecord.find({
       $or: [{ patientId: String(patientId) }, ...(byCode ? [{ patientId: medicalId, hospitalId }] : [])],
@@ -115,7 +258,8 @@ export const buildSharedRecord = async (patientId, sections = SHARE_SECTIONS, { 
     if (list === undefined) return null;
     return Array.isArray(list) ? list : [];
   };
-  const q = sectionQueries(patientId, medicalId, user.hospitalId || null, onlyHospitalId);
+  const imagingScope = has("imaging") ? await loadImagingScopeForShare(patientId, onlyHospitalId) : null;
+  const q = sectionQueries(patientId, medicalId, user.hospitalId || null, onlyHospitalId, imagingScope);
   // nhóm không chọn: không truy vấn, không gửi
   const load = (s, prepare = (query) => query) => (has(s) ? Promise.all(q[s](idsOf(s)).map((query) => prepare(query).setOptions(BYPASS).lean())) : Promise.resolve([[], []]));
 
@@ -167,7 +311,7 @@ export const buildSharedRecord = async (patientId, sections = SHARE_SECTIONS, { 
       doctor: v.doctorId?.profile?.name || "", vitals: v.vitals || null, mriRegion: v.mriOrder?.region || "",
     }));
   }
-  if (has("imaging")) out.imaging = imaging.map(toSharedImaging).filter(Boolean);
+  if (has("imaging")) out.imaging = imaging.map((img) => toSharedImaging(img, { shareId })).filter(Boolean);
   if (has("vitals")) out.vitals = vitals.map((v) => pick(v, ["recorded_at", "pulse", "blood_pressure", "spo2", "temperature", "weight", "height", "bmi"]));
   if (has("labs")) out.labs = labs.map((l) => pick(l, ["category", "status", "ordered_at", "resulted_at", "results"]));
   if (has("prescriptions")) out.prescriptions = prescriptions.map((p) => pick(p, ["recorded_at", "doctor_name", "diagnosis", "drugs", "status", "note"]));
@@ -208,8 +352,11 @@ export const resolveShareItems = async (patientId, sections, input) => {
 
   const listKeys = keys.filter((k) => k !== "safety");
   if (listKeys.length) {
-    const user = await patientOf(patientId);
-    const q = sectionQueries(patientId, user.profile?.medicalId || null, user.hospitalId || null);
+    const [user, imagingScope] = await Promise.all([
+      patientOf(patientId),
+      listKeys.includes("imaging") ? loadImagingScopeForShare(patientId) : Promise.resolve(null),
+    ]);
+    const q = sectionQueries(patientId, user.profile?.medicalId || null, user.hospitalId || null, null, imagingScope);
     await Promise.all(listKeys.map(async (key) => {
       const found = await Promise.all(q[key](chosen[key]).map((query) => query.select("_id").setOptions(BYPASS).lean()));
       if (found.flat().length !== chosen[key].length) throw invalidItems();
@@ -232,8 +379,11 @@ const entry = (section, doc, { title, sub = "", date = null, source = "hospital"
  * Mỗi nhóm lấy tối đa CATALOG_LIMIT mục mới nhất; nhóm bị cắt nằm trong `truncated`.
  */
 export const buildShareCatalog = async (patientId) => {
-  const user = await patientOf(patientId);
-  const q = sectionQueries(patientId, user.profile?.medicalId || null, user.hospitalId || null);
+  const [user, imagingScope] = await Promise.all([
+    patientOf(patientId),
+    loadImagingScopeForShare(patientId),
+  ]);
+  const q = sectionQueries(patientId, user.profile?.medicalId || null, user.hospitalId || null, null, imagingScope);
   const load = (s, prepare = (query) => query) => Promise.all(q[s]().map((query) => prepare(query).select(CATALOG_FIELDS[s]).limit(CATALOG_LIMIT + 1).setOptions(BYPASS).lean()));
   const [profile, [visits = []], [vitals = []], [labs = []], [prescriptions = []], [discharges = [], transfers = []], [imaging = []], [emr = []], documents] = await Promise.all([
     PatientProfile.findOne({ userId: patientId }).setOptions(BYPASS).lean(),

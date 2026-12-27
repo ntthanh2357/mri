@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 /**
  * Yêu cầu xin bản sao bệnh án: bệnh nhân gửi tới bệnh viện đang gắn với tài khoản, lễ tân / quản lý bệnh viện duyệt hoặc từ chối.
@@ -7,7 +7,7 @@ import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
  */
 const recordCopyRequestSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: "Hospital", required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: "Hospital", required: false, default: null, index: true },
     patientId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     patientName: { type: String, default: "" }, // tên lúc gửi: lễ tân duyệt và PDF in đúng tên này (đổi tên sau đó không có tác dụng)
     sections: { type: [String], required: true },
@@ -25,7 +25,7 @@ const recordCopyRequestSchema = new Schema(
   { timestamps: true },
 );
 
-recordCopyRequestSchema.plugin(tenancyPlugin);
+recordCopyRequestSchema.plugin(patientIsolationPlugin);
 
 export const RecordCopyRequest = model("RecordCopyRequest", recordCopyRequestSchema, "record_copy_requests");
 export default RecordCopyRequest;

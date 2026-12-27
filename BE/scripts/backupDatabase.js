@@ -17,7 +17,11 @@ export const backupDatabase = async () => {
   if (!encryptionKey) throw new Error("FILE_ENCRYPTION_KEY is required; refusing to create a backup with a default key.");
 
   try {
-    await connectLocalTestMongo(mongoose, mongoUri);
+    if (process.env.ALLOW_PRODUCTION_BACKUP === "true") {
+      await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10000 });
+    } else {
+      await connectLocalTestMongo(mongoose, mongoUri);
+    }
     const db = mongoose.connection.db;
     const artifacts = await createDatabaseBackupArtifacts(db, encryptionKey);
     const backupRoot = process.env.STORAGE_BACKUP_DIR

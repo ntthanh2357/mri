@@ -15,12 +15,39 @@ import { hasFreshStepUp } from "../../services/stepUp.service.js";
 import { buildServiceItems, hasVitals } from "./servicePricing.util.js";
 import { resolvePatientNotificationEmail, sendRefundEmail } from "../../services/email.service.js";
 import { autoApplyBhytIfEligible, reconcileBhytAfterTotalChange } from "./bhytApply.service.js";
-import { syncPrescriptionDrugs, dispenseAndCloseVisit, finalizeReceivedPayment } from "./prescriptionBilling.service.js";
+import { syncPrescriptionDrugs, dispenseAndCloseVisit, finalizeReceivedPayment, syncVisitAfterPayment } from "./prescriptionBilling.service.js";
+import { publishQueueEvent } from "../../services/queueEvents.service.js";
 import { BhytInfo } from "./models/bhytInfo.model.js";
 import { releasePayOSLink, getPayOSLink, allOrderCodes, setLinkStatus, inFlightMessage, markInvoicePaidByPayOS, MONEY_IN_FLIGHT, PAYOS_LINK_TTL_MINUTES } from "./payosLink.util.js";
 
 import { createNotificationInternal } from "../../controllers/notification.controller.js";
 import { tenantStorage } from "../../middlewares/tenant.middleware.js";
+
+const UNDERPAID_PAYOS_MSG =
+  "Mã VietQR trước đã nhận một phần tiền (chuyển sang 'Thanh toán một phần'). Vui lòng kiểm tra số tiền còn thiếu và thao tác lại.";
+
+const isOrderCodeAlreadyCredited = (invoice) =>
+  Boolean(invoice?.orderCode)
+  && Array.isArray(invoice.creditedOrderCodes)
+  && invoice.creditedOrderCodes.map(Number).includes(Number(invoice.orderCode));
+
+const respondPaidOrUnderpaidPayos = async (res, invoice, source, amountPaid, alreadyPaidMessage) => {
+  const payRes = await markInvoicePaidByPayOS(invoice, source, invoice.orderCode, amountPaid);
+  if (payRes === "underpaid" || (!payRes && invoice.status === "thanh toán một phần")) {
+    if (!payRes && invoice.orderCode) {
+      await Invoice.updateOne({ _id: invoice._id }, { $unset: { orderCode: 1 } }).catch(() => {});
+      invoice.orderCode = undefined;
+    }
+    return res.status(409).json({
+      code: "PAYOS_UNDERPAID",
+      underpaid: true,
+      alreadyPaid: false,
+      message: UNDERPAID_PAYOS_MSG,
+      invoice,
+    });
+  }
+  return res.status(409).json({ message: alreadyPaidMessage, alreadyPaid: true });
+};
 
 /**
  * Hàm trừ kho dùng chung cho toàn bộ các luồng thanh toán (payInvoice, createAndPayInvoice, handlePayOSWebhook)
@@ -113,6 +140,22 @@ export const deductStockForInvoice = async ({ invoice, session = null, performed
   return { success: true, deductedItems };
 };
 
+const totalOwedOf = (inv) => Math.max(0, Math.round(inv.patientPayAmount ?? ((inv.totalAmount || 0) - (inv.bhytInfo?.bhytAmount || 0))));
+const remainingOwedOf = (inv) => Math.max(0, totalOwedOf(inv) - Math.round(Number(inv.paidAmount) || 0));
+
+const revertAppliedBhytOnAbort = async (inv) => {
+  try {
+    const bhytId = inv?.bhytInfo?.bhytId;
+    const bhytAmt = Math.round(Number(inv?.bhytInfo?.bhytAmount) || 0);
+    if (bhytId && bhytAmt > 0) {
+      await BhytInfo.updateOne(
+        { _id: bhytId, usedThisYear: { $gte: bhytAmt } },
+        { $inc: { usedThisYear: -bhytAmt } }
+      );
+    }
+  } catch (_) { /* best-effort rollback */ }
+};
+
 // @desc    Lễ tân tạo hóa đơn và thanh toán
 // @route   POST /api/v1/invoices/visit/:visitId
 // @access  Private (Receptionist, Admin)
@@ -134,6 +177,9 @@ export const createAndPayInvoice = async (req, res) => {
 };
 
 const createAndPayInvoiceLocked = async (req, res) => {
+  let targetInvoice = null;
+  let createdFresh = false;
+  let bhytAuto = null;
   try {
     const { visitId } = req.params;
     const { paymentMethod } = req.body;
@@ -145,24 +191,40 @@ const createAndPayInvoiceLocked = async (req, res) => {
       return res.status(403).json({ message: "Không có quyền" });
     }
 
-    // [LOGIC-01 FIX] Nếu đã có hóa đơn nháp (do updateStatus tự tạo), cập nhật thay vì từ chối
-    // Chỉ từ chối nếu hóa đơn đã được thanh toán hoặc hoàn tiền
-    const existingInvoice = await Invoice.findOne({ visitId });
-    if (existingInvoice && !['chờ thanh toán', 'hủy'].includes(existingInvoice.status)) {
+    // [LOGIC-01 FIX] Ưu tiên hóa đơn đang chờ / trả một phần mới nhất; chỉ từ chối nếu hóa đơn mới nhất đã tất toán/hoàn trả
+    const existingInvoice =
+      (await Invoice.findOne({ visitId, status: { $in: ["chờ thanh toán", "thanh toán một phần"] } }).sort({ createdAt: -1 })) ||
+      (await Invoice.findOne({ visitId, status: { $ne: "hủy" } }).sort({ createdAt: -1 }));
+    if (existingInvoice && !["chờ thanh toán", "thanh toán một phần"].includes(existingInvoice.status)) {
       return res.status(400).json({ message: "Lượt khám này đã có hóa đơn đã được thanh toán." });
     }
 
-    const hospital = await Hospital.findById(req.user.hospitalId || visit.hospitalId);
-    const examFee = hospital?.pricing?.examFee ?? 50000;
+    const effectiveHospitalId = req.user.hospitalId || visit.hospitalId;
+    const hospital = await Hospital.findById(effectiveHospitalId);
+    const examFee = hospital?.pricing?.examFee ?? 150000;
     const mriFee = hospital?.pricing?.mriFee ?? 1500000;
     const aiFee = hospital?.pricing?.aiFee ?? 200000;
 
-    // Xây dựng items dịch vụ khám lâm sàng và hình ảnh
+    // Xây dựng items dịch vụ khám lâm sàng và hình ảnh (giữ lại các dịch vụ khác như xét nghiệm/giường từ hóa đơn chờ thu nếu có)
+    const preservedItems = existingInvoice && ["chờ thanh toán", "thanh toán một phần"].includes(existingInvoice.status)
+      ? (existingInvoice.items || []).filter((it) => !["exam", "mri", "ai", "drug"].includes(it.type))
+      : [];
     let items = [{ description: "Khám bệnh", amount: examFee, type: "exam" }];
-    if (visit.mriOrder && visit.mriOrder.orderedAt) {
+    if (visit.mriOrder && visit.mriOrder.orderedAt && !visit.mriCancelReason) {
       items.push({ description: "Chụp MRI", amount: mriFee, type: "mri" });
       if (visit.mriOrder.requestAiAnalysis) {
         items.push({ description: "Phân tích AI hỗ trợ sàng lọc", amount: aiFee, type: "ai" });
+      }
+    }
+    items.push(...preservedItems);
+
+    if (existingInvoice && ["chờ thanh toán", "thanh toán một phần"].includes(existingInvoice.status) && existingInvoice.orderCode) {
+      const released = await releasePayOSLink(existingInvoice, "Thu tiền trực tiếp tại quầy");
+      if (released.status === "PAID") {
+        return respondPaidOrUnderpaidPayos(res, existingInvoice, "Check", released.amountPaid, "Hóa đơn này đã được thanh toán qua VietQR trước đó.");
+      }
+      if (MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
+        return res.status(409).json({ code: "PAYOS_IN_FLIGHT", message: inFlightMessage(released.status) });
       }
     }
 
@@ -176,11 +238,12 @@ const createAndPayInvoiceLocked = async (req, res) => {
       isBilled: { $ne: true }
     });
 
-    if (prescription && prescription.drugs && prescription.drugs.length > 0) {
+    const hasPrescriptionDrugs = Boolean(prescription && prescription.drugs && prescription.drugs.length > 0);
+    if (hasPrescriptionDrugs) {
       const escapeDrugName = (str) => (str || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const drugNames = prescription.drugs.map(d => new RegExp(`^${escapeDrugName(d.name)}$`, "i"));
       const dbDrugs = await Drug.find({
-        hospitalId: req.user.hospitalId,
+        hospitalId: effectiveHospitalId,
         name: { $in: drugNames }
       });
 
@@ -210,111 +273,90 @@ const createAndPayInvoiceLocked = async (req, res) => {
           dosage: pDrug.dosage || null
         });
       }
-
-      // Giao dịch ACID: Trừ kho và tạo/cập nhật hóa đơn
-      const totalAmount = items.reduce((sum, item) => sum + item.amount, 0);
-      let mappedMethod = "tiền mặt";
-      if (paymentMethod === "transfer" || paymentMethod === "chuyển khoản") {
-        mappedMethod = "chuyển khoản";
-      }
-
-      let invoice;
-      await executeWithTransaction(async (session) => {
-        const sessOpts = session ? { session } : {};
-
-        if (existingInvoice && existingInvoice.status === "chờ thanh toán") {
-          existingInvoice.items = items;
-          existingInvoice.totalAmount = totalAmount;
-          existingInvoice.status = "đã thanh toán";
-          // ⚠️ Không gán DEDUCTED trước — hàm trừ kho sẽ short-circuit
-          existingInvoice.paymentMethod = mappedMethod;
-          existingInvoice.paidAt = new Date();
-          invoice = existingInvoice;
-        } else {
-          invoice = new Invoice({
-            hospitalId: req.user.hospitalId,
-            patientId: visit.patientId,
-            visitId,
-            items,
-            totalAmount,
-            status: "đã thanh toán",
-            stockDeductionStatus: "PENDING",
-            paymentMethod: mappedMethod,
-            paidAt: new Date()
-          });
-        }
-
-        // Trừ tồn kho bằng hàm dùng chung với balanceAfter chuẩn xác
-        const stockRes = await deductStockForInvoice({
-          invoice,
-          session,
-          performedBy: req.user.id,
-          reason: `Kê đơn viện phí lượt khám ${visit._id}`
-        });
-
-        if (!stockRes.success) {
-          throw new Error(stockRes.error);
-        }
-
-        // Chỉ phong cờ DEDUCTED sau khi trừ kho thành công (hoặc xác nhận đã trừ)
-        invoice.stockDeductionStatus = "DEDUCTED";
-
-        await invoice.save(sessOpts);
-
-        if (prescription) {
-          prescription.isBilled = true;
-          prescription.invoiceId = invoice._id;
-          await prescription.save(sessOpts);
-        }
-
-        visit.invoiceId = invoice._id;
-        visit.status = "đã đóng";
-        await visit.save(sessOpts);
-      });
-
-      return res.status(201).json({ message: "Thanh toán thành công", invoice });
     }
 
-    // Trường hợp không có đơn thuốc (chỉ có phí khám / MRI)
     const totalAmount = items.reduce((sum, item) => sum + item.amount, 0);
-    let mappedMethod = "tiền mặt";
-    if (paymentMethod === "transfer" || paymentMethod === "chuyển khoản") {
+    if (existingInvoice && ["chờ thanh toán", "thanh toán một phần"].includes(existingInvoice.status)) {
+      existingInvoice.items = items;
+      existingInvoice.totalAmount = totalAmount;
+      await existingInvoice.save();
+      targetInvoice = existingInvoice;
+    } else {
+      targetInvoice = new Invoice({
+        hospitalId: effectiveHospitalId,
+        patientId: visit.patientId,
+        visitId,
+        items,
+        totalAmount,
+        status: "chờ thanh toán",
+        stockDeductionStatus: "PENDING",
+        paymentMethod: "",
+      });
+      await targetInvoice.save();
+      createdFresh = true;
+    }
+
+    // Tự động tính / tính lại BHYT theo tổng mới trước khi tất toán & ghi paidAmount (BILL-13)
+    if (["chờ thanh toán", "thanh toán một phần"].includes(targetInvoice.status)) {
+      bhytAuto = await reconcileBhytAfterTotalChange(targetInvoice);
+      if (bhytAuto.code === "PAID_BEFORE_BHYT" || bhytAuto.code === "PAYOS_IN_FLIGHT" || bhytAuto.code === "APPLY_IN_PROGRESS") {
+        return res.status(409).json({ code: bhytAuto.code, message: bhytAuto.reason });
+      }
+      targetInvoice = (await Invoice.findById(targetInvoice._id)) || targetInvoice;
+    }
+
+    const finalOwed = totalOwedOf(targetInvoice);
+    const coveredByBhyt = finalOwed <= 0 && (targetInvoice.bhytInfo?.bhytAmount || 0) > 0;
+    let mappedMethod = coveredByBhyt ? "BHYT chi trả" : "tiền mặt";
+    if (!coveredByBhyt && (paymentMethod === "transfer" || paymentMethod === "chuyển khoản")) {
       mappedMethod = "chuyển khoản";
     }
 
     let invoice;
     await executeWithTransaction(async (session) => {
       const sessOpts = session ? { session } : {};
+      targetInvoice.status = "đã thanh toán";
+      targetInvoice.paymentMethod = mappedMethod;
+      targetInvoice.paidAt = new Date();
+      targetInvoice.paidAmount = finalOwed;
 
-      if (existingInvoice && existingInvoice.status === "chờ thanh toán") {
-        existingInvoice.items = items;
-        existingInvoice.totalAmount = totalAmount;
-        existingInvoice.status = "đã thanh toán";
-        existingInvoice.paymentMethod = mappedMethod;
-        existingInvoice.paidAt = new Date();
-        await existingInvoice.save(sessOpts);
-        invoice = existingInvoice;
-      } else {
-        invoice = new Invoice({
-          hospitalId: req.user.hospitalId,
-          patientId: visit.patientId,
-          visitId,
-          items,
-          totalAmount,
-          status: "đã thanh toán",
-          paymentMethod: mappedMethod,
-          paidAt: new Date()
+      if (hasPrescriptionDrugs) {
+        const stockRes = await deductStockForInvoice({
+          invoice: targetInvoice,
+          session,
+          performedBy: req.user.id,
+          reason: `Kê đơn viện phí lượt khám ${visit._id}`
         });
-        await invoice.save(sessOpts);
+        if (!stockRes.success) {
+          throw new Error(stockRes.error);
+        }
+        targetInvoice.stockDeductionStatus = "DEDUCTED";
       }
 
-      visit.invoiceId = invoice._id;
-      visit.status = "đã đóng";
-      await visit.save(sessOpts);
+      await targetInvoice.save(sessOpts);
+      invoice = targetInvoice;
+
+      if (hasPrescriptionDrugs && prescription) {
+        prescription.isBilled = true;
+        prescription.invoiceId = invoice._id;
+        await prescription.save(sessOpts);
+      }
+
+      await syncVisitAfterPayment(visit, invoice._id, sessOpts);
     });
 
-    res.status(201).json({ message: "Thanh toán thành công", invoice });
+    publishQueueEvent(effectiveHospitalId, { type: "visit.updated" });
+    return res.status(201).json({ message: "Thanh toán thành công", invoice, bhytAuto });
   } catch (error) {
+    if (bhytAuto?.applied && targetInvoice) {
+      await revertAppliedBhytOnAbort(targetInvoice);
+    }
+    if (createdFresh && targetInvoice?._id) {
+      await Invoice.deleteOne({ _id: targetInvoice._id }).catch(() => {});
+    }
+    if (["STOCK_SHORTAGE", "DRUG_NOT_FOUND"].includes(error?.code) || /không đủ tồn kho|không tồn tại trong danh mục/i.test(error?.message || "")) {
+      return res.status(400).json({ code: error.code || "DRUG_SHORTAGE", message: error.message });
+    }
     res.status(500).json({ message: "Lỗi máy chủ", error: error.message });
   }
 };
@@ -373,12 +415,12 @@ export const payInvoice = async (req, res) => {
         message: "Hóa đơn đã nhận tiền nhưng đang kẹt ở trạng thái 'đang xử lý' (lỗi trừ kho) — vui lòng xử lý theo luồng hóa đơn kẹt (nhập kho bù hoặc hoàn tiền), không thu lại.",
       });
     }
-    if (invoice.status !== "chờ thanh toán") {
+    if (!["chờ thanh toán", "thanh toán một phần"].includes(invoice.status)) {
       return res.status(400).json({ message: `Hóa đơn đang ở trạng thái "${invoice.status}" — không thể thu tiền.` });
     }
     // Khóa nguyên tử: chỉ 1 yêu cầu thu tiền được xử lý tại một thời điểm (khóa tự hết sau 60 giây nếu lỗi giữa chừng)
     const lock = await Invoice.updateOne(
-      { _id: invoice._id, status: "chờ thanh toán", $or: [{ payLock: null }, { payLock: { $lt: new Date(Date.now() - 60 * 1000) } }] },
+      { _id: invoice._id, status: { $in: ["chờ thanh toán", "thanh toán một phần"] }, $or: [{ payLock: null }, { payLock: { $lt: new Date(Date.now() - 60 * 1000) } }] },
       { $set: { payLock: new Date() } }
     );
     if (!lock.modifiedCount) {
@@ -387,7 +429,7 @@ export const payInvoice = async (req, res) => {
     lockedId = invoice._id;
 
     // Bệnh nhân có thẻ BHYT hợp lệ mà hóa đơn chưa áp (hoặc áp trên tổng cũ) → tự áp trước khi thu
-    if (invoice.status === "chờ thanh toán" && (["admin", "system_admin"].includes(req.user.role) || String(invoice.hospitalId) === String(req.user.hospitalId))) {
+    if (["chờ thanh toán", "thanh toán một phần"].includes(invoice.status) && (["admin", "system_admin"].includes(req.user.role) || String(invoice.hospitalId) === String(req.user.hospitalId))) {
       const auto = await autoApplyBhytIfEligible(invoice);
       // APPLY_IN_PROGRESS: BHYT đang được áp ở thao tác khác → chưa thu, tránh thu đủ tiền khi phần BHYT sắp trừ
       if (auto.code === "PAID_BEFORE_BHYT" || auto.code === "PAYOS_IN_FLIGHT" || auto.code === "APPLY_IN_PROGRESS") {
@@ -406,49 +448,27 @@ export const payInvoice = async (req, res) => {
 
     // BHYT chi trả 100%: bệnh nhân không phải trả gì → ghi nhận "đã thanh toán" bằng BHYT (không thu tiền mặt / QR)
     // Hóa đơn 0đ nhờ BHYT (kể cả khi lễ tân bấm "thu tiền mặt") → ghi nhận bằng BHYT, không ghi là tiền mặt
-    const owedNow = invoice.patientPayAmount ?? (invoice.totalAmount - (invoice.bhytInfo?.bhytAmount || 0));
+    const owedNow = remainingOwedOf(invoice);
     const coveredByBhyt = paymentMethod === "bhyt" || (owedNow <= 0 && (invoice.bhytInfo?.bhytAmount || 0) > 0);
     if (coveredByBhyt) {
-      const owed = invoice.patientPayAmount ?? (invoice.totalAmount - (invoice.bhytInfo?.bhytAmount || 0));
-      if (!(invoice.bhytInfo?.bhytAmount > 0) || owed > 0) {
+      if (!(invoice.bhytInfo?.bhytAmount > 0) || owedNow > 0) {
         return res.status(400).json({ message: "Chỉ hóa đơn được BHYT chi trả 100% (bệnh nhân trả 0đ) mới được xác nhận thanh toán bằng BHYT." });
       }
-    }
-
-    // Hóa đơn từng tạo mã VietQR: kiểm tra trước khi thu bằng cách khác để không thu trùng
-    if (invoice.status === "chờ thanh toán" && invoice.orderCode) {
-      const current = await getPayOSLink(invoice.orderCode);
-      setLinkStatus(invoice, invoice.orderCode, current.status);
-      if (current.status === "PAID") {
-        await markInvoicePaidByPayOS(invoice, "Check", invoice.orderCode, current.amountPaid);
-        return res.status(409).json({ message: "Hóa đơn này đã được thanh toán qua VietQR trước đó. Hệ thống đã cập nhật trạng thái 'Đã thanh toán' — không thu thêm.", alreadyPaid: true });
-      }
-      if (MONEY_IN_FLIGHT.includes(current.status)) {
-        await invoice.save();
-        return res.status(409).json({ code: "PAYOS_IN_FLIGHT", message: inFlightMessage(current.status) });
-      }
-      // Mã còn chờ (hoặc không kiểm tra được): lễ tân phải hỏi bệnh nhân đã chuyển khoản chưa rồi mới thu
-      if (["PENDING", "UNKNOWN"].includes(current.status) && req.body.confirmNoTransfer !== true && !coveredByBhyt) {
-        const entry = (invoice.payosLinks || []).find((l) => Number(l.orderCode) === Number(invoice.orderCode));
-        const at = entry?.createdAt ? new Date(entry.createdAt).toLocaleTimeString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", hour: "2-digit", minute: "2-digit" }) : "trước đó";
-        return res.status(409).json({
-          code: "PAYOS_LINK_PENDING",
-          message: `Hóa đơn đang có mã VietQR tạo lúc ${at} chờ thanh toán. Hãy hỏi bệnh nhân đã chuyển khoản theo mã này chưa trước khi thu tiền mặt.`,
-        });
-      }
-      await releasePayOSLink(invoice, coveredByBhyt ? "Hóa đơn được BHYT chi trả 100%" : "Đã thu tiền tại quầy");
     }
 
     if (!["admin", "system_admin"].includes(req.user.role) && invoice.hospitalId.toString() !== req.user.hospitalId) {
       return res.status(403).json({ message: "Không có quyền thao tác" });
     }
 
-    // Đồng bộ tiền thuốc theo đơn trước khi thu — số tiền thu phải khớp với số lễ tân đang thấy trên hóa đơn
+    // Đồng bộ tiền thuốc theo đơn trước khi hủy mã QR hoặc thu tiền — số tiền thu phải khớp với số lễ tân đang thấy trên hóa đơn
     const drugSync = await syncPrescriptionDrugs(invoice);
     if (drugSync.shortages.length) {
       return res.status(400).json({ code: "DRUG_SHORTAGE", message: drugSync.shortages.join(" ") });
     }
     if (drugSync.changed) {
+      if (invoice.orderCode) {
+        await releasePayOSLink(invoice, "Đơn thuốc vừa được cộng vào hóa đơn");
+      }
       await invoice.save();
       await reconcileBhytAfterTotalChange(invoice); // tổng mới → tính lại phần BHYT (nếu có thẻ hợp lệ)
       const owedAfter = invoice.patientPayAmount ?? (invoice.totalAmount - (invoice.bhytInfo?.bhytAmount || 0));
@@ -458,6 +478,39 @@ export const payInvoice = async (req, res) => {
       });
     }
 
+    // Hóa đơn từng tạo mã VietQR: kiểm tra trước khi thu bằng cách khác để không thu trùng
+    if (["chờ thanh toán", "thanh toán một phần"].includes(invoice.status) && invoice.orderCode) {
+      if (isOrderCodeAlreadyCredited(invoice)) {
+        invoice.orderCode = undefined;
+      } else {
+        const current = await getPayOSLink(invoice.orderCode);
+        setLinkStatus(invoice, invoice.orderCode, current.status);
+        if (current.status === "PAID") {
+          return respondPaidOrUnderpaidPayos(
+            res,
+            invoice,
+            "Check",
+            current.amountPaid,
+            "Hóa đơn này đã được thanh toán qua VietQR trước đó. Hệ thống đã cập nhật trạng thái 'Đã thanh toán' — không thu thêm."
+          );
+        }
+        if (MONEY_IN_FLIGHT.includes(current.status)) {
+          await invoice.save();
+          return res.status(409).json({ code: "PAYOS_IN_FLIGHT", message: inFlightMessage(current.status) });
+        }
+        // Mã còn chờ (hoặc không kiểm tra được): lễ tân phải hỏi bệnh nhân đã chuyển khoản chưa rồi mới thu
+        if (["PENDING", "UNKNOWN"].includes(current.status) && req.body.confirmNoTransfer !== true && !coveredByBhyt) {
+          const entry = (invoice.payosLinks || []).find((l) => Number(l.orderCode) === Number(invoice.orderCode));
+          const at = entry?.createdAt ? new Date(entry.createdAt).toLocaleTimeString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh", hour: "2-digit", minute: "2-digit" }) : "trước đó";
+          return res.status(409).json({
+            code: "PAYOS_LINK_PENDING",
+            message: `Hóa đơn đang có mã VietQR tạo lúc ${at} chờ thanh toán. Hãy hỏi bệnh nhân đã chuyển khoản theo mã này chưa trước khi thu tiền mặt.`,
+          });
+        }
+        await releasePayOSLink(invoice, coveredByBhyt ? "Hóa đơn được BHYT chi trả 100%" : "Đã thu tiền tại quầy");
+      }
+    }
+
     let mappedMethod = coveredByBhyt ? "BHYT chi trả" : "tiền mặt";
     if (paymentMethod === "transfer" || paymentMethod === "chuyển khoản") {
       mappedMethod = "chuyển khoản";
@@ -465,6 +518,7 @@ export const payInvoice = async (req, res) => {
     invoice.status = "đã thanh toán";
     invoice.paymentMethod = mappedMethod;
     invoice.paidAt = new Date();
+    invoice.paidAmount = totalOwedOf(invoice);
 
     // Trừ kho thuốc theo lô FEFO + đóng lượt khám + lưu hóa đơn trong cùng một giao dịch.
     // Chưa nhận tiền nên thiếu kho → dừng, không thu (lễ tân báo dược sĩ / bác sĩ đổi thuốc)
@@ -473,6 +527,7 @@ export const payInvoice = async (req, res) => {
         await dispenseAndCloseVisit(invoice, { userId: req.user.id, session, reason: `Thanh toán hóa đơn ${invoice._id} (${mappedMethod})` });
         await invoice.save(session ? { session } : {});
       });
+      publishQueueEvent(invoice.hospitalId, { type: "visit.updated" });
     } catch (stockErr) {
       if (["STOCK_SHORTAGE", "DRUG_NOT_FOUND"].includes(stockErr.code)) {
         return res.status(400).json({ code: "DRUG_SHORTAGE", message: stockErr.message });
@@ -487,17 +542,14 @@ export const payInvoice = async (req, res) => {
         const medicalId = patientUser.profile?.medicalId;
         const patientName = patientUser.profile?.name || patientUser.profile?.fullName;
         
-        let query = {};
+        let query = { hospitalId: invoice.hospitalId };
         if (medicalId) {
-          query = { $or: [{ patientId: medicalId }, { patientId: invoice.patientId.toString() }] };
+          query.$or = [{ patientId: medicalId }, { patientId: invoice.patientId.toString() }, { userId: invoice.patientId }];
         } else {
-          query = { patientId: invoice.patientId.toString() };
+          query.$or = [{ patientId: invoice.patientId.toString() }, { userId: invoice.patientId }];
         }
         
         let medicalRecord = await MedicalRecord.findOne(query);
-        if (!medicalRecord && patientName) {
-          medicalRecord = await MedicalRecord.findOne({ patientName });
-        }
 
         if (medicalRecord) {
           const nextVersion = (medicalRecord.currentVersion || 1) + 1;
@@ -562,17 +614,36 @@ export const createPendingInvoice = async (req, res) => {
     const hospital = await Hospital.findById(visit.hospitalId).lean();
     const serviceItems = buildServiceItems(services, hospital?.pricing);
 
-    // Mỗi lượt khám chỉ 1 hóa đơn chờ thu: đã có thì cập nhật phần dịch vụ, giữ nguyên thuốc / giường / MRI do hệ thống thêm
-    const existingPaid = await Invoice.findOne({ visitId: visit._id, status: "đã thanh toán" }).lean();
-    if (existingPaid) {
-      return res.status(409).json({ message: "Lượt khám này đã được thanh toán. Dịch vụ phát sinh thêm cần lập hóa đơn bổ sung ở quầy thu ngân." });
+    // Mỗi lượt khám chỉ 1 hóa đơn đang hoạt động / đã thu: đã có hóa đơn đã thanh toán, đang xử lý, hoặc trả một phần → không tạo hóa đơn thứ 2 làm mồ côi hóa đơn cũ
+    const existingSettledOrPartial = await Invoice.findOne({
+      visitId: visit._id,
+      status: { $in: ["đã thanh toán", "đang xử lý", "thanh toán một phần"] },
+    }).lean();
+    if (existingSettledOrPartial) {
+      const statusMsg = existingSettledOrPartial.status === "đã thanh toán"
+        ? "Lượt khám này đã được thanh toán. Dịch vụ phát sinh thêm cần lập hóa đơn bổ sung ở quầy thu ngân."
+        : `Lượt khám này đang có hóa đơn ở trạng thái "${existingSettledOrPartial.status}". Vui lòng đối soát hoặc thu tiếp phần còn lại ở quầy thu ngân thay vì tạo hóa đơn mới.`;
+      return res.status(409).json({
+        code: "INVOICE_ALREADY_ACTIVE_OR_PAID",
+        message: statusMsg,
+        invoice: existingSettledOrPartial,
+      });
     }
     let invoice = await Invoice.findOne({ visitId: visit._id, status: "chờ thanh toán" });
     if (invoice) {
       // Số tiền sắp thay đổi → mã VietQR cũ (nếu có) không còn đúng
       const link = await releasePayOSLink(invoice, "Hóa đơn được cập nhật dịch vụ");
       if (link.status === "PAID") {
-        return res.status(409).json({ message: "Hóa đơn này đã được thanh toán qua VietQR. Dịch vụ phát sinh thêm cần lập hóa đơn bổ sung ở quầy thu ngân." });
+        return respondPaidOrUnderpaidPayos(
+          res,
+          invoice,
+          "PendingUpdate",
+          link.amountPaid,
+          "Hóa đơn này đã được thanh toán qua VietQR. Dịch vụ phát sinh thêm cần lập hóa đơn bổ sung ở quầy thu ngân."
+        );
+      }
+      if (MONEY_IN_FLIGHT.includes(link.status) || link.status === "UNKNOWN") {
+        return res.status(409).json({ code: "PAYOS_IN_FLIGHT", message: inFlightMessage(link.status) });
       }
       const kept = invoice.items.filter((it) => ["drug", "bed"].includes(it.type)
         || (["mri", "ai"].includes(it.type) && !serviceItems.some((s) => s.type === it.type)));
@@ -599,10 +670,6 @@ export const createPendingInvoice = async (req, res) => {
       await visit.save();
     }
 
-    const populated = await Invoice.findById(invoice._id)
-      .populate('patientId', 'email profile')
-      .populate('visitId', 'reason status');
-
     // Bệnh nhân có BHYT hợp lệ → tự áp ngay để quầy thu ngân & mã VietQR dùng đúng số tiền sau BHYT
     const bhytAuto = await reconcileBhytAfterTotalChange(invoice);
     const finalInvoice = await Invoice.findById(invoice._id).populate('patientId', 'email profile').populate('visitId', 'reason status');
@@ -617,6 +684,8 @@ export const createPendingInvoice = async (req, res) => {
 // @route   POST /api/v1/invoices/visit/:visitId/payos
 // @access  Private
 export const createPayOSPayment = async (req, res) => {
+  let lock = null;
+  let lockKey = null;
   try {
     const { visitId } = req.params; // Có thể là invoiceId hoặc visitId
 
@@ -624,27 +693,46 @@ export const createPayOSPayment = async (req, res) => {
     const isValidObjectId = /^[0-9a-fA-F]{24}$/.test(visitId);
 
     if (isValidObjectId) {
-      // 1. Tìm theo invoiceId trước
-      invoice = await Invoice.findOne({ _id: visitId, status: "chờ thanh toán" });
+      // 1. Tìm theo invoiceId trước (hỗ trợ cả hóa đơn trả một phần)
+      invoice = await Invoice.findOne({ _id: visitId, status: { $in: ["chờ thanh toán", "thanh toán một phần"] } });
       // 2. Nếu không thấy, tìm theo visitId
       if (!invoice) {
-        invoice = await Invoice.findOne({ visitId, status: "chờ thanh toán" });
+        invoice = await Invoice.findOne({ visitId, status: { $in: ["chờ thanh toán", "thanh toán một phần"] } });
       }
     }
 
     if (!invoice) return res.status(404).json({ message: "Không tìm thấy hóa đơn ở trạng thái chờ thanh toán" });
+
+    // Kiểm tra quyền (chỉ lễ tân, điều dưỡng, quản trị viện của cơ sở hoặc chính bệnh nhân)
+    const isPatient = invoice.patientId.toString() === req.user.id.toString();
+    const isClinicStaff =
+      ["receptionist", "nurse", "hospital_admin"].includes(req.user?.role) &&
+      req.user.hospitalId &&
+      invoice.hospitalId.toString() === req.user.hospitalId.toString();
+
+    if (!isPatient && !isClinicStaff) {
+      return res.status(403).json({ message: "Bạn không có quyền thanh toán cho hóa đơn này" });
+    }
+
+    // Khóa phân tán chống tạo song song nhiều link VietQR cho cùng 1 hóa đơn (BILL-08)
+    lockKey = `payos_create_${String(invoice._id)}`;
+    lock = await acquireDistributedLock(lockKey, { ttlSeconds: 30 });
+    if (!lock.acquired) {
+      return res.status(409).json({
+        code: "PAYOS_CREATE_IN_PROGRESS",
+        message: "Đang tạo mã VietQR cho hóa đơn này ở một yêu cầu khác. Vui lòng đợi vài giây rồi thử lại.",
+      });
+    }
 
     // UC-REC-08: báo rõ khi máy chủ chưa cấu hình cổng PayOS
     if (!process.env.PAYOS_CLIENT_ID || !process.env.PAYOS_API_KEY || !process.env.PAYOS_CHECKSUM_KEY) {
       return res.status(503).json({ message: "Cổng thanh toán PayOS chưa được cấu hình trên máy chủ (thiếu PAYOS_CLIENT_ID / PAYOS_API_KEY / PAYOS_CHECKSUM_KEY). Vui lòng thu tiền mặt hoặc liên hệ quản trị." });
     }
 
-    // Kiểm tra quyền (phải là lễ tân, admin, điều dưỡng hoặc chính bệnh nhân)
-    const isPatient = invoice.patientId.toString() === req.user.id.toString();
-    const isClinicStaff = req.user.hospitalId && invoice.hospitalId.toString() === req.user.hospitalId.toString();
-
-    if (!isPatient && !isClinicStaff) {
-      return res.status(403).json({ message: "Bạn không có quyền thanh toán cho hóa đơn này" });
+    // Đọc lại hóa đơn bên trong khóa
+    invoice = await Invoice.findById(invoice._id);
+    if (!invoice || !["chờ thanh toán", "thanh toán một phần"].includes(invoice.status)) {
+      return res.status(404).json({ message: "Không tìm thấy hóa đơn ở trạng thái chờ thanh toán" });
     }
 
     // Cộng tiền thuốc theo đơn (nếu có) trước khi tính số tiền in lên mã QR
@@ -655,15 +743,21 @@ export const createPayOSPayment = async (req, res) => {
     if (drugSync.changed) await invoice.save();
 
     // Tự áp BHYT (nếu có thẻ hợp lệ) trước khi tính số tiền in lên mã QR
-    const bhytAuto = await reconcileBhytAfterTotalChange(invoice);
-    if (bhytAuto.code === "PAID_BEFORE_BHYT" || bhytAuto.code === "PAYOS_IN_FLIGHT") {
-      return res.status(409).json({ code: bhytAuto.code, message: bhytAuto.reason });
+    if (["chờ thanh toán", "thanh toán một phần"].includes(invoice.status)) {
+      const bhytAuto = await reconcileBhytAfterTotalChange(invoice);
+      if (bhytAuto.code === "PAID_BEFORE_BHYT" || bhytAuto.code === "PAYOS_IN_FLIGHT" || bhytAuto.code === "APPLY_IN_PROGRESS") {
+        return res.status(409).json({ code: bhytAuto.code, message: bhytAuto.reason });
+      }
     }
 
-    // UC-REC-06: chỉ thu phần bệnh nhân phải trả sau khi đã khấu trừ BHYT
-    const amountDue = Math.round(invoice.patientPayAmount ?? (invoice.totalAmount - (invoice.bhytInfo?.bhytAmount || 0)));
+    // UC-REC-06 + BILL-15: chỉ thu phần còn lại bệnh nhân phải trả sau BHYT & đã trả trước đó
+    const amountDue = remainingOwedOf(invoice);
     if (amountDue <= 0) {
       return res.status(400).json({ message: "Hóa đơn này bệnh nhân không phải trả tiền (BHYT chi trả 100%). Bấm 'Xác nhận BHYT chi trả' thay vì tạo mã VietQR." });
+    }
+
+    if (invoice.orderCode && isOrderCodeAlreadyCredited(invoice)) {
+      invoice.orderCode = undefined;
     }
 
     // Mã cũ của hóa đơn: đã trả / đang xử lý → dừng; còn hạn & đúng số tiền → DÙNG LẠI (không tạo mã thứ 2)
@@ -671,8 +765,13 @@ export const createPayOSPayment = async (req, res) => {
       const old = await getPayOSLink(invoice.orderCode);
       setLinkStatus(invoice, invoice.orderCode, old.status);
       if (old.status === "PAID") {
-        await markInvoicePaidByPayOS(invoice, "Check", invoice.orderCode, old.amountPaid);
-        return res.status(409).json({ message: "Hóa đơn này đã được thanh toán qua VietQR trước đó. Hệ thống đã cập nhật trạng thái 'Đã thanh toán'.", alreadyPaid: true });
+        return respondPaidOrUnderpaidPayos(
+          res,
+          invoice,
+          "Check",
+          old.amountPaid,
+          "Hóa đơn này đã được thanh toán qua VietQR trước đó. Hệ thống đã cập nhật trạng thái 'Đã thanh toán'."
+        );
       }
       if (MONEY_IN_FLIGHT.includes(old.status) || old.status === "UNKNOWN") {
         await invoice.save();
@@ -696,8 +795,13 @@ export const createPayOSPayment = async (req, res) => {
       // Hết hạn / sai số tiền / không còn chuỗi QR → hủy mã cũ (nếu còn chờ) rồi tạo mã mới
       const released = await releasePayOSLink(invoice, "Tạo mã VietQR mới thay thế");
       if (released.status === "PAID") {
-        await markInvoicePaidByPayOS(invoice, "Check");
-        return res.status(409).json({ message: "Hóa đơn này đã được thanh toán qua VietQR trước đó. Hệ thống đã cập nhật trạng thái 'Đã thanh toán'.", alreadyPaid: true });
+        return respondPaidOrUnderpaidPayos(
+          res,
+          invoice,
+          "Check",
+          released.amountPaid,
+          "Hóa đơn này đã được thanh toán qua VietQR trước đó. Hệ thống đã cập nhật trạng thái 'Đã thanh toán'."
+        );
       }
       if (MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
         await invoice.save();
@@ -716,18 +820,21 @@ export const createPayOSPayment = async (req, res) => {
     const cancelUrl = `${protocol}://${hostname}/api/v1/invoices/payment/cancel?invoiceId=${invoice._id}`;
 
     const hasBhyt = (invoice.bhytInfo?.bhytAmount || 0) > 0;
+    const isPartialPaid = (Number(invoice.paidAmount) || 0) > 0;
     const expiresAt = new Date(Date.now() + PAYOS_LINK_TTL_MINUTES * 60 * 1000);
     const paymentBody = {
       orderCode,
       amount: amountDue,
       description: `Thanh toan HD ${orderCode}`,
-      items: hasBhyt
-        ? [{ name: "Vien phi dong chi tra sau BHYT", quantity: 1, price: amountDue }]
-        : invoice.items.map(item => ({
-            name: item.description,
-            quantity: 1,
-            price: item.amount
-          })),
+      items: isPartialPaid
+        ? [{ name: "Phan vien phi con lai", quantity: 1, price: amountDue }]
+        : hasBhyt
+          ? [{ name: "Vien phi dong chi tra sau BHYT", quantity: 1, price: amountDue }]
+          : invoice.items.map(item => ({
+              name: item.description,
+              quantity: 1,
+              price: item.amount
+            })),
       returnUrl,
       cancelUrl,
       // Mã hết hiệu lực sau PAYOS_LINK_TTL_MINUTES (15) phút để không treo "chờ thanh toán" trên PayOS
@@ -736,9 +843,8 @@ export const createPayOSPayment = async (req, res) => {
 
     const paymentLinkData = await payos.paymentRequests.create(paymentBody);
 
-    // Lưu mã hiện tại + lịch sử mã (không ghi đè mất mã cũ)
-    invoice.orderCode = orderCode;
-    invoice.payosLinks = [...(invoice.payosLinks || []), {
+    // Cập nhật nguyên tử mã hiện tại + $push lịch sử payosLinks
+    const newLinkEntry = {
       orderCode,
       amount: amountDue,
       qrCode: paymentLinkData.qrCode || "",
@@ -746,8 +852,13 @@ export const createPayOSPayment = async (req, res) => {
       expiresAt,
       status: "PENDING",
       createdAt: new Date(),
-    }];
-    await invoice.save();
+    };
+    const updatedInvoice = await Invoice.findOneAndUpdate(
+      { _id: invoice._id, status: { $in: ["chờ thanh toán", "thanh toán một phần"] } },
+      { $set: { orderCode }, $push: { payosLinks: newLinkEntry } },
+      { new: true }
+    );
+    invoice = updatedInvoice || invoice;
 
     res.status(200).json({
       message: "Tạo link thanh toán thành công",
@@ -760,6 +871,10 @@ export const createPayOSPayment = async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ message: "Lỗi tạo link thanh toán PayOS", error: error.message });
+  } finally {
+    if (lock?.acquired && lockKey) {
+      await releaseDistributedLock(lockKey, lock.holder).catch(() => {});
+    }
   }
 };
 
@@ -772,9 +887,6 @@ export const checkPayOSPayment = async (req, res) => {
   try {
     const invoice = await Invoice.findById(req.params.id);
     if (!invoice) return res.status(404).json({ message: "Không tìm thấy hóa đơn" });
-    if (!["admin", "system_admin"].includes(req.user.role) && invoice.hospitalId && invoice.hospitalId.toString() !== req.user.hospitalId) {
-      return res.status(403).json({ message: "Không có quyền thao tác" });
-    }
     if (!["admin", "system_admin"].includes(req.user.role) && String(invoice.hospitalId) !== String(req.user.hospitalId)) {
       return res.status(403).json({ message: "Không có quyền thao tác" });
     }
@@ -783,19 +895,30 @@ export const checkPayOSPayment = async (req, res) => {
 
     // Dò cả mã cũ: tiền về muộn cho mã đã thay thế vẫn được ghi nhận (hoặc gắn cờ thu trùng)
     let currentStatus = null;
+    let sawPaid = false;
+    let sawUnderpaid = false;
     for (const code of codes) {
       const link = await getPayOSLink(code);
       if (Number(code) === Number(invoice.orderCode)) currentStatus = link.status;
-      if (link.status === "PAID") await markInvoicePaidByPayOS(invoice, "Check", code, link.amountPaid);
-      else setLinkStatus(invoice, code, link.status);
+      if (link.status === "PAID") {
+        sawPaid = true;
+        const payRes = await markInvoicePaidByPayOS(invoice, "Check", code, link.amountPaid);
+        if (payRes === "underpaid") sawUnderpaid = true;
+      } else {
+        setLinkStatus(invoice, code, link.status);
+      }
     }
-    await invoice.save();
+    if (!sawPaid && invoice.isModified()) {
+      await invoice.save();
+    }
+    const latestInvoice = sawPaid ? ((await Invoice.findById(invoice._id)) || invoice) : invoice;
     return res.status(200).json({
-      status: invoice.status,
-      paid: ["đã thanh toán", "đang xử lý"].includes(invoice.status),
+      status: latestInvoice.status,
+      paid: ["đã thanh toán", "đang xử lý"].includes(latestInvoice.status),
+      underpaid: sawUnderpaid || latestInvoice.status === "thanh toán một phần",
       payosStatus: currentStatus,
-      duplicate: invoice.duplicatePayment?.flagged ? invoice.duplicatePayment : null,
-      invoice,
+      duplicate: latestInvoice.duplicatePayment?.flagged ? latestInvoice.duplicatePayment : null,
+      invoice: latestInvoice,
     });
   } catch (error) {
     return res.status(502).json({ message: "Không kiểm tra được trạng thái thanh toán từ PayOS", error: error.message });
@@ -824,7 +947,7 @@ export const handlePayOSWebhook = async (req, res) => {
 
     // Tìm theo mã hiện tại hoặc mã cũ trong lịch sử (tiền về muộn cho mã đã thay thế).
     // Webhook từ PayOS không có ngữ cảnh bệnh viện → bỏ qua plugin tenancy (an toàn vì chữ ký đã được xác thực ở trên)
-    const invoice = await Invoice.findOne({ $or: [{ orderCode }, { "payosLinks.orderCode": orderCode }] }).setOptions({ bypassTenancy: true });
+    const invoice = await Invoice.findOne({ $or: [{ orderCode }, { "payosLinks.orderCode": orderCode }] });
     if (!invoice) {
       console.warn(`[PayOS Webhook] Không tìm thấy hóa đơn cho mã ${orderCode}.`);
       return res.status(200).json({ success: true, message: "Không có hóa đơn khớp mã giao dịch." });
@@ -841,6 +964,7 @@ export const handlePayOSWebhook = async (req, res) => {
       false: "Hóa đơn đã được xử lý thanh toán trước đó (idempotent).",
       duplicate: "Hóa đơn đã thanh toán trước đó — gắn cờ THU TRÙNG.",
       flagged: "Đã ghi nhận thanh toán nhưng chưa xuất được kho — hóa đơn chuyển 'đang xử lý'.",
+      underpaid: "Đã ghi nhận thanh toán một phần qua VietQR — cần thu thêm phần chênh lệch.",
     };
     return res.status(200).json({ success: true, message: messages[String(result)] || "Đã xử lý." });
   } catch (error) {
@@ -854,11 +978,11 @@ export const handlePayOSWebhook = async (req, res) => {
 // @access  Private (Pharmacist, Hospital Admin, Admin, Receptionist)
 export const getStuckProcessingInvoices = async (req, res) => {
   try {
-    const hospitalId = req.user.hospitalId;
-    const filter = { status: "đang xử lý" };
-    if (hospitalId && !["admin", "system_admin"].includes(req.user.role)) {
-      filter.hospitalId = hospitalId;
+    const hospitalId = req.user?.hospitalId;
+    if (!hospitalId) {
+      return res.status(403).json({ message: "Tài khoản không gắn với bệnh viện cụ thể." });
     }
+    const filter = { status: "đang xử lý", hospitalId };
 
     const invoices = await Invoice.find(filter)
       .populate("patientId", "profile email")
@@ -912,7 +1036,7 @@ export const resolveProcessingInvoice = async (req, res) => {
 
       try {
         await recordAuditLog({
-          action: AUDIT_ACTIONS.STOCK_ADJUSTED,
+          action: AUDIT_ACTIONS.DRUG_STOCK_ADJUSTED || AUDIT_ACTIONS.STOCK_RESTOCKED,
           entity: "Invoice",
           entityId: invoice._id,
           performedBy: req.user.id,
@@ -1069,7 +1193,7 @@ export const paymentSuccess = async (req, res) => {
             </div>
             <h1>Thanh toán thành công</h1>
             <p>Giao dịch của bạn đã được xử lý an toàn thông qua PayOS. Hồ sơ bệnh án và lịch chụp MRI đã sẵn sàng để tiếp tục.</p>
-            <button class="btn" onclick="window.location.href='http://localhost:8081'">Quay lại ứng dụng</button>
+            <button class="btn" onclick="window.location.href='${process.env.FRONTEND_URL || "http://localhost:8081"}'">Quay lại ứng dụng</button>
         </div>
     </body>
     </html>
@@ -1184,7 +1308,7 @@ export const paymentCancel = async (req, res) => {
             </div>
             <h1>Giao dịch bị hủy</h1>
             <p>Yêu cầu thanh toán của bạn đã bị hủy. Vui lòng thử lại nếu bạn muốn hoàn thành thanh toán dịch vụ.</p>
-            <button class="btn" onclick="window.location.href='http://localhost:8081'">Quay lại ứng dụng</button>
+            <button class="btn" onclick="window.location.href='${process.env.FRONTEND_URL || "http://localhost:8081"}'">Quay lại ứng dụng</button>
         </div>
     </body>
     </html>
@@ -1205,16 +1329,29 @@ const REFUND_ROLES = ["receptionist", "hospital_admin"];
 
 // Ngưỡng luôn tính từ hóa đơn ở máy chủ, không bao giờ lấy từ số tiền client gửi lên.
 const refundThresholdAmount = (invoice) =>
-  Math.max(Number(invoice.totalAmount || 0), Number(invoice.patientPayAmount || 0));
+  invoice.status === "thanh toán một phần"
+    ? Math.max(0, Number(invoice.paidAmount || 0))
+    : Math.max(Number(invoice.totalAmount || 0), Number(invoice.patientPayAmount || 0));
+
+const refundablePatientAmount = (invoice) => {
+  const basePatientPay =
+    invoice.status === "thanh toán một phần"
+      ? Math.max(0, Number(invoice.paidAmount || 0))
+      : invoice.patientPayAmount !== undefined && invoice.patientPayAmount !== null
+        ? Number(invoice.patientPayAmount)
+        : Math.max(0, Number(invoice.totalAmount || 0) - Number(invoice.bhytInfo?.bhytAmount || 0));
+  return Math.max(0, Math.round(basePatientPay - Number(invoice.refundAmount || 0)));
+};
 
 const isSameHospital = (invoice, user) => String(invoice.hospitalId) === String(user.hospitalId);
 
 // Mở yêu cầu hoàn tiền chờ người thứ hai. Trả null nếu đã có yêu cầu đang chờ: yêu cầu mới
 // không được ghi đè, nếu không maker gốc có thể tự duyệt sau khi người khác lập lại yêu cầu.
 // fromStatuses: hóa đơn "đang xử lý" (đã thu tiền, kẹt trừ kho) chỉ vào đây qua resolveProcessingInvoice → cancel_refund.
-const openRefundRequest = async (invoice, user, { refundReason, itemsToRefund }, fromStatuses = ["đã thanh toán"]) => {
-  const amount = refundThresholdAmount(invoice);
-  const requiredRole = amount >= REFUND_ADMIN_APPROVAL_THRESHOLD ? "hospital_admin" : "receptionist";
+const openRefundRequest = async (invoice, user, { refundReason, itemsToRefund }, fromStatuses = ["đã thanh toán", "thanh toán một phần"]) => {
+  const thresholdAmount = refundThresholdAmount(invoice);
+  const amount = refundablePatientAmount(invoice);
+  const requiredRole = thresholdAmount >= REFUND_ADMIN_APPROVAL_THRESHOLD ? "hospital_admin" : "receptionist";
   const requestedReason = String(refundReason || "Theo yêu cầu khách hàng").trim();
   const opened = await Invoice.findOneAndUpdate(
     {
@@ -1236,7 +1373,7 @@ const openRefundRequest = async (invoice, user, { refundReason, itemsToRefund },
           approvalStatus: "pending_second_approval",
         },
         largeRefundReview: {
-          required: amount >= LARGE_REFUND_REVIEW_THRESHOLD,
+          required: thresholdAmount >= LARGE_REFUND_REVIEW_THRESHOLD,
           reviewedBy: null,
           reviewedByName: "",
           reviewedAt: null,
@@ -1285,12 +1422,13 @@ export const refundInvoice = async (req, res) => {
     if (invoice.status === "hoàn trả" || invoice.status === "hủy") {
       return res.status(400).json({ message: `Hóa đơn này đã ở trạng thái '${invoice.status}'.` });
     }
-    // Chỉ hóa đơn ĐÃ thu tiền mới có tiền để hoàn:
+    // Chỉ hóa đơn ĐÃ thu tiền (đủ hoặc tạm ứng thanh toán một phần > 0) mới có tiền để hoàn:
     // - Hóa đơn "chờ thanh toán": hoàn sẽ ghi sổ cho tiền chưa từng thu.
     // - Hóa đơn "đang xử lý" (kẹt trừ kho VietQR/PayOS) đi luồng resolveProcessingInvoice.
-    if (invoice.status !== "đã thanh toán") {
+    const canRefundPartialPaid = invoice.status === "thanh toán một phần" && Number(invoice.paidAmount || 0) > 0;
+    if (invoice.status !== "đã thanh toán" && !canRefundPartialPaid) {
       return res.status(400).json({
-        message: `Không thể hoàn tiền: hóa đơn đang ở trạng thái '${invoice.status}'. Chỉ hóa đơn ĐÃ thanh toán mới được hoàn tiền; hóa đơn chưa thu tiền vui lòng bỏ qua hoặc xử lý theo luồng hủy.`,
+        message: `Không thể hoàn tiền: hóa đơn đang ở trạng thái '${invoice.status}'. Chỉ hóa đơn ĐÃ thanh toán hoặc đã tạm ứng (thanh toán một phần > 0đ) mới được hoàn tiền.`,
       });
     }
 
@@ -1311,7 +1449,7 @@ export const refundInvoice = async (req, res) => {
     const claimed = await Invoice.findOneAndUpdate(
       {
         _id: invoice._id,
-        status: "đã thanh toán",
+        status: { $in: ["đã thanh toán", "thanh toán một phần"] },
         "refundApproval.approvalStatus": { $nin: ["pending_second_approval", "approved"] },
       },
       { $set: { "refundApproval.approvalStatus": "approved" } },
@@ -1326,6 +1464,9 @@ export const refundInvoice = async (req, res) => {
         { _id: invoice._id, "refundApproval.approvalStatus": "approved" },
         { $set: { "refundApproval.approvalStatus": previousApprovalStatus } }
       );
+      if (refundErr?.statusCode === 400) {
+        return res.status(400).json({ success: false, message: refundErr.message });
+      }
       throw refundErr;
     }
   } catch (error) {
@@ -1342,28 +1483,53 @@ const performRefund = async (req, res, invoice, { refundReason, itemsToRefund })
     let refundedAmount = 0;
     let grossRefundedNow = 0; // tổng giá trị (chưa tách BHYT) các dòng hoàn trong lần này
     // Chỉ hoàn phần bệnh nhân đã thực trả: phần BHYT chi trả không phải tiền của bệnh nhân (BHXH không thanh toán dịch vụ đã hủy)
+    const isPartialPaymentStatus = invoice.status === "thanh toán một phần";
+    if (isPartialPaymentStatus && isPartial) {
+      const err = new Error("Hóa đơn thanh toán một phần chỉ hỗ trợ hoàn toàn bộ số tiền đã tạm ứng.");
+      err.statusCode = 400;
+      throw err;
+    }
     const totalForShare = invoice.totalAmount || 0;
-    const patientPaid = invoice.patientPayAmount ?? (totalForShare - (invoice.bhytInfo?.bhytAmount || 0));
+    const patientPaid = isPartialPaymentStatus
+      ? Math.max(0, Number(invoice.paidAmount || 0))
+      : (invoice.patientPayAmount ?? (totalForShare - (invoice.bhytInfo?.bhytAmount || 0)));
     const patientShare = totalForShare > 0 ? Math.max(0, Math.min(1, patientPaid / totalForShare)) : 1;
 
     if (isPartial) {
-      invoice.items.forEach((item, index) => {
-        const matchRefund = itemsToRefund.find(r => 
-          (r.itemIndex !== undefined && r.itemIndex === index) ||
+      let matchedItemsCount = 0;
+      for (let index = 0; index < invoice.items.length; index++) {
+        const item = invoice.items[index];
+        const matchRefund = itemsToRefund.find(r =>
+          (r.itemIndex !== undefined && Number(r.itemIndex) === index) ||
           (r.drugId && item.drugId && r.drugId.toString() === item.drugId.toString()) ||
-          (r.description && item.description.includes(r.description))
+          (r.description && item.description === r.description)
         );
         if (matchRefund && !item.isRefunded) {
+          const maxQty = Math.max(1, Number(item.quantity || 1));
+          const reqQty = matchRefund.quantity !== undefined && matchRefund.quantity !== null
+            ? Number(matchRefund.quantity)
+            : maxQty;
+          if (!Number.isInteger(reqQty) || reqQty < 1 || reqQty > maxQty) {
+            const err = new Error(`Số lượng hoàn cho dòng '${item.description}' không hợp lệ (phải là số nguyên từ 1 đến ${maxQty}).`);
+            err.statusCode = 400;
+            throw err;
+          }
+          matchedItemsCount++;
           item.isRefunded = true;
-          item.refundedQuantity = matchRefund.quantity || item.quantity;
-          const itemRefundPrice = (item.amount / (item.quantity || 1)) * item.refundedQuantity;
+          item.refundedQuantity = reqQty;
+          const itemRefundPrice = (item.amount / maxQty) * item.refundedQuantity;
           grossRefundedNow += itemRefundPrice;
           refundedAmount += Math.round(itemRefundPrice * patientShare); // chỉ phần bệnh nhân đồng chi trả của dòng này
           if (item.type === "drug") {
             targetDrugItems.push({ ...item.toObject ? item.toObject() : item, refundQuantity: item.refundedQuantity });
           }
         }
-      });
+      }
+      if (matchedItemsCount === 0) {
+        const err = new Error("Không tìm thấy dòng dịch vụ hợp lệ chưa hoàn tiền để hoàn một phần.");
+        err.statusCode = 400;
+        throw err;
+      }
       invoice.isPartialRefund = true;
       invoice.refundAmount = (invoice.refundAmount || 0) + refundedAmount;
       const allItemsRefunded = invoice.items.every(i => i.isRefunded);
@@ -1428,6 +1594,7 @@ const performRefund = async (req, res, invoice, { refundReason, itemsToRefund })
       } else {
         try {
           const bulkOps = [];
+        const quarantineLedgerTasks = [];
         let quarantinedCount = 0;
         let restockedCount = 0;
 
@@ -1441,24 +1608,32 @@ const performRefund = async (req, res, invoice, { refundReason, itemsToRefund })
               // Thuốc đã xuất vật lý ra khỏi quầy dược cho người bệnh TUYỆT ĐỐI KHÔNG hoàn lại kho cấp phát chính!
               // Tự động chuyển vào Kho Biệt Trữ / Cách Ly (quarantineStock) chờ kiểm định hoặc tiêu hủy.
               quarantinedCount++;
+              const quarantineMove = {
+                type: "return_quarantine",
+                quantity: qty,
+                invoiceId: invoice._id,
+                performedBy: req.user.id,
+                reason: `[Quy chế Dược] Thuốc đã xuất vật lý cho người bệnh - Đưa vào Kho Biệt Trữ kiểm định tiêu hủy: ${refundReason || 'Hoàn tiền trả thuốc'}`,
+                timestamp: new Date(),
+              };
               bulkOps.push({
                 updateOne: {
-                  filter: { _id: item.drugId, hospitalId: invoice.hospitalId },
+                  filter: { _id: item.drugId },
                   update: {
                     $inc: { "quarantineStock.quantity": qty },
                     $set: { "stock.lastUpdated": new Date() },
                     $push: {
                       stockMovements: {
-                        type: "return_quarantine",
-                        quantity: qty,
-                        invoiceId: invoice._id,
-                        performedBy: req.user.id,
-                        reason: `[Quy chế Dược] Thuốc đã xuất vật lý cho người bệnh - Đưa vào Kho Biệt Trữ kiểm định tiêu hủy: ${refundReason || 'Hoàn tiền trả thuốc'}`,
-                        timestamp: new Date()
+                        $each: [quarantineMove],
+                        $slice: -50,
                       }
                     }
                   }
                 }
+              });
+              quarantineLedgerTasks.push({
+                drug: { _id: item.drugId, hospitalId: invoice.hospitalId || null },
+                movement: quarantineMove,
               });
             } else {
               // Thuốc chưa xuất kho vật lý (bệnh nhân hủy thanh toán trước khi quầy dược phát thuốc)
@@ -1502,20 +1677,30 @@ const performRefund = async (req, res, invoice, { refundReason, itemsToRefund })
 
         if (bulkOps.length > 0) {
           await Drug.bulkWrite(bulkOps);
+        }
+        if (quarantineLedgerTasks.length > 0) {
+          const { persistStockMovementsLedger } = await import("../pharmacy/services/batchStock.service.js");
+          await Promise.all(
+            quarantineLedgerTasks.map(({ drug, movement }) => persistStockMovementsLedger(drug, [movement]))
+          );
+        }
+        if (restockedCount > 0 || quarantinedCount > 0 || bulkOps.length > 0) {
           console.log(`[RefundInvoice] Đã xử lý tồn kho (${restockedCount} hoàn kho chính, ${quarantinedCount} đưa vào kho biệt trữ) cho hóa đơn ${invoice._id}`);
-          
           try {
             await recordAuditLog({
               action: quarantinedCount > 0 ? "STOCK_QUARANTINED" : AUDIT_ACTIONS.STOCK_RESTOCKED,
               entity: "Drug",
               entityId: invoice._id,
               performedBy: req.user.id,
-              hospitalId: req.user.hospitalId,
+              hospitalId: req.user.hospitalId || invoice.hospitalId,
               details: `Xử lý hoàn tiền dược phẩm: ${restockedCount} loại thuốc chưa xuất vật lý hoàn kho chính, ${quarantinedCount} loại thuốc đã xuất vật lý đưa vào Kho Biệt Trữ kiểm định tiêu hủy theo quy chế GPP.`
             });
           } catch (stockLogErr) {
             console.warn("[Stock AuditLog Warn]", stockLogErr.message);
           }
+        }
+        if (invoice.status === "hoàn trả" && quarantinedCount === 0) {
+          await Prescription.updateMany({ invoiceId: invoice._id }, { $set: { isBilled: false } }).catch(() => {});
         }
         } catch (stockErr) {
           console.error("⚠️ Lỗi hoàn trả kho thuốc khi refundInvoice:", stockErr);
@@ -1578,8 +1763,8 @@ export const syncInvoiceServices = async (req, res) => {
     if (!["admin", "system_admin"].includes(req.user.role) && invoice.hospitalId.toString() !== String(req.user.hospitalId)) {
       return res.status(403).json({ message: "Không có quyền xử lý hóa đơn của bệnh viện khác." });
     }
-    if (invoice.status !== "chờ thanh toán") {
-      return res.status(400).json({ message: "Chỉ cập nhật được hóa đơn đang chờ thanh toán." });
+    if (!["chờ thanh toán", "thanh toán một phần"].includes(invoice.status)) {
+      return res.status(400).json({ message: "Chỉ cập nhật được hóa đơn đang chờ thanh toán hoặc thanh toán một phần." });
     }
 
     const { HospitalBed } = await import("../hospital/models/hospitalBed.model.js");
@@ -1614,8 +1799,25 @@ export const syncInvoiceServices = async (req, res) => {
       changes.push(`Tiền giường ${bed.bedNumber}: ${days} ngày`);
     }
 
+    const prevTotal = invoice.totalAmount;
+    const nextTotal = items.reduce((sum, it) => sum + (it.amount || 0), 0);
+    if (nextTotal !== prevTotal && invoice.orderCode) {
+      const released = await releasePayOSLink(invoice, "Hóa đơn cập nhật dịch vụ phát sinh");
+      if (released.status === "PAID") {
+        return respondPaidOrUnderpaidPayos(
+          res,
+          invoice,
+          "SyncServices",
+          released.amountPaid,
+          "Mã VietQR của hóa đơn này vừa nhận tiền — không thể sửa dịch vụ trên hóa đơn đã thanh toán."
+        );
+      }
+      if (MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
+        return res.status(409).json({ message: inFlightMessage(released.status) || "Giao dịch VietQR đang xử lý, không thể cập nhật dịch vụ hóa đơn lúc này." });
+      }
+    }
     invoice.items = items;
-    invoice.totalAmount = items.reduce((sum, it) => sum + (it.amount || 0), 0);
+    invoice.totalAmount = nextTotal;
 
     await invoice.save();
 
@@ -1660,7 +1862,7 @@ export const recordBankTransfer = async (req, res) => {
     const entry = { reference, amount, note, recordedBy: req.user.id, recordedAt: new Date() };
 
     // Hóa đơn đã thanh toán / đã hoàn mà sao kê có thêm tiền → bệnh nhân trả trùng, cần hoàn khoản dư
-    if (invoice.status !== "chờ thanh toán") {
+    if (!["chờ thanh toán", "thanh toán một phần"].includes(invoice.status)) {
       invoice.bankTransfers.push(entry);
       invoice.duplicatePayment = {
         flagged: true,
@@ -1674,7 +1876,7 @@ export const recordBankTransfer = async (req, res) => {
     }
 
     const lock = await Invoice.updateOne(
-      { _id: invoice._id, status: "chờ thanh toán", $or: [{ payLock: null }, { payLock: { $lt: new Date(Date.now() - 60 * 1000) } }] },
+      { _id: invoice._id, status: { $in: ["chờ thanh toán", "thanh toán một phần"] }, $or: [{ payLock: null }, { payLock: { $lt: new Date(Date.now() - 60 * 1000) } }] },
       { $set: { payLock: new Date() } }
     );
     if (!lock.modifiedCount) return res.status(409).json({ message: "Hóa đơn đang được xử lý thanh toán ở một yêu cầu khác. Vui lòng tải lại." });
@@ -1682,8 +1884,14 @@ export const recordBankTransfer = async (req, res) => {
 
     // Số tiền phải trả hiện tại (đã gồm thuốc theo đơn & BHYT)
     const drugSync = await syncPrescriptionDrugs(invoice);
-    if (drugSync.changed) { await invoice.save(); await reconcileBhytAfterTotalChange(invoice); }
-    const owed = Math.round(invoice.patientPayAmount ?? (invoice.totalAmount - (invoice.bhytInfo?.bhytAmount || 0)));
+    if (drugSync.changed) await invoice.save();
+    if (["chờ thanh toán", "thanh toán một phần"].includes(invoice.status)) {
+      const bhytAuto = await reconcileBhytAfterTotalChange(invoice);
+      if (bhytAuto.code === "PAID_BEFORE_BHYT" || bhytAuto.code === "PAYOS_IN_FLIGHT" || bhytAuto.code === "APPLY_IN_PROGRESS") {
+        return res.status(409).json({ code: bhytAuto.code, message: bhytAuto.reason });
+      }
+    }
+    const owed = remainingOwedOf(invoice);
     if (amount < owed) {
       return res.status(400).json({ message: `Số tiền trên sao kê (${amount.toLocaleString("vi-VN")}đ) ít hơn số bệnh nhân phải trả (${owed.toLocaleString("vi-VN")}đ). Thu thêm phần còn thiếu trước khi ghi nhận.` });
     }
@@ -1691,7 +1899,20 @@ export const recordBankTransfer = async (req, res) => {
     // Mã VietQR còn chờ → hủy để không thu thêm lần nữa; mã đó cũng đã được trả → ghi nhận VietQR, khoản sao kê là thu trùng
     const released = await releasePayOSLink(invoice, "Đã nhận chuyển khoản (đối chiếu sao kê)");
     if (released.status === "PAID") {
-      await markInvoicePaidByPayOS(invoice, "Check");
+      const payRes = await markInvoicePaidByPayOS(invoice, "Check", invoice.orderCode, released.amountPaid);
+      if (payRes === "underpaid" || (!payRes && invoice.status === "thanh toán một phần")) {
+        if (!payRes && invoice.orderCode) {
+          await Invoice.updateOne({ _id: invoice._id }, { $unset: { orderCode: 1 } }).catch(() => {});
+          invoice.orderCode = undefined;
+        }
+        return res.status(409).json({
+          code: "PAYOS_UNDERPAID",
+          underpaid: true,
+          alreadyPaid: false,
+          message: UNDERPAID_PAYOS_MSG,
+          invoice,
+        });
+      }
       invoice.bankTransfers.push(entry);
       invoice.duplicatePayment = {
         flagged: true,
@@ -1703,10 +1924,24 @@ export const recordBankTransfer = async (req, res) => {
       await invoice.save();
       return res.status(200).json({ message: "Hóa đơn đã được trả qua VietQR — khoản chuyển khoản này được gắn cờ THU TRÙNG.", duplicate: true, invoice });
     }
+    if (MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
+      await invoice.save();
+      return res.status(409).json({ code: "PAYOS_IN_FLIGHT", message: inFlightMessage(released.status) });
+    }
+    const prevStatus = invoice.status;
+    const prevPaidAmount = Number(invoice.paidAmount) || 0;
+    const prevPaymentMethod = invoice.paymentMethod || "";
+    const prevPaidAt = invoice.paidAt || null;
+    const prevPaidOrderCode = invoice.paidOrderCode ?? null;
+    const prevDuplicatePayment = invoice.duplicatePayment
+      ? (typeof invoice.duplicatePayment.toObject === "function" ? invoice.duplicatePayment.toObject() : { ...invoice.duplicatePayment })
+      : { flagged: false, detectedAt: null, orderCode: null, amount: 0, note: "" };
+
     invoice.bankTransfers.push(entry);
-    invoice.status = "đã thanh toán";
+    invoice.status = "đang xử lý";
     invoice.paymentMethod = "chuyển khoản";
     invoice.paidAt = new Date();
+    invoice.paidAmount = totalOwedOf(invoice);
     if (amount > owed) {
       invoice.duplicatePayment = {
         flagged: true,
@@ -1716,8 +1951,23 @@ export const recordBankTransfer = async (req, res) => {
         note: `Bệnh nhân chuyển ${amount.toLocaleString("vi-VN")}đ, nhiều hơn số phải trả ${owed.toLocaleString("vi-VN")}đ → cần hoàn ${(amount - owed).toLocaleString("vi-VN")}đ.`,
       };
     }
+    // Lưu ngay thông tin chuyển khoản xuống DB trước khi trừ kho để không mất mã bút toán / paidAt khi thiếu kho
+    await invoice.save();
     // Tiền đã về → trừ kho FEFO & đóng lượt khám; thiếu kho thì chuyển "đang xử lý" + báo dược sĩ thay vì chặn
-    const result = await finalizeReceivedPayment(invoice, { userId: req.user.id, reason: `Chuyển khoản theo sao kê mã GD ${reference}`, label: `chuyển khoản ${reference}` });
+    const result = await finalizeReceivedPayment(invoice, {
+      userId: req.user.id,
+      reason: `Chuyển khoản theo sao kê mã GD ${reference}`,
+      label: `chuyển khoản ${reference}`,
+      rollback: {
+        prevStatus,
+        prevPaidAmount,
+        prevPaidOrderCode,
+        prevPaymentMethod,
+        prevPaidAt,
+        prevDuplicatePayment,
+        pullBankTransferRef: reference,
+      },
+    });
     if (result === "retry") {
       return res.status(503).json({ message: "Lỗi hạ tầng tạm thời khi ghi nhận — vui lòng bấm ghi nhận lại sau ít giây." });
     }
@@ -1786,27 +2036,28 @@ export const requestInvoiceRefund = async (req, res) => {
       });
     }
 
-    const amount = refundThresholdAmount(invoice);
+    const thresholdAmount = refundThresholdAmount(invoice);
+    const refundableAmount = refundablePatientAmount(invoice);
     if (requestedAmount !== undefined && requestedAmount !== null) {
       const requested = Number(requestedAmount);
-      if (!Number.isFinite(requested) || requested <= 0 || requested > amount) {
+      if (!Number.isFinite(requested) || requested <= 0 || requested > refundableAmount) {
         return res.status(400).json({
           success: false,
-          message: "Số tiền yêu cầu hoàn không hợp lệ: phải lớn hơn 0 và không vượt quá giá trị hóa đơn.",
+          message: "Số tiền yêu cầu hoàn không hợp lệ: phải lớn hơn 0 và không vượt quá số tiền bệnh nhân còn có thể hoàn.",
         });
       }
     }
 
     // QA-14: hoàn theo số tiền chỉ hỗ trợ hoàn toàn bộ; hoàn một phần phải chọn dòng (itemsToRefund)
     const hasItems = Array.isArray(itemsToRefund) && itemsToRefund.length > 0;
-    if (requestedAmount !== undefined && requestedAmount !== null && !hasItems && Number(requestedAmount) !== amount) {
+    if (requestedAmount !== undefined && requestedAmount !== null && !hasItems && Math.round(Number(requestedAmount)) !== refundableAmount) {
       return res.status(400).json({
         success: false,
-        message: `Hoàn một phần cần chọn dòng dịch vụ cần hoàn. Không chọn dòng thì số tiền hoàn phải bằng ${amount.toLocaleString("vi-VN")}đ.`,
+        message: `Hoàn một phần cần chọn dòng dịch vụ cần hoàn. Không chọn dòng thì số tiền hoàn phải bằng ${refundableAmount.toLocaleString("vi-VN")}đ.`,
       });
     }
 
-    if (amount < REFUND_DUAL_APPROVAL_THRESHOLD) {
+    if (thresholdAmount < REFUND_DUAL_APPROVAL_THRESHOLD) {
       return refundInvoice(req, res);
     }
 
@@ -1903,7 +2154,7 @@ export const approveInvoiceRefund = async (req, res) => {
     const claimed = await Invoice.findOneAndUpdate(
       {
         _id: invoice._id,
-        status: { $in: ["đã thanh toán", "đang xử lý"] },
+        status: { $in: ["đã thanh toán", "thanh toán một phần", "đang xử lý"] },
         "refundApproval.approvalStatus": "pending_second_approval",
         "refundApproval.firstApproverId": { $ne: currentUserId },
       },
@@ -1952,6 +2203,9 @@ export const approveInvoiceRefund = async (req, res) => {
           },
         }
       );
+      if (refundErr?.statusCode === 400) {
+        return res.status(400).json({ success: false, message: refundErr.message });
+      }
       return res.status(500).json({ success: false, message: "Không thực thi được hoàn tiền. Yêu cầu đã quay về trạng thái chờ duyệt." });
     }
   } catch (error) {

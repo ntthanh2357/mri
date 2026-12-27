@@ -19,7 +19,6 @@ const userSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: 'Hospital',
       default: null,
-      index: true,
     },
     passwordHash: {
       type: String,
@@ -181,6 +180,13 @@ const userSchema = new Schema(
       shiftType: { type: String, enum: ['day_shift', 'night_shift', 'weekend_shift', 'acute_code_blue', null], default: null },
       department: { type: String, default: null }
     },
+    // Bằng chứng đồng ý xử lý dữ liệu cá nhân lúc đăng ký (khoản 1, 2 Điều 6 NĐ 356/2025/NĐ-CP)
+    privacyConsent: {
+      accepted: { type: Boolean, default: false },
+      version: { type: String, default: "" },
+      acceptedAt: { type: Date, default: null },
+      ipAddress: { type: String, default: "" },
+    },
     profile: {
       name: {
         type: String,
@@ -231,5 +237,10 @@ const userSchema = new Schema(
     timestamps: true, // Automatically adds createdAt and updatedAt
   }
 );
+
+// Single-Hospital ESR indexes (profile.medicalId đã có index riêng ở field definition)
+userSchema.index({ role: 1, isDeleted: 1, isLocked: 1 });
+userSchema.index({ role: 1, isVerified: 1, isDeleted: 1 });
+userSchema.index({ "profile.notificationEmail": 1 });
 
 export const User = model("User", userSchema);

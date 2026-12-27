@@ -10,7 +10,7 @@ WORKDIR /app
 RUN apk add --no-cache python3 make g++
 
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 
 COPY . .
 
@@ -22,15 +22,19 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=5000
 
-# Create dedicated directories with non-root permissions
-RUN mkdir -p uploads/imaging-results uploads/dicom-archives scratch && chown -R node:node /app
+# Create dedicated directories with non-root permissions (bao gồm /app/neuroscan_storage & /app/secure_backups)
+RUN mkdir -p uploads/imaging-results uploads/dicom-archives neuroscan_storage secure_backups scratch && chown -R node:node /app
 
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/src ./src
-COPY --from=builder /app/package.json ./package.json
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/src ./src
+COPY --from=builder --chown=node:node /app/scripts ./scripts
+COPY --from=builder --chown=node:node /app/package.json ./package.json
 
 USER node
 
 EXPOSE 5000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:5000/ping || exit 1
 
 CMD ["node", "src/index.js"]

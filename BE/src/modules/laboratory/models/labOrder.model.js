@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const labOrderSchema = new Schema({
   visitId: { type: Schema.Types.ObjectId, ref: "Visit", default: null, index: true },
   hospitalId: {
     type: Schema.Types.ObjectId,
     ref: "Hospital",
-    required: true,
-    index: true
+    required: false, default: null
   },
   patient_id: { 
     type: Schema.Types.ObjectId, 
@@ -79,7 +78,9 @@ const labOrderSchema = new Schema({
   timestamps: true
 });
 
-labOrderSchema.plugin(tenancyPlugin);
+labOrderSchema.index({ patient_id: 1, ordered_at: -1 });
+labOrderSchema.index({ status: 1, specimenStatus: 1 });
+labOrderSchema.plugin(patientIsolationPlugin);
 
 export const LabOrder = model("LabOrder", labOrderSchema, "lab_orders");
 export default LabOrder;

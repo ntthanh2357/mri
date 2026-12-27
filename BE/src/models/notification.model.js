@@ -5,7 +5,7 @@ const notificationSchema = new Schema(
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: "Hospital",
-      required: true,
+      required: false, default: null,
       index: true,
     },
     recipientId: {

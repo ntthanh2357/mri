@@ -26,7 +26,7 @@ describe('Chia sẻ bệnh án qua QR — chọn từng mục trong mỗi nhóm 
   const day = (n) => new Date(t0.getTime() - n * 24 * 3600 * 1000);
   // mã của từng mục, đặt sẵn để test đọc cho dễ
   const id = {
-    rxOld: oid(), rxNew: oid(), rxForeign: oid(), lab1: oid(), lab2: oid(), visit1: oid(), visit2: oid(),
+    rxOld: oid(), rxNew: oid(), rxForeign: oid(), lab1: oid(), lab2: oid(), labUnverified: oid(), visit1: oid(), visit2: oid(),
     vital1: oid(), vital2: oid(), vital3: oid(), film1: oid(), film2: oid(), filmUnsigned: oid(), filmForeign: oid(),
     emr1: oid(), emr2: oid(), discharge1: oid(), transfer1: oid(), transfer2: oid(),
   };
@@ -65,8 +65,9 @@ describe('Chia sẻ bệnh án qua QR — chọn từng mục trong mỗi nhóm 
       { _id: id.rxForeign, patient_id: other, diagnosis: 'Bí mật của người khác', drugs: [], recorded_at: day(1) },
     ]);
     await LabOrder.collection.insertMany([
-      { _id: id.lab1, patient_id: me, barcode: `T-${id.lab1}`, category: 'Sinh hoá máu', status: 'RESULTED', ordered_at: day(10), results: [{ biomarker_name: 'Glucose', value_result: '6,8' }] },
-      { _id: id.lab2, patient_id: me, barcode: `T-${id.lab2}`, category: 'Huyết học', status: 'RESULTED', ordered_at: day(5), results: [] },
+      { _id: id.lab1, patient_id: me, barcode: `T-${id.lab1}`, category: 'Sinh hoá máu', status: 'VERIFIED', ordered_at: day(10), results: [{ biomarker_name: 'Glucose', value_result: '6,8' }] },
+      { _id: id.lab2, patient_id: me, barcode: `T-${id.lab2}`, category: 'Huyết học', status: 'VERIFIED', ordered_at: day(5), results: [] },
+      { _id: id.labUnverified, patient_id: me, barcode: `T-${id.labUnverified}`, category: 'Sinh hoá máu', status: 'RESULTED', ordered_at: day(2), results: [{ biomarker_name: 'ChiSoChuaDuyet', value_result: '999' }] },
     ]);
     await Visit.collection.insertMany([
       { _id: id.visit1, hospitalId, patientId: me, reason: 'Đau đầu kéo dài', createdAt: day(20) },
@@ -133,7 +134,7 @@ describe('Chia sẻ bệnh án qua QR — chọn từng mục trong mỗi nhóm 
     expect(items.find((x) => x.id === s(id.transfer1)).keywords.includes('chợ rẫy')).toBe(true);
 
     const json = JSON.stringify(items);
-    for (const leak of ['Bí mật của người khác', 'Phim của người khác', 'KHÔNG ĐƯỢC LỘ', 'MRI chưa ký', 'fi-1', 'Bản nháp']) expect(json.includes(leak)).toBe(false);
+    for (const leak of ['Bí mật của người khác', 'Phim của người khác', 'KHÔNG ĐƯỢC LỘ', 'MRI chưa ký', 'fi-1', 'Bản nháp', 'ChiSoChuaDuyet']) expect(json.includes(leak)).toBe(false);
     expect((await buildShareCatalog(other)).items.some((x) => x.id === s(id.rxNew))).toBe(false);
   });
 
@@ -187,6 +188,7 @@ describe('Chia sẻ bệnh án qua QR — chọn từng mục trong mỗi nhóm 
       [['prescriptions'], { prescriptions: [s(id.rxNew), s(id.rxForeign)] }],
       [['imaging'], { imaging: [s(id.filmForeign)] }],
       [['imaging'], { imaging: [s(id.filmUnsigned)] }],
+      [['labs'], { labs: [s(id.labUnverified)] }],
       [['labs'], { labs: [s(oid())] }],
       [['labs'], { labs: [s(id.rxNew)] }], // mã đúng nhưng thuộc nhóm khác
       [['labs'], { labs: [] }],

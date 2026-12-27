@@ -7,7 +7,13 @@ import { getJwtSecret } from "../config/jwt.config.js";
  * trả dữ liệu thì mới có link, nên quyền đọc tệp đi theo đúng quyền đọc hồ sơ. Không có chữ ký thì 401.
  * DB chỉ lưu đường dẫn gốc: chữ ký được bỏ khỏi dữ liệu client gửi lên.
  */
-export const UPLOAD_LINK_TTL_MS = 12 * 60 * 60 * 1000;
+// Thời hạn link tệp có chữ ký: mặc định 1 giờ (có thể chỉnh qua UPLOAD_URL_TTL_MS, tối đa 12 giờ)
+const DEFAULT_TTL_MS = 60 * 60 * 1000;
+export const UPLOAD_LINK_TTL_MS = (() => {
+  const parsed = Number(process.env.UPLOAD_URL_TTL_MS);
+  if (Number.isFinite(parsed) && parsed >= 5 * 60 * 1000 && parsed <= 12 * 60 * 60 * 1000) return parsed;
+  return DEFAULT_TTL_MS;
+})();
 
 const uploadSecret = () => process.env.UPLOAD_URL_SECRET || getJwtSecret();
 
@@ -27,8 +33,59 @@ export const signUploadPath = (filePath, now = Date.now()) => {
   return `${filePath}?exp=${expires}&sig=${computeSignature(filePath, expires)}`;
 };
 
-// Khớp đúng chuỗi JSON có toàn bộ giá trị là đường dẫn upload, tránh động vào văn bản có nhắc tới /uploads
-const UPLOAD_JSON_VALUE = /"((?:https?:\/\/[^"/]+)?)(\/uploads\/[^"?#]+|\/api\/v1\/storage\/files\/[^"?#/]+)"/g;
+// Các trường metadata/nhãn do người dùng nhập KHÔNG BAO GIỜ được tự động ký (chống Multipart Signing Oracle)
+const NON_URL_METADATA_KEYS = new Set([
+  "label", "docKey", "groupKey", "filename", "fileName", "originalname", "originalName",
+  "name", "fullName", "title", "note", "notes", "reason", "message", "description",
+  "error", "diagnosis", "conclusion", "findings", "clinicalNote", "seriesName", "dicomZipFilename",
+]);
+
+const SINGLE_UPLOAD_PATH_RE = /^((?:https?:\/\/[^"/]+)?)(\/uploads\/[^"?#]+|\/api\/v1\/storage\/files\/[^"?#/]+)$/;
+
+// Thu thập các đường dẫn tệp nội bộ CHƯA ĐƯỢC KÝ xuất hiện trong req.body (kể cả sau khi multer chạy)
+const collectUnsignedRequestPaths = (value, signedSet, out, depth = 0) => {
+  if (!value || depth > 8) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const m = trimmed.match(SINGLE_UPLOAD_PATH_RE);
+    if (m && !signedSet?.has(m[2])) out.add(m[2]);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectUnsignedRequestPaths(item, signedSet, out, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      for (const k of Object.keys(value)) collectUnsignedRequestPaths(value[k], signedSet, out, depth + 1);
+    }
+  }
+};
+
+// Ký chọn lọc các giá trị URL trong JSON phản hồi (bỏ qua key metadata người dùng nhập và đường dẫn chưa ký từ multipart body)
+const signTrustedResponseUrls = (value, blockedPaths, parentKey = "", now = Date.now()) => {
+  if (typeof value === "string") {
+    if (parentKey && NON_URL_METADATA_KEYS.has(parentKey)) return value;
+    if (!value.includes("/uploads/") && !value.includes("/api/v1/storage/files/")) return value;
+    const m = value.match(SINGLE_UPLOAD_PATH_RE);
+    if (!m) return value;
+    if (blockedPaths.has(m[2])) return value;
+    return `${m[1]}${signUploadPath(m[2], now)}`;
+  }
+  if (Array.isArray(value)) {
+    if (parentKey && NON_URL_METADATA_KEYS.has(parentKey)) return value;
+    return value.map((item) => signTrustedResponseUrls(item, blockedPaths, "", now));
+  }
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      out[key] = signTrustedResponseUrls(value[key], blockedPaths, key, now);
+    }
+    return out;
+  }
+  return value;
+};
 
 export const signUploadUrlsInResponse = (req, res, next) => {
   const originalJson = res.json.bind(res);
@@ -40,13 +97,27 @@ export const signUploadUrlsInResponse = (req, res, next) => {
     } catch {
       return originalJson(body);
     }
-    // Gửi luôn chuỗi đã có, không để res.json stringify lại lần nữa (danh sách lớn tốn gấp đôi bộ nhớ)
     const sendText = (payload) => {
       if (!res.get("Content-Type")) res.set("Content-Type", "application/json; charset=utf-8");
       return res.send(payload);
     };
     if (!text || !(text.includes("/uploads/") || text.includes("/api/v1/storage/files/"))) return sendText(text);
-    return sendText(text.replace(UPLOAD_JSON_VALUE, (_, origin, filePath) => `"${origin}${signUploadPath(filePath)}"`));
+
+    const blockedPaths = new Set();
+    if (req.body && typeof req.body === "object") {
+      collectUnsignedRequestPaths(req.body, req.signedFilePaths, blockedPaths);
+    }
+    if (req.file?.originalname) {
+      collectUnsignedRequestPaths(req.file.originalname, req.signedFilePaths, blockedPaths);
+    }
+
+    try {
+      const parsed = JSON.parse(text);
+      const signed = signTrustedResponseUrls(parsed, blockedPaths, "", Date.now());
+      return sendText(JSON.stringify(signed));
+    } catch {
+      return sendText(text);
+    }
   };
   next();
 };
@@ -64,6 +135,9 @@ const INTERNAL_FILE_URL = /^(?:https?:\/\/[^/?#]+)?(\/uploads\/[^?#]+|\/api\/v1\
 // mentioned: mọi đường dẫn tệp nội bộ xuất hiện NGUYÊN GIÁ TRỊ trong body (đã ký hay chưa)
 const stripSignature = (value, verifiedPaths, mentioned) => {
   if (typeof value === "string") {
+    if (value.startsWith("data:") || (!value.includes("/uploads/") && !value.includes("/api/v1/storage/files/"))) {
+      return value;
+    }
     const stripped = value.replace(SIGNED_FILE_SUFFIX, (_, filePath, exp, sig) => {
       const expires = Number(exp);
       if (expires >= Date.now() && isValidSignature(filePath, expires, sig)) verifiedPaths.add(filePath);
@@ -74,8 +148,11 @@ const stripSignature = (value, verifiedPaths, mentioned) => {
     return stripped;
   }
   if (Array.isArray(value)) return value.map((item) => stripSignature(item, verifiedPaths, mentioned));
-  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    for (const key of Object.keys(value)) value[key] = stripSignature(value[key], verifiedPaths, mentioned);
+  if (value && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      for (const key of Object.keys(value)) value[key] = stripSignature(value[key], verifiedPaths, mentioned);
+    }
   }
   return value;
 };

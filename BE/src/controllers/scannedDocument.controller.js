@@ -38,11 +38,12 @@ export const receiveImage = (req, res, next) =>
 export const scanMine = wrap(async (req, res) => {
   const autocrop = !["0", "false"].includes(req.query.autocrop); // chỉ chuỗi "0"/"false" mới tắt tự cắt
   const force = ["1", "true"].includes(req.query.force); // bệnh nhân chọn "vẫn dùng ảnh này" dù ảnh kém
-  const { doc, ocrFailed, cropped, textOnly } = await docService.scanDocument({ patientId: req.user.id, hospitalId: req.user.hospitalId, buffer: req.file.buffer, autocrop, force });
+  const replaceDocId = req.query.replaceDocId ? String(req.query.replaceDocId).trim() : null;
+  const { doc, ocrFailed, cropped, textOnly, replaced } = await docService.scanDocument({ patientId: req.user.id, hospitalId: req.user.hospitalId, buffer: req.file.buffer, autocrop, force, replaceDocId });
   const message = ocrFailed ? "Đã lưu ảnh nhưng chưa đọc được chữ tự động. Bạn có thể tự gõ nội dung."
     : textOnly ? "Đã đọc phần chữ trong ảnh. Giấy tờ được lưu ở dạng chữ; hãy kiểm tra lại trước khi lưu."
       : "Đã đọc chữ trong ảnh. Hãy kiểm tra lại trước khi lưu.";
-  return successResponse(res, { ...docService.toPublicDoc(doc, { withReview: true }), ocrFailed, cropped, textOnly }, message);
+  return successResponse(res, { ...docService.toPublicDoc(doc, { withReview: true }), ocrFailed, cropped, textOnly, replaced }, message);
 });
 
 // GET / PUT {version} / DELETE /api/v1/patient/scanned-documents/consent — đồng ý gửi ảnh tới dịch vụ AI đọc chữ (xem / đồng ý / rút lại)

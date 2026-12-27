@@ -20,6 +20,10 @@ const datasetSchema = new Schema(
       enum: ["active", "inactive", "pending"],
       default: "pending",
     },
+    isPublic: {
+      type: Boolean,
+      default: true,
+    },
   },
   {
     timestamps: true,

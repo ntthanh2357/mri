@@ -1,25 +1,8 @@
-import { initializeApp, cert, getApps } from "firebase-admin";
+import { getApps } from "firebase-admin";
 import { getMessaging } from "firebase-admin/messaging";
+import "../config/firebase.js";
 
-let isFirebaseInitialized = false;
-
-// Đăng ký Firebase Admin nếu chưa khởi tạo
-try {
-  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-    if (!getApps().length) {
-      initializeApp({
-        credential: cert(serviceAccount)
-      });
-    }
-    isFirebaseInitialized = true;
-    console.log("✅ FCM Service: Firebase Admin SDK đã khởi tạo thành công.");
-  } else {
-    console.log("ℹ️ FCM Service: FIREBASE_SERVICE_ACCOUNT chưa được cấu hình. Push notification chạy ở chế độ MOCK.");
-  }
-} catch (err) {
-  console.warn("⚠️ FCM Service: Lỗi khởi tạo Firebase Admin:", err.message);
-}
+const isFirebaseReady = () => getApps().length > 0;
 
 /**
  * Gửi Push Notification qua FCM đến thiết bị di động
@@ -36,11 +19,8 @@ export const sendFcmNotification = async (targetTokens, { title, body, data = {}
   }
 
   // Chế độ MOCK nếu chưa có Firebase Credentials thực tế
-  if (!isFirebaseInitialized) {
-    console.log(`📱 [FCM MOCK PUSH] Gửi tới ${tokens.length} thiết bị:`);
-    console.log(`   Tiêu đề: ${title}`);
-    console.log(`   Nội dung: ${body}`);
-    console.log(`   Data payload:`, data);
+  if (!isFirebaseReady()) {
+    console.log(`📱 [FCM MOCK PUSH] Gửi tới ${tokens.length} thiết bị (tiêu đề: ${title})`);
     return { successCount: tokens.length, failureCount: 0, mode: "mock" };
   }
 

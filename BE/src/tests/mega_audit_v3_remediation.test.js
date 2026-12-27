@@ -980,17 +980,44 @@ describe("MEGA AUDIT v3.0 — 28-TC Remediation & Architectural Verification Sui
       expect(modelsRes.data.versions[0].version).toBe("v_20261104_regression");
       expect(modelsRes.data.versions[0].gatePassed).toBe(false);
 
-      // 3. Rollback về bản checkpoint cũ hoạt động + tạo backup + AuditLog
-      const rbRes = createMockRes();
-      await rollbackAiModel(
-        {
-          body: { version: "models/checkpoints/resnet_baseline_backup_20261104.keras" },
-          user: hospitalAdmin,
-        },
-        rbRes
-      );
-      expect(rbRes.statusCode).toBe(200);
-      expect(rbRes.data.backup.backedUp).toBe(true);
+      // 3a. Khi AI Server ngoại tuyến, rollback phải trả 503 trung thực (không giả 200)
+      const prevFetch = global.fetch;
+      try {
+        global.fetch = async () => {
+          throw new Error("ECONNREFUSED mock offline");
+        };
+        const offlineRbRes = createMockRes();
+        await rollbackAiModel(
+          {
+            body: { version: "models/checkpoints/resnet_baseline_backup_20261104.keras" },
+            user: hospitalAdmin,
+          },
+          offlineRbRes
+        );
+        expect(offlineRbRes.statusCode).toBe(503);
+
+        // 3b. Khi AI Server xác nhận rollback 200, cập nhật registry + tạo backup + AuditLog
+        global.fetch = async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: "rolled_back",
+            active_model: "models/checkpoints/resnet_baseline_backup_20261104.keras",
+          }),
+        });
+        const rbRes = createMockRes();
+        await rollbackAiModel(
+          {
+            body: { version: "models/checkpoints/resnet_baseline_backup_20261104.keras" },
+            user: hospitalAdmin,
+          },
+          rbRes
+        );
+        expect(rbRes.statusCode).toBe(200);
+        expect(rbRes.data.backup.backedUp).toBe(true);
+      } finally {
+        global.fetch = prevFetch;
+      }
     } finally {
       if (prevRetrainRes !== null) fs.writeFileSync(retrainResPath, prevRetrainRes, "utf8");
       else if (fs.existsSync(retrainResPath)) fs.unlinkSync(retrainResPath);

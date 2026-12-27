@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 const patientProfileSchema = new Schema(
   {
@@ -69,6 +69,6 @@ const patientProfileSchema = new Schema(
   { timestamps: true }
 );
 
-patientProfileSchema.plugin(tenancyPlugin);
+patientProfileSchema.plugin(patientIsolationPlugin);
 
 export const PatientProfile = model("PatientProfile", patientProfileSchema);

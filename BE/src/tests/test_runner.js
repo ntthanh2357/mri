@@ -217,7 +217,32 @@ async function runAllTests() {
     './ai_storage_remediation.test.js',
     './triage_and_multislice_ai.test.js',
     './e2e_critical_flows.test.js',
+    './sprint_a_security_auth_tenancy.test.js',
+    './sprint_b_clinical_mri_emr_cdss.test.js',
+    './sprint_c_billing_payos_bhyt_stock.test.js',
+    './sprint_d_patient_vault_pdf_storage.test.js',
+    './sprint_e_pharmacy_ops_scheduling_admin.test.js',
+    './sprint_f1_hotfixes.test.js',
+    './sprint_f2_security_p0_p1.test.js',
+    './sprint_f3_billing_pharmacy_p1.test.js',
+    './sprint_f4_clinical_media_admin_p1.test.js',
+    './sprint_f5_p2_polish_hardening.test.js',
+    './sprint_g1_hotfixes_flows.test.js',
+    './sprint_g2_rbac_clinical_billing_flows.test.js',
+    './sprint_g3_orphans_admin_parity.test.js',
+    './sprint_g4_p2_polish_parity.test.js',
+    './sprint_h1_p0_clinical_billing_safety.test.js',
+    './sprint_t1_continuity_p1.test.js',
+    './sprint_t2_perf_and_sync_p1.test.js',
+    './sprint_t3_polish_parity_p2.test.js',
+    './sprint_t4_real_hospital_p0_p1.test.js',
+    './mdt_consultation_discussion.test.js',
+    './dicom_study_validation.test.js',
   ];
+
+  // Vô hiệu hóa gửi SMTP Gmail thật khi chạy test runner (tránh chạm hạn mức Gmail và rút ngắn thời gian chạy)
+  process.env.EMAIL_USER = '';
+  process.env.EMAIL_PASS = '';
 
   const startTime = Date.now();
 
@@ -226,7 +251,7 @@ async function runAllTests() {
   for (const file of targetFiles) {
     // Reset per-file suites collection
     suites.length = 0;
-    
+
     // Import file to trigger describe blocks
     await import(file);
 

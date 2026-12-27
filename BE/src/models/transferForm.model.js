@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 const transferFormSchema = new Schema({
   acceptedByUserId: { type: Schema.Types.ObjectId, ref: "User", default: null },
@@ -8,7 +8,7 @@ const transferFormSchema = new Schema({
   hospitalId: {
     type: Schema.Types.ObjectId,
     ref: "Hospital",
-    required: true,
+    required: false, default: null,
     index: true
   },
   patient_id: {
@@ -123,7 +123,7 @@ const transferFormSchema = new Schema({
   timestamps: true
 });
 
-transferFormSchema.plugin(tenancyPlugin);
+transferFormSchema.plugin(patientIsolationPlugin);
 
 export const TransferForm = model("TransferForm", transferFormSchema, "transfer_forms");
 export default TransferForm;

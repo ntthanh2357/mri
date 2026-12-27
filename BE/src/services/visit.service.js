@@ -43,18 +43,30 @@ export const shouldEnforcePaymentGate = (visit, inv, { partialDebtThreshold = 0 
   if (!inv) {
     return { enforce: false, reason: "NO_INVOICE_REQUIRED" };
   }
-  // 3. BHYT 100% hoặc gói tài trợ / thử nghiệm lâm sàng
+  const owed = inv.patientPayAmount ?? (inv.totalAmount - (inv.bhytInfo?.bhytAmount || 0));
+  const paidAmount = inv.status === "thanh toán một phần" ? Number(inv.paidAmount || 0) : 0;
+  const remainingOwed = Math.max(0, owed - paidAmount);
+  // 3. Hóa đơn đã hoàn trả hoặc đã hủy: không còn khoản thu nào cho ca này, cần lập hóa đơn mới (ưu tiên kiểm tra trước BHYT)
+  if (inv.status === "hoàn trả" || inv.status === "hủy") {
+    if (
+      visit.debtApproval?.isApproved === true &&
+      visit.debtApproval.expiresAt &&
+      new Date(visit.debtApproval.expiresAt) > new Date() &&
+      remainingOwed <= Number(visit.debtApproval.maxAmount || 0)
+    ) {
+      return { enforce: false, reason: "DEBT_APPROVED_BY_ADMIN" };
+    }
+    return { enforce: true, reason: "INVOICE_VOIDED", owed };
+  }
+  // 4. BHYT 100% (khi bệnh nhân thực trả 0đ) hoặc gói tài trợ / thử nghiệm lâm sàng
   if (
-    inv.bhytInfo?.coverageRate === 100 ||
+    (inv.bhytInfo?.coverageRate === 100 && owed <= 0) ||
     inv.paymentMethod === "BHYT chi trả" ||
     ["clinical_trial", "sponsored", "charity"].includes(inv.billingType)
   ) {
     return { enforce: false, reason: "FULL_COVERAGE_OR_SPONSORED" };
   }
-  const owed = inv.patientPayAmount ?? (inv.totalAmount - (inv.bhytInfo?.bhytAmount || 0));
-  const paidAmount = inv.status === "thanh toán một phần" ? Number(inv.paidAmount || 0) : 0;
-  const remainingOwed = Math.max(0, owed - paidAmount);
-  // 4. Bảo lãnh nợ từ Ban Giám đốc: còn hạn và đủ hạn mức cho số tiền còn nợ
+  // 5. Bảo lãnh nợ từ Ban Giám đốc: còn hạn và đủ hạn mức cho số tiền còn nợ
   if (
     visit.debtApproval?.isApproved === true &&
     visit.debtApproval.expiresAt &&
@@ -62,10 +74,6 @@ export const shouldEnforcePaymentGate = (visit, inv, { partialDebtThreshold = 0 
     remainingOwed <= Number(visit.debtApproval.maxAmount || 0)
   ) {
     return { enforce: false, reason: "DEBT_APPROVED_BY_ADMIN" };
-  }
-  // 5. Hóa đơn đã hoàn trả hoặc đã hủy: không còn khoản thu nào cho ca này, cần lập hóa đơn mới
-  if (inv.status === "hoàn trả" || inv.status === "hủy") {
-    return { enforce: true, reason: "INVOICE_VOIDED", owed };
   }
   // 6. Đã thu tiền. "đang xử lý" = tiền đã về, chỉ còn kẹt bước trừ kho (xem invoice.controller)
   if (inv.status === "đã thanh toán" || inv.status === "đang xử lý" || inv.status === "PAID" || owed <= 0) {
@@ -154,7 +162,8 @@ export const findLatestPatientEgfr = async (hospitalId, patientId) => {
       .lean();
     if (!latestOrder || !Array.isArray(latestOrder.results)) return null;
     const egfrItem = latestOrder.results.find(r => /^e?gfr$/i.test(String(r.biomarker_code || "")));
-    return egfrItem && Number.isFinite(Number(egfrItem.value_result)) ? Number(egfrItem.value_result) : null;
+    const rawEgfr = egfrItem ? (egfrItem.value_result ?? egfrItem.value) : null;
+    return rawEgfr !== null && rawEgfr !== undefined && rawEgfr !== "" && Number.isFinite(Number(rawEgfr)) ? Number(rawEgfr) : null;
   } catch {
     return null;
   }
@@ -422,7 +431,7 @@ export const ensureMriInvoice = async (visit, { region, requestAiAnalysis } = {}
   try {
     if (!visit.invoiceId) {
       const hospital = await Hospital.findById(visit.hospitalId);
-      const examFee = hospital?.pricing?.examFee ?? 50000;
+      const examFee = hospital?.pricing?.examFee ?? 150000;
       const mriFee = hospital?.pricing?.mriFee ?? 1500000;
       const aiFee = hospital?.pricing?.aiFee ?? 200000;
 
@@ -451,25 +460,54 @@ export const ensureMriInvoice = async (visit, { region, requestAiAnalysis } = {}
         const hospital = await Hospital.findById(visit.hospitalId);
         const mriFee = hospital?.pricing?.mriFee ?? 1500000;
         const aiFee = hospital?.pricing?.aiFee ?? 200000;
+        let changed = false;
         if (!existingInvoice.items.some((i) => i.type === "mri")) {
           existingInvoice.items.push({ description: `Chụp MRI vùng ${region || "Não bộ"}`, amount: mriFee, type: "mri" });
+          changed = true;
         }
         if (requestAiAnalysis && !existingInvoice.items.some((i) => i.type === "ai")) {
           existingInvoice.items.push({ description: "Phân tích AI hỗ trợ sàng lọc", amount: aiFee, type: "ai" });
+          changed = true;
         }
-        existingInvoice.totalAmount = existingInvoice.items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-        await existingInvoice.save();
-      } else if (!existingInvoice?.items?.some((i) => i.type === "mri")) {
-        // Hóa đơn khám đã thu (hoặc đã đóng): lập hóa đơn MRI riêng chờ thanh toán. Trước đây không lập gì,
-        // cổng viện phí xét hóa đơn khám đã trả nên bệnh nhân vào chụp khi chưa đóng phí MRI.
-        const hasMriInvoice = await Invoice.exists({ visitId: visit._id, hospitalId: visit.hospitalId, "items.type": "mri", status: { $ne: "hủy" } });
+        if (changed) {
+          const { releasePayOSLink, markInvoicePaidByPayOS, MONEY_IN_FLIGHT } = await import("../modules/billing/payosLink.util.js");
+          const { reconcileBhytAfterTotalChange } = await import("../modules/billing/bhytApply.service.js");
+          const released = await releasePayOSLink(existingInvoice, "Bổ sung chỉ định chụp MRI");
+          if (released.status === "PAID" || MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
+            if (released.status === "PAID") {
+              await markInvoicePaidByPayOS(existingInvoice, "MriOrder", existingInvoice.orderCode, released.amountPaid);
+            }
+            const mriItems = [{ description: `Chụp MRI vùng ${region || "Não bộ"}`, amount: mriFee, type: "mri" }];
+            if (requestAiAnalysis) mriItems.push({ description: "Phân tích AI hỗ trợ sàng lọc", amount: aiFee, type: "ai" });
+            await new Invoice({
+              hospitalId: visit.hospitalId,
+              patientId: visit.patientId,
+              visitId: visit._id,
+              items: mriItems,
+              totalAmount: mriItems.reduce((sum, item) => sum + item.amount, 0),
+              status: "chờ thanh toán",
+            }).save();
+          } else {
+            existingInvoice.totalAmount = existingInvoice.items.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+            await existingInvoice.save();
+            await reconcileBhytAfterTotalChange(existingInvoice);
+          }
+        }
+      } else if (!existingInvoice?.items?.some((i) => i.type === "mri") || ["hủy", "hoàn trả"].includes(existingInvoice?.status)) {
+        // Hóa đơn khám đã thu (hoặc đã hủy/hoàn trả): lập hóa đơn MRI riêng chờ thanh toán.
+        const hasMriInvoice = await Invoice.exists({
+          visitId: visit._id,
+          hospitalId: visit.hospitalId,
+          "items.type": "mri",
+          status: { $nin: ["hủy", "hoàn trả"] },
+        });
         if (!hasMriInvoice) {
           const hospital = await Hospital.findById(visit.hospitalId);
           const mriFee = hospital?.pricing?.mriFee ?? 1500000;
           const aiFee = hospital?.pricing?.aiFee ?? 200000;
           const items = [{ description: `Chụp MRI vùng ${region || "Não bộ"}`, amount: mriFee, type: "mri" }];
           if (requestAiAnalysis) items.push({ description: "Phân tích AI hỗ trợ sàng lọc", amount: aiFee, type: "ai" });
-          await new Invoice({
+          const newMriInv = await new Invoice({
             hospitalId: visit.hospitalId,
             patientId: visit.patientId,
             visitId: visit._id,
@@ -477,6 +515,9 @@ export const ensureMriInvoice = async (visit, { region, requestAiAnalysis } = {}
             totalAmount: items.reduce((sum, item) => sum + item.amount, 0),
             status: "chờ thanh toán",
           }).save();
+          if (!existingInvoice || ["hủy", "hoàn trả"].includes(existingInvoice.status)) {
+            visit.invoiceId = newMriInv._id;
+          }
         }
       }
     }
@@ -693,12 +734,9 @@ export const submitMriSafetyCheckService = async ({ visitId, hospitalId, user, c
   const egfrLowRisk = withContrast && egfrValue !== null && egfrValue < 30;
   const kidneyDisease = Boolean(hasKidneyDisease) || egfrLowRisk;
 
-  // Kiểm tra Cổng Viện phí (Payment Gate) bắt buộc phía Server (Q-BILLING-01 / BUG-VISIT-001)
-  // Lưu ý: Không bao giờ tin cờ `checklistData.enforcePaymentGate = false` từ client!
-  await assertPaymentGateOpen(visit, user);
-
-  // Kim loại/thiết bị cấy ghép: chỉ Bác sĩ CĐHA được ghi đè, phải có lý do chuyên môn và giấy xác nhận MR-conditional
-  // đã tải lên cho đúng ca này (lưu vết). Máy tạo nhịp tim (bệnh nhân tự khai) là chống chỉ định tuyệt đối — KHÔNG có ngoại lệ.
+  // Kim loại/thiết bị cấy ghép: kiểm tra chống chỉ định tuyệt đối TRƯỚC cổng viện phí (tránh thu tiền rồi mới phát hiện bệnh nhân mang máy tạo nhịp).
+  // Chỉ Bác sĩ CĐHA được ghi đè, phải có lý do chuyên môn và giấy xác nhận MR-conditional đã tải lên cho đúng ca này.
+  // Máy tạo nhịp tim (bệnh nhân tự khai) là chống chỉ định tuyệt đối — KHÔNG có ngoại lệ.
   const overrideReasonText = String(overrideReason || "").trim();
   const allowedToOverride = user.role === 'radiologist' && !patientDeclaredPacemaker;
   const hasOverride = metalFlagged && allowedToOverride && overrideReasonText.length >= 10;
@@ -741,7 +779,7 @@ export const submitMriSafetyCheckService = async ({ visitId, hospitalId, user, c
     mrConditionalDocFileId: hasOverride ? mrConditionalDocFileId : ""
   };
 
-  // Phát hiện chống chỉ định tuyệt đối chưa được bác sĩ chấp thuận -> chặn ngay
+  // Phát hiện chống chỉ định tuyệt đối chưa được bác sĩ chấp thuận -> chặn ngay TRƯỚC khi yêu cầu đóng viện phí
   if (!isSafe) {
     await guardedSave();
     await logMriSafetyCheck(visit, user, "chống chỉ định");
@@ -751,6 +789,10 @@ export const submitMriSafetyCheckService = async ({ visitId, hospitalId, user, c
     err.visit = visit;
     throw err;
   }
+
+  // Kiểm tra Cổng Viện phí (Payment Gate) bắt buộc phía Server (Q-BILLING-01 / BUG-VISIT-001)
+  // Lưu ý: Không bao giờ tin cờ `checklistData.enforcePaymentGate = false` từ client!
+  await assertPaymentGateOpen(visit, user);
 
   // Nếu an toàn, tự động chuyển sang 'đang chụp' — trừ khi có tiêm cản quang mà bệnh nhân chưa ký phiếu (UC-PAT-06)
   // hoặc trường hợp cần bác sĩ xác nhận (thai kỳ / suy thận + cản quang) hoặc phòng MRI đang bảo trì / ngừng hoạt động.
@@ -834,12 +876,29 @@ export const requestMriRescanService = async ({ visitId, hospitalId, user, reaso
     throw err;
   }
 
+  if (["hoàn tất", "đã đóng", "đã hủy", "no_show"].includes(visit.status)) {
+    const err = new Error("Không thể yêu cầu chụp lại đối với lượt khám đã hoàn tất hoặc đã đóng/hủy.");
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // Giải phóng MriSlot hiện tại nếu ca đang giữ slot (booked / in_progress) để đặt lịch chụp lại
+  try {
+    const slotFilter = visit.mriOrder?.slotId
+      ? { hospitalId: visit.hospitalId, $or: [{ _id: visit.mriOrder.slotId }, { visitId: visit._id, status: { $in: ["booked", "in_progress"] } }] }
+      : { hospitalId: visit.hospitalId, visitId: visit._id, status: { $in: ["booked", "in_progress"] } };
+    await MriSlot.updateMany(slotFilter, {
+      $set: { status: "available", visitId: null, patientId: null }
+    });
+  } catch { /* ignore */ }
+
   visit.status = 'chờ chụp lại';
   visit.mriRescanReason = reason.trim();
   visit.mriRescanRequestedAt = new Date();
   visit.mriRescanRequestedBy = user.id;
   if (visit.mriOrder) {
     visit.mriOrder.mriStatus = 'ordered';
+    visit.mriOrder.slotId = null;
   }
 
   if (visit.mriSafetyChecklist) {
@@ -895,41 +954,60 @@ export const cancelMriOrderService = async ({ visitId, hospitalId, user, reason,
     throw err;
   }
 
+  if (["hoàn tất", "đã đóng", "đã hủy", "no_show"].includes(visit.status)) {
+    const err = new Error("Không thể hủy ca chụp MRI đối với lượt khám đã hoàn tất hoặc đã đóng/hủy.");
+    err.statusCode = 409;
+    throw err;
+  }
+
   visit.status = returnToDoctor ? 'đang khám' : 'đã hủy';
   visit.mriCancelReason = reason.trim();
   visit.mriCancelledAt = new Date();
   visit.mriCancelledBy = user.id || user._id || null;
+  const savedSlotId = visit.mriOrder?.slotId || null;
   if (visit.mriOrder) {
     visit.mriOrder.mriStatus = 'cancelled';
+    visit.mriOrder.slotId = null;
   }
 
   // Tự động điều chỉnh hóa đơn tạm tính: gỡ phí chụp MRI & phân tích AI nếu chưa thanh toán
   try {
-    const invoiceQuery = visit.invoiceId ? { _id: visit.invoiceId } : { visitId: visit._id, status: "chờ thanh toán" };
-    const draftInvoice = await Invoice.findOne(invoiceQuery);
-    if (draftInvoice && draftInvoice.status === "chờ thanh toán" && Array.isArray(draftInvoice.items)) {
-      const filteredItems = draftInvoice.items.filter(item => !["mri", "ai"].includes(item.type));
-      if (filteredItems.length !== draftInvoice.items.length) {
-        draftInvoice.items = filteredItems;
-        draftInvoice.totalAmount = filteredItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-        await draftInvoice.save();
+    const { releasePayOSLink } = await import("../modules/billing/payosLink.util.js");
+    const { reconcileBhytAfterTotalChange } = await import("../modules/billing/bhytApply.service.js");
+    const invoiceFilters = [{ visitId: visit._id, status: "chờ thanh toán" }];
+    if (visit.invoiceId) invoiceFilters.unshift({ _id: visit.invoiceId, status: "chờ thanh toán" });
+    const draftInvoices = await Invoice.find({ hospitalId: visit.hospitalId, $or: invoiceFilters });
+    for (const draftInvoice of draftInvoices) {
+      if (draftInvoice && draftInvoice.status === "chờ thanh toán" && Array.isArray(draftInvoice.items)) {
+        const filteredItems = draftInvoice.items.filter(item => !["mri", "ai"].includes(item.type));
+        if (filteredItems.length !== draftInvoice.items.length) {
+          await releasePayOSLink(draftInvoice, "Hủy chỉ định chụp MRI");
+          draftInvoice.items = filteredItems;
+          draftInvoice.totalAmount = filteredItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+          if (filteredItems.length === 0) {
+            draftInvoice.status = "hủy";
+            draftInvoice.patientPayAmount = 0;
+            await draftInvoice.save();
+          } else {
+            await draftInvoice.save();
+            await reconcileBhytAfterTotalChange(draftInvoice);
+          }
+        }
       }
     }
   } catch (invErr) {
     console.warn("⚠️ Không thể điều chỉnh hóa đơn tạm tính khi hủy lệnh MRI:", invErr.message);
   }
 
-  // Giải phóng MriSlot nếu ca chụp có giữ slot
-  if (visit.mriOrder?.slotId) {
-    try {
-      const { MriSlot } = await import("../models/mriSlot.model.js");
-      await MriSlot.findByIdAndUpdate(visit.mriOrder.slotId, {
-        status: "available",
-        visitId: null,
-        patientId: null
-      });
-    } catch { /* ignore if slot model unavailable */ }
-  }
+  // Giải phóng MriSlot nếu ca chụp có giữ slot (theo slotId hoặc theo visitId)
+  try {
+    const slotFilter = savedSlotId
+      ? { hospitalId: visit.hospitalId, $or: [{ _id: savedSlotId }, { visitId: visit._id, status: { $in: ["booked", "in_progress"] } }] }
+      : { hospitalId: visit.hospitalId, visitId: visit._id, status: { $in: ["booked", "in_progress"] } };
+    await MriSlot.updateMany(slotFilter, {
+      $set: { status: "available", visitId: null, patientId: null }
+    });
+  } catch { /* ignore if slot model unavailable */ }
 
   await visit.save();
 

@@ -5,6 +5,22 @@ import { MedicalRecord } from "../emr/models/medicalRecord.model.js";
 import { Prescription } from "../pharmacy/models/prescription.model.js";
 import { successResponse, errorResponse } from "../../utils/response.util.js";
 import { checkPatientTenancy } from "../../utils/tenancy.util.js";
+import { resolvePatientAccessScope } from "../../utils/patientScope.util.js";
+
+const getScopedPatientContext = async (patient, reqUser) => {
+  const scope = await resolvePatientAccessScope(patient, reqUser);
+  const patientIds = scope.patientIds.length ? scope.patientIds : [patient._id];
+  const patientIdStrings = scope.patientIdStrings.length ? scope.patientIdStrings : [String(patient._id)];
+  const medicalIds = scope.medicalIds || [];
+  const isCrossHospitalTransfer = Boolean(
+    !scope.isSelfPatient &&
+    patient.hospitalId &&
+    reqUser.hospitalId &&
+    String(patient.hospitalId) !== String(reqUser.hospitalId)
+  );
+  const queryOpts = (scope.isSelfPatient || isCrossHospitalTransfer) ? { bypassPatientIsolation: true } : {};
+  return { patientIds, patientIdStrings, medicalIds, queryOpts };
+};
 
 // ─── V.1 — Theo dõi sinh hiệu theo thời gian (Vitals Trend Chart) ────────────
 // @route GET /api/v1/personal-health/vitals-trend
@@ -28,10 +44,12 @@ export const getVitalsTrend = async (req, res) => {
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - days);
 
+    const { patientIds, queryOpts } = await getScopedPatientContext(patient, req.user);
+
     const vitals = await VitalSign.find({
-      patient_id: targetPatientId,
+      patient_id: { $in: patientIds },
       recorded_at: { $gte: startDate }
-    }).sort({ recorded_at: 1 }).lean();
+    }).setOptions(queryOpts).sort({ recorded_at: 1 }).lean();
 
     // Phân tích chỉ số bất thường
     const analyzedVitals = vitals.map(v => {
@@ -80,13 +98,16 @@ export const getMedicineReminders = async (req, res) => {
       return errorResponse(res, "Không tìm thấy người bệnh hoặc bạn không có quyền truy cập hồ sơ thuốc này.", 403);
     }
 
+    const { patientIds, queryOpts } = await getScopedPatientContext(patient, req.user);
+
     // Lấy danh sách nhắc nhở uống thuốc (cả pending và done)
     const reminders = await MedicineReminder.find({
-      patientId: targetPatientId,
-    }).sort({ date: -1, time: 1 }).limit(30).lean();
+      patientId: { $in: patientIds },
+    }).setOptions(queryOpts).sort({ date: -1, time: 1 }).limit(30).lean();
 
     // Lấy các đơn thuốc gần nhất
-    const prescriptions = await Prescription.find({ patient_id: targetPatientId })
+    const prescriptions = await Prescription.find({ patient_id: { $in: patientIds } })
+      .setOptions(queryOpts)
       .sort({ createdAt: -1 })
       .limit(5)
       .lean();
@@ -117,7 +138,14 @@ export const getLabResultsWithExplanation = async (req, res) => {
       return errorResponse(res, "Không tìm thấy người bệnh hoặc bạn không có quyền truy cập kết quả xét nghiệm này.", 403);
     }
 
-    const labOrders = await LabOrder.find({ patient_id: targetPatientId })
+    const { patientIds, queryOpts } = await getScopedPatientContext(patient, req.user);
+
+    const labFilter = { patient_id: { $in: patientIds } };
+    if (req.user?.role === "patient") {
+      labFilter.status = { $in: ["VERIFIED", "COMPLETED"] };
+    }
+    const labOrders = await LabOrder.find(labFilter)
+      .setOptions(queryOpts)
       .sort({ ordered_at: -1 })
       .limit(10)
       .lean();
@@ -175,12 +203,17 @@ export const getEmrSummaryForPatient = async (req, res) => {
       return errorResponse(res, "Không tìm thấy người bệnh hoặc bạn không có quyền truy cập hồ sơ bệnh án này.", 403);
     }
 
+    const { patientIds, patientIdStrings, medicalIds, queryOpts } = await getScopedPatientContext(patient, req.user);
+    const patientIdKeys = [...new Set([...patientIdStrings, ...(medicalIds || []).filter(Boolean)])];
+
     const records = await MedicalRecord.find({
       $or: [
-        { patientId: targetPatientId.toString() },
-        { patient_id: targetPatientId }
-      ]
+        { patientId: { $in: patientIdKeys } },
+        { patient_id: { $in: patientIds } },
+        { userId: { $in: patientIds } },
+      ],
     })
+      .setOptions(queryOpts)
       .sort({ createdAt: -1 })
       .lean();
 

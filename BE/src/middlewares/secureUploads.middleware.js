@@ -48,7 +48,16 @@ const BLOCKED_DIRECTORIES = [
 ];
 
 export const secureUploadsProtection = (req, res, next) => {
-  const requestUrl = decodeURIComponent(req.path || req.url || "").toLowerCase();
+  let requestUrl;
+  try {
+    requestUrl = decodeURIComponent(req.path || req.url || "").replace(/\\/g, "/").toLowerCase();
+  } catch {
+    return res.status(400).json({
+      success: false,
+      status: "error",
+      message: "Đường dẫn yêu cầu không hợp lệ.",
+    });
+  }
 
   // 1. Chặn tấn công duyệt thư mục ngược (Path Traversal: ../)
   if (requestUrl.includes("..") || requestUrl.includes("./")) {

@@ -13,11 +13,11 @@ import {
   reviewShiftRegistration,
   cancelMyRegistration,
 } from "../controllers/schedule.controller.js";
-import { protect, checkRole } from "../middlewares/auth.middleware.js";
+import { protect, checkRole, denyPlatformAdmin } from "../middlewares/auth.middleware.js";
 
 const router = Router();
 
-router.use(protect);
+router.use(protect, denyPlatformAdmin);
 
 const ALL_STAFF_ROLES = [
   "doctor",
@@ -29,10 +29,8 @@ const ALL_STAFF_ROLES = [
   "receptionist",
   "pharmacist",
   "hospital_admin",
-  "admin",
-  "system_admin",
 ];
-const SCHEDULE_ADMIN_ROLES = ["department_head", "hospital_admin", "admin", "system_admin"];
+const SCHEDULE_ADMIN_ROLES = ["department_head", "hospital_admin"];
 
 // ── Shift Registrations & Approval Inbox ──────────────────────────────────────
 router.post("/register", checkRole(ALL_STAFF_ROLES), registerSchedule);

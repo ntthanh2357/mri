@@ -1,4 +1,4 @@
-import { isValidObjectId } from "mongoose";
+import mongoose, { isValidObjectId } from "mongoose";
 import { Assignment } from "../models/assignment.model.js";
 import { User } from "../models/user.model.js";
 import { Visit } from "../models/visit.model.js";
@@ -85,18 +85,35 @@ export const autoAssignDoctor = async (req, res) => {
       candidates.push(...fallbackCandidates);
     }
 
-    // Lọc bác sĩ còn slot (currentCaseload < maxCaseload)
+    // Đếm số ca phân công ĐANG HOẠT ĐỘNG thực tế từ DB (tránh currentCaseload bị kẹt vĩnh viễn khi ca hoàn tất)
+    // aggregate() không tự ép kiểu chuỗi → ObjectId như find(): phải ép kiểu hospitalId để không luôn trả []
+    const candidateIds = candidates.map((d) => d._id);
+    const hospitalObjId = isValidObjectId(hospitalId) ? new mongoose.Types.ObjectId(String(hospitalId)) : hospitalId;
+    const activeCounts = await Assignment.aggregate([
+      {
+        $match: {
+          hospitalId: hospitalObjId,
+          doctorId: { $in: candidateIds },
+          status: { $in: ["pending", "acknowledged", "in_progress"] },
+        },
+      },
+      { $group: { _id: "$doctorId", count: { $sum: 1 } } },
+    ]);
+    const liveCaseloadMap = new Map(activeCounts.map((row) => [String(row._id), row.count]));
+    const getLiveCaseload = (doc) => liveCaseloadMap.get(String(doc._id)) ?? 0;
+
+    // Lọc bác sĩ còn slot (liveCaseload < maxCaseload)
     const availableDoctors = candidates.filter(d =>
-      (d.profile?.currentCaseload || 0) < (d.profile?.maxCaseload || 10)
+      getLiveCaseload(d) < (d.profile?.maxCaseload || 10)
     );
 
     if (!availableDoctors.length) {
       return errorResponse(res, "Tất cả bác sĩ đang đầy ca. Vui lòng phân công thủ công (D.3).", 400);
     }
 
-    // Chọn bác sĩ có caseload thấp nhất
+    // Chọn bác sĩ có caseload thực tế thấp nhất
     const selectedDoctor = availableDoctors.reduce((min, d) =>
-      (d.profile?.currentCaseload || 0) < (min.profile?.currentCaseload || 0) ? d : min
+      getLiveCaseload(d) < getLiveCaseload(min) ? d : min
     );
 
     // Tính deadline
@@ -110,15 +127,15 @@ export const autoAssignDoctor = async (req, res) => {
       doctorId: selectedDoctor._id,
       type: assignmentType,
       priority: visit.priority === 'khẩn cấp' ? 1 : 5,
-      caseloadAtAssignment: selectedDoctor.profile?.currentCaseload || 0,
+      caseloadAtAssignment: getLiveCaseload(selectedDoctor),
       deadlineAt,
     });
     await assignment.save();
 
-    // Tăng caseload của bác sĩ
+    // Đồng bộ currentCaseload thực tế của bác sĩ
     await User.updateOne(
       { _id: selectedDoctor._id },
-      { $inc: { "profile.currentCaseload": 1 } }
+      { $set: { "profile.currentCaseload": getLiveCaseload(selectedDoctor) + 1 } }
     );
 
     // Gửi thông báo bác sĩ (J.1)
@@ -274,17 +291,46 @@ export const getCaseloadDashboard = async (req, res) => {
       isLocked: false
     }, "profile email").lean();
 
-    // Đếm số assignment đang chạy cho từng bác sĩ
-    const caseloadData = await Promise.all(doctors.map(async (doctor) => {
-      const activeCases = await Assignment.countDocuments({
-        doctorId: doctor._id,
-        status: { $in: ['pending', 'acknowledged', 'in_progress'] }
-      });
-      const overdueCases = await Assignment.countDocuments({
-        doctorId: doctor._id,
-        status: { $in: ['pending', 'acknowledged'] },
-        deadlineAt: { $lt: new Date() }
-      });
+    // Đếm số assignment đang chạy & quá hạn cho toàn bộ bác sĩ bằng 1 aggregation thay vì 2*N queries
+    const doctorIds = doctors.map((d) => d._id);
+    const now = new Date();
+    const caseloadAgg = doctorIds.length > 0
+      ? await Assignment.aggregate([
+          {
+            $match: {
+              doctorId: { $in: doctorIds },
+              status: { $in: ["pending", "acknowledged", "in_progress"] },
+            },
+          },
+          {
+            $group: {
+              _id: "$doctorId",
+              activeCases: { $sum: 1 },
+              overdueCases: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $in: ["$status", ["pending", "acknowledged"]] },
+                        { $lt: ["$deadlineAt", now] },
+                      ],
+                    },
+                    1,
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+      : [];
+
+    const statsByDoc = new Map(caseloadAgg.map((row) => [String(row._id), row]));
+    const caseloadData = doctors.map((doctor) => {
+      const stat = statsByDoc.get(String(doctor._id));
+      const activeCases = stat?.activeCases || 0;
+      const overdueCases = stat?.overdueCases || 0;
+      const maxCaseload = doctor.profile?.maxCaseload || 10;
 
       return {
         doctorId: doctor._id,
@@ -292,12 +338,12 @@ export const getCaseloadDashboard = async (req, res) => {
         email: doctor.email,
         specialty: doctor.profile?.specialty,
         isOnCall: doctor.profile?.isOnCall,
-        maxCaseload: doctor.profile?.maxCaseload || 10,
+        maxCaseload,
         currentCaseload: activeCases,
         overdueCases,
-        loadPercentage: Math.round((activeCases / (doctor.profile?.maxCaseload || 10)) * 100),
+        loadPercentage: Math.round((activeCases / maxCaseload) * 100),
       };
-    }));
+    });
 
     return successResponse(res, caseloadData, "Lấy dashboard caseload thành công.");
   } catch (err) {
@@ -384,6 +430,8 @@ export const getAllAssignments = async (req, res) => {
     // isOverridden=true) nên lọc theo cờ isOverridden thay vì status enum.
     if (overridden === "true") filter.isOverridden = true;
 
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const total = await Assignment.countDocuments(filter);
     const assignments = await Assignment.find(filter)
       .populate("doctorId", "profile.name profile.fullName profile.specialty")
@@ -395,8 +443,8 @@ export const getAllAssignments = async (req, res) => {
         populate: { path: "patientId", select: "profile.name" },
       })
       .sort({ priority: 1, createdAt: -1 })
-      .skip((parseInt(page) - 1) * parseInt(limit))
-      .limit(parseInt(limit));
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit);
 
     return successResponse(res, { assignments, total }, "Lấy danh sách phân công thành công.");
   } catch (err) {

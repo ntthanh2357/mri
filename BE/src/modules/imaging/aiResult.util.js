@@ -89,7 +89,7 @@ export const aiSuggestionText = (aiReport) => {
 export const applyAiResultToImaging = async ({ imagingResultId, hospitalId, aiReport, fillDraft = null, representativeSliceUrl = null }) => {
   if (!imagingResultId || !hospitalId || !aiReport) return { applied: false, reason: "missing" };
   const base = { _id: imagingResultId, hospitalId, isSigned: { $ne: true } };
-  const opts = { bypassTenancy: true };
+  const opts = { bypassPatientIsolation: true };
   const res = await ImagingResult.updateOne(base, { $set: { aiReport, aiStatus: "completed", aiError: "" } }).setOptions(opts);
   if (!res.matchedCount) {
     const exists = await ImagingResult.exists({ _id: imagingResultId, hospitalId }).setOptions(opts);
@@ -118,7 +118,7 @@ export const AI_PENDING_VISIT_STATUSES = ["chờ kết quả AI", "đang chụp"
  * chờ AI chuyển "lỗi AI", báo bác sĩ chỉ định. Không bao giờ thay bằng kết quả mặc định (vd. "notumor").
  */
 export const markAiAnalysisFailed = async ({ imagingResultId = null, hospitalId, visitId = null, doctorId = null, senderId = null, reason = "" }) => {
-  const opts = { bypassTenancy: true };
+  const opts = { bypassPatientIsolation: true };
   const why = String(reason || "Không rõ nguyên nhân").slice(0, 300);
   if (imagingResultId && hospitalId) {
     await ImagingResult.updateOne({ _id: imagingResultId, hospitalId, isSigned: { $ne: true } }, { $set: { aiStatus: "failed", aiError: why } }).setOptions(opts);

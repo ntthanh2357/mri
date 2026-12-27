@@ -1,8 +1,6 @@
 import { SupportTicket } from "../models/supportTicket.model.js";
-import { Visit } from "../models/visit.model.js";
 import { User } from "../models/user.model.js";
-import { ImagingResult } from "../models/imagingResult.model.js";
-import { LabOrder } from "../models/labOrder.model.js";
+import { AuditLog } from "../models/auditLog.model.js";
 
 import { inputErrorStatus } from "../utils/inputError.util.js";
 // ─── 1. Tạo ticket hỗ trợ ───────────────────────────────────────────────────
@@ -82,12 +80,16 @@ export const updateTicketStatus = async (req, res) => {
     const { id } = req.params;
     const { status, note } = req.body;
 
+    if (!id || !/^[a-f\d]{24}$/i.test(String(id))) {
+      return res.status(400).json({ success: false, message: "ID ticket không hợp lệ." });
+    }
+
     if (!["open", "in_progress", "resolved", "closed"].includes(status)) {
       return res.status(400).json({ success: false, message: "Trạng thái không hợp lệ." });
     }
 
     const updateData = { status };
-    if (note) updateData.note = note;
+    if (note !== undefined) updateData.note = String(note);
     if (status === "resolved") {
       updateData.resolvedAt = new Date();
       updateData.resolvedBy = req.user.id;
@@ -114,71 +116,25 @@ export const getSystemMetrics = async (req, res) => {
     if (!isSystemAdmin && !req.user.hospitalId) {
       return res.status(403).json({ success: false, message: "Tài khoản chưa được gán vào bệnh viện nào." });
     }
-    const hospitalFilter = isSystemAdmin ? {} : { hospitalId: req.user.hospitalId };
-
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const thisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
 
-    // Truy vấn song song để giảm thời gian chờ
-    const [
-      visitsTodayCount,
-      visitsMonthCount,
-      activeUsersCount,
-      openTicketsCount,
-      imagingTodayCount,
-      pendingLabsCount,
-    ] = await Promise.all([
-      Visit.countDocuments({
-        ...hospitalFilter,
-        createdAt: { $gte: today },
-      }),
-      Visit.countDocuments({
-        ...hospitalFilter,
-        createdAt: { $gte: thisMonth },
-      }),
-      User.countDocuments({
-        ...hospitalFilter,
-        isLocked: false,
-        role: { $in: ["doctor", "nurse", "technician", "receptionist"] },
-      }),
-      SupportTicket.countDocuments({
-        ...hospitalFilter,
-        status: "open",
-      }),
-      ImagingResult.countDocuments({
-        ...hospitalFilter,
-        createdAt: { $gte: today },
-      }).catch(() => 0),
-      LabOrder.countDocuments({
-        ...hospitalFilter,
-        status: "PENDING",
-      }).catch(() => 0),
+    // Separation of Duties: system_admin chỉ nhận chỉ số vận hành CNTT, không đọc trực tiếp dữ liệu lâm sàng
+    const [activeAccountsCount, openTicketsCount, auditLogsTodayCount] = await Promise.all([
+      User.countDocuments({ isLocked: false, isDeleted: { $ne: true } }),
+      SupportTicket.countDocuments({ status: "open" }),
+      AuditLog.countDocuments({ createdAt: { $gte: today } }).catch(() => 0),
     ]);
 
-    // Tính tỷ lệ sử dụng (%) từ số liệu thực
-    const maxCapacity = 50; // visits/day default
-    const utilizationPercent = Math.min(
-      Math.round((visitsTodayCount / maxCapacity) * 100),
-      100
-    );
-
+    const mem = process.memoryUsage();
     return res.status(200).json({
       success: true,
       metrics: {
-        // Hiển thị dưới dạng "tải hệ thống" từ lượt khám thực tế
-        systemUtilization: utilizationPercent,
-        visitedToday: visitsTodayCount,
-        visitedThisMonth: visitsMonthCount,
-        activeStaff: activeUsersCount,
+        activeStaff: activeAccountsCount,
         openSupportTickets: openTicketsCount,
-        imagingToday: imagingTodayCount,
-        pendingLabOrders: pendingLabsCount,
-        // Thời gian trung bình giả lập từ số liệu thực (ms per visit estimate)
-        estimatedLatencyMs:
-          visitsTodayCount > 0
-            ? Math.round((visitsTodayCount / maxCapacity) * 800 + 200)
-            : 0,
+        auditLogsToday: auditLogsTodayCount,
+        uptimeSeconds: Math.round(process.uptime()),
+        memoryUsageMb: Math.round(mem.rss / (1024 * 1024)),
         lastUpdated: new Date().toISOString(),
       },
     });

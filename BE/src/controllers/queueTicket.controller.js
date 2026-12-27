@@ -32,9 +32,14 @@ export const listHospitals = wrap(async (req, res) => {
 
 // GET /api/v1/queue-tickets/me
 export const getMine = wrap(async (req, res) => {
-  const hospitalId = await patientHospitalId(req);
-  if (!hospitalId) return successResponse(res, { ticket: null, needHospital: true });
-  return successResponse(res, await service.getMyTicket(req.user.id, hospitalId));
+  let hospitalId = await patientHospitalId(req);
+  if (!hospitalId) {
+    const mineToday = await service.findMyTicketToday(req.user.id);
+    if (mineToday?.hospitalId) hospitalId = mineToday.hospitalId;
+  }
+  if (!hospitalId) return successResponse(res, { ticket: null, needHospital: true, assignedHospitalId: null });
+  const data = await service.getMyTicket(req.user.id, hospitalId);
+  return successResponse(res, { ...data, assignedHospitalId: req.user.hospitalId ? String(req.user.hospitalId) : null });
 });
 
 // POST /api/v1/queue-tickets  { hospitalId? }
@@ -46,7 +51,13 @@ export const take = wrap(async (req, res) => {
 
 // PUT /api/v1/queue-tickets/me/cancel
 export const cancelMine = wrap(async (req, res) => {
-  const hospitalId = await patientHospitalId(req);
+  let hospitalId = await patientHospitalId(req);
+  if (!hospitalId) {
+    const mineToday = await service.findMyTicketToday(req.user.id);
+    if (mineToday && service.ACTIVE_STATUSES.includes(mineToday.status)) {
+      hospitalId = mineToday.hospitalId;
+    }
+  }
   return successResponse(res, await service.cancelMyTicket(req.user.id, hospitalId), "Đã huỷ số.");
 });
 
@@ -75,7 +86,11 @@ export const markServed = wrap(async (req, res) =>
 
 // GET /api/v1/queue-tickets/stream — SSE đẩy tín hiệu cập nhật hàng đợi theo thời gian thực
 export const streamEvents = wrap(async (req, res) => {
-  const hospitalId = req.user.role === "patient" ? await patientHospitalId(req) : req.user.hospitalId;
+  let hospitalId = req.user.role === "patient" ? await patientHospitalId(req) : req.user.hospitalId;
+  if (!hospitalId && req.user.role === "patient") {
+    const mineToday = await service.findMyTicketToday(req.user.id);
+    if (mineToday?.hospitalId) hospitalId = mineToday.hospitalId;
+  }
   if (!hospitalId) return errorResponse(res, "Vui lòng chọn bệnh viện.", 400);
 
   req.setTimeout?.(0);

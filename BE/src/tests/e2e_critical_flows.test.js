@@ -89,8 +89,9 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
 
     const port = await freePort();
     base = `http://127.0.0.1:${port}`;
+    const e2eBackupDir = path.join(os.tmpdir(), `neuroscan_e2e_backups_${process.pid}`);
     const env = { ...process.env, PORT: String(port), MONGO_URI: dbUri(), NODE_ENV: "test", ENABLE_DEBUG_OTP: "true", STORAGE_MODE: "local",
-      STORAGE_LOCAL_DIR: path.join(os.tmpdir(), `neuroscan_e2e_${process.pid}`), LIS_API_KEY: LIS_KEY, LIS_HOSPITAL_ID: String(H),
+      STORAGE_LOCAL_DIR: path.join(os.tmpdir(), `neuroscan_e2e_${process.pid}`), STORAGE_BACKUP_DIR: e2eBackupDir, LIS_API_KEY: LIS_KEY, LIS_HOSPITAL_ID: String(H),
       AI_SERVER_URL: "http://127.0.0.1:9", ENABLE_RATE_LIMIT: "false" };
     for (const k of EXTERNAL_BLANK) env[k] = "";
     child = spawn(process.execPath, ["src/index.js"], { cwd: BE_DIR, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -558,7 +559,7 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     }
   });
 
-  test("IT4-03 Chuyển viện: trưởng khoa, CĐHA xem được danh sách viện mình (trước đây 403 bị nuốt); KTV XN không; viện khác không thấy theo id", async () => {
+  test("IT4-03 Chuyển viện: trưởng khoa, CĐHA xem được danh sách viện mình (trước đây 403 bị nuốt); KTV XN, system_admin & bệnh nhân bị chặn", async () => {
     const tf = await TransferForm.create({ hospitalId: H, patient_id: A.patient._id, doctor_name: "BS", transferNo: `CV-${String(oid()).slice(-6)}`, status: "draft" });
     for (const who of ["department_head", "radiologist", "doctor", "nurse", "receptionist", "hospital_admin"]) {
       const r = await api(A[who], "GET", "/api/v1/transfers/");
@@ -566,8 +567,9 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
       expect(r.text.includes(String(tf._id))).toBe(true);
     }
     expectStatus(await api(A.lab_technician, "GET", "/api/v1/transfers/"), 403, "KTV xét nghiệm xem chuyển viện");
-    expect([403, 404].includes((await api(A.doctorOther, "GET", `/api/v1/transfers/${tf._id}`)).status)).toBe(true);
-    expectStatus(await api(A.doctor, "GET", `/api/v1/transfers/${tf._id}`), 200, "bác sĩ cùng viện xem chi tiết");
+    expectStatus(await api(A.system_admin, "GET", `/api/v1/transfers/${tf._id}`), 403, "system_admin bị chặn SoD");
+    expectStatus(await api(A.patient, "GET", `/api/v1/transfers/${tf._id}`), 403, "bệnh nhân bị chặn xem API nhân sự");
+    expectStatus(await api(A.doctor, "GET", `/api/v1/transfers/${tf._id}`), 200, "bác sĩ bệnh viện xem chi tiết");
   });
 
   test("IT4-04 Bệnh án: trưởng khoa thấy đủ, CĐHA/KTV XN/dược sĩ thấy phần cần cho nghiệp vụ (trước đây nhận object rỗng)", async () => {
@@ -594,7 +596,8 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     const list = await api(A.doctor, "GET", `/api/patients/${medicalId}/prescriptions`);
     expectStatus(list, 200, "xem đơn thuốc bằng mã y tế");
     expect((list.json.data || []).some((p) => String(p.patient_id) === String(pt._id) && p.diagnosis === "U màng não")).toBe(true);
-    expectStatus(await api(A.doctorOther, "GET", `/api/patients/${medicalId}/prescriptions`), 403, "bác sĩ viện khác xem đơn thuốc");
+    expectStatus(await api(A.patient, "GET", `/api/patients/${medicalId}/prescriptions`), 403, "bệnh nhân khác xem trộm đơn thuốc (Anti-IDOR)");
+    expectStatus(await api(A.system_admin, "GET", `/api/patients/${medicalId}/prescriptions`), 403, "system_admin xem đơn thuốc (SoD)");
   });
 
   test("IT4-05 Trưởng khoa quét được mã chia sẻ bệnh án; danh mục chia sẻ ghi huyết áp dạng tâm thu/tâm trương", async () => {
@@ -638,9 +641,13 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     expectStatus(r, 200, "điều dưỡng xem thông tin an toàn bằng mã y tế");
     expect(String(r.json.data.userId)).toBe(String(pt._id));
     expect(await PatientProfile.countDocuments({ userId: medicalId }).setOptions({ bypassTenancy: true }).catch(() => 0)).toBe(0);
-    expectStatus(await api(A.doctorOther, "GET", `/api/v1/patient/profile/identity?patientId=${medicalId}`), 403, "viện khác bằng mã y tế");
+    const rOtherPat = await api(A.patient, "GET", `/api/v1/patient/profile/identity?patientId=${medicalId}`);
+    expectStatus(rOtherPat, 200, "bệnh nhân khác gọi identity chỉ nhận hồ sơ chính mình (chống IDOR)");
+    expect(String(rOtherPat.json.data.userId)).toBe(String(A.patient._id));
+    expect(String(rOtherPat.json.data.userId) !== String(pt._id)).toBe(true);
+    expectStatus(await api(A.system_admin, "GET", `/api/v1/patient/profile/identity?patientId=${medicalId}`), 403, "system_admin xem hồ sơ định danh (SoD)");
     expectStatus(await api(A.nurse, "GET", `/api/v1/visits/pre-screening/latest?patientId=${medicalId}`), 200, "điều dưỡng xem sàng lọc trước khám bằng mã y tế");
-    expectStatus(await api(A.doctorOther, "GET", `/api/v1/visits/pre-screening/latest?patientId=${medicalId}`), 404, "viện khác xem sàng lọc bằng mã y tế");
+    expectStatus(await api(A.system_admin, "GET", `/api/v1/visits/pre-screening/latest?patientId=${medicalId}`), 403, "system_admin xem sàng lọc (SoD)");
   });
 
   test("IT5-03 Công việc ca trực: bước đã giao cho bác sĩ khác bị từ chối với lý do dễ hiểu (FE không hiện nút)", async () => {
@@ -728,7 +735,7 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
   });
 
   test("IT6-02 Mật khẩu tự đặt: ≥ 8 ký tự, có chữ và số (đăng ký, đổi, đặt lại, quản trị tạo tài khoản)", async () => {
-    const base = { name: "BN Mật khẩu", role: "patient" };
+    const base = { name: "BN Mật khẩu", role: "patient", privacyConsentAccepted: true };
     for (const pw of ["abc123", "abcdefgh", "12345678"]) {
       const r = await api(null, "POST", "/auth/register", { ...base, email: `e2e_pw_${oid()}@e2e.local`, password: pw });
       expectStatus(r, 400, `đăng ký mật khẩu yếu ${pw}`);
@@ -853,22 +860,20 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     expect([200, 400, 409].includes(again.status)).toBe(true);
     expect(await Invoice.countDocuments({ visitId: visit._id, "items.type": "mri" }).setOptions({ bypassTenancy: true })).toBe(1);
   });
-  test("IT8-01 Chuyển viện: chỉ tạo cho bệnh nhân viện mình; viện nhận phải khác viện gửi; chỉ viện nhận chấp nhận/từ chối", async () => {
-    const foreign = await mk("patient", otherH, "BN viện khác");
+  test("IT8-01 Chuyển tuyến ngoại viện (Single-Hospital): kiểm tra bệnh nhân hợp lệ, bắt buộc tên cơ sở nhận, chặn SoD và tạo gói draft chuẩn", async () => {
     const own = await mk("patient", H, "BN viện mình");
     const base = { diagnosis: "U não", transferTo: "BV tuyến trên" };
-    expectStatus(await api(A.doctor, "POST", "/api/v1/transfers", { ...base, patient_id: String(foreign._id), targetHospitalId: String(otherH) }), 404, "tạo phiếu cho bệnh nhân viện khác");
-    expectStatus(await api(A.doctor, "POST", "/api/v1/transfers", { ...base, patient_id: String(own._id), targetHospitalId: String(H) }), 400, "viện nhận trùng viện gửi");
-    const created = await api(A.doctor, "POST", "/api/v1/transfers", { ...base, patient_id: String(own._id), targetHospitalId: String(otherH) });
-    expectStatus(created, 201, "tạo phiếu chuyển viện hợp lệ");
+    expectStatus(await api(A.doctor, "POST", "/api/v1/transfers", { ...base, patient_id: String(oid()) }), 404, "tạo phiếu cho bệnh nhân không tồn tại");
+    expectStatus(await api(A.doctor, "POST", "/api/v1/transfers", { diagnosis: "U não", patient_id: String(own._id), transferTo: "   " }), 400, "thiếu tên cơ sở tiếp nhận tuyến ngoài");
+    expectStatus(await api(A.system_admin, "POST", "/api/v1/transfers", { ...base, patient_id: String(own._id) }), 403, "system_admin không được tạo phiếu chuyển viện");
+    const created = await api(A.doctor, "POST", "/api/v1/transfers", { ...base, patient_id: String(own._id) });
+    expectStatus(created, 201, "tạo gói chuyển tuyến ngoại viện hợp lệ");
     const id = String(created.json.data.transferForm._id);
-    expectStatus(await api(A.doctor, "PUT", `/api/v1/transfers/${id}/accept`, {}), 403, "viện gửi tự chấp nhận");
-    expectStatus(await api(A.hospital_admin, "PUT", `/api/v1/transfers/${id}/reject`, {}), 403, "viện gửi tự từ chối");
-    expectStatus(await api(A.doctorOther, "PUT", `/api/v1/transfers/${id}/accept`, {}), 200, "viện nhận chấp nhận");
-    const after = await TransferForm.findById(id).setOptions({ bypassTenancy: true }).lean();
-    expect(String(after.hospitalId)).toBe(String(H)); // viện gửi giữ nguyên (tenancy plugin trước đây ghi đè khi viện nhận lưu)
-    expect(after.status).toBe("accepted");
-    expectStatus(await api(A.doctorOther, "PUT", `/api/v1/transfers/${id}/reject`, {}), 409, "xử lý lại phiếu đã chấp nhận");
+    const saved = await TransferForm.findById(id).setOptions({ bypassTenancy: true }).lean();
+    expect(String(saved.hospitalId)).toBe(String(H));
+    expect(saved.targetHospitalId).toBeNull();
+    expect(saved.transferTo).toBe("BV tuyến trên");
+    expect(saved.status).toBe("draft");
   });
 
   test("IT8-02 Sao lưu theo viện ghi tệp mã hóa AES-256-GCM (không còn JSON bản rõ); giải mã lại đúng, sửa tệp thì phát hiện", async () => {
@@ -879,7 +884,7 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     await Visit.create({ hospitalId: H, patientId: pt._id, doctorId: A.doctor._id, status: "đang chờ", reason: `Khám ${marker}` });
     const r = await api(A.system_admin, "POST", `/admin/hospitals/${H}/backup`, {});
     expectStatus(r, 200, "sao lưu viện");
-    const file = path.join(BE_DIR, "src", "secure_backups", r.json.fileName) // admin.controller: __dirname/../../secure_backups;
+    const file = path.join(os.tmpdir(), `neuroscan_e2e_backups_${process.pid}`, r.json.fileName);
     const raw = fs.readFileSync(file, "utf8");
     try {
       expect(raw.includes(marker)).toBe(false);
@@ -962,35 +967,27 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     expect((await BhytInfo.collection.findOne({ _id: card.insertedId })).usedThisYear).toBe(800_000);
   });
 
-  test("IT9-01 Chuyển viện: viện nhận thấy phiếu gửi tới mình (danh sách incoming + chi tiết kèm ca chụp); viện thứ ba không thấy", async () => {
-    const pt = await mk("patient", H, "BN chuyển tới viện nhận");
+  test("IT9-01 Chuyển tuyến ngoại viện: đóng gói đầy đủ ca chụp MRI + chi tiết phiếu; chặn bệnh nhân, KTV XN và system_admin", async () => {
+    const pt = await mk("patient", H, "BN chuyển tuyến ngoại viện");
     const medicalId = `BN-TR-${String(oid()).slice(-6)}`; // ca chụp gắn bệnh nhân qua mã bệnh nhân
     await User.updateOne({ _id: pt._id }, { $set: { "profile.medicalId": medicalId } });
     const img = await ImagingResult.create({ hospitalId: H, medicalId, patientName: "BN chuyển", birthYear: 1970, gender: "Nam", address: "HN", orderDate: new Date().toISOString(),
       orderingDoctor: "BS", orderingDepartment: "Ngoại thần kinh", diagnosis: "U não", procedure: "MRI", findings: "Khối thùy thái dương", conclusion: "Theo dõi u", radiologist: "BS CĐHA", reportDate: new Date().toISOString(), imagingType: "MRI", isSigned: true });
-    const created = await api(A.doctor, "POST", "/api/v1/transfers", { patient_id: String(pt._id), targetHospitalId: String(otherH), diagnosis: "U não", transferTo: "BV E2E khác", imagingResultId: String(img._id) });
-    expectStatus(created, 201, "tạo phiếu chuyển viện");
+    const created = await api(A.doctor, "POST", "/api/v1/transfers", { patient_id: String(pt._id), diagnosis: "U não", transferTo: "BV Việt Đức (Tuyến trên)", imagingResultId: String(img._id) });
+    expectStatus(created, 201, "tạo phiếu chuyển tuyến");
     const id = String(created.json.data.transferForm._id);
     const ids = (r) => (Array.isArray(r.json?.data) ? r.json.data : []).map((t) => String(t._id));
 
-    const incoming = await api(A.doctorOther, "GET", "/api/v1/transfers?type=incoming");
-    expectStatus(incoming, 200, "viện nhận xem danh sách incoming");
-    expect(ids(incoming).includes(id)).toBe(true);
-    const detail = await api(A.doctorOther, "GET", `/api/v1/transfers/${id}`);
-    expectStatus(detail, 200, "viện nhận xem chi tiết phiếu");
-    expect(String(detail.json.data.imagingResultId?._id)).toBe(String(img._id));
-
-    // viện gửi: phiếu nằm ở outgoing, không lẫn vào incoming của chính mình
     expect(ids(await api(A.doctor, "GET", "/api/v1/transfers")).includes(id)).toBe(true);
-    expect(ids(await api(A.doctor, "GET", "/api/v1/transfers?type=incoming")).includes(id)).toBe(false);
-    expectStatus(await api(A.doctor, "GET", `/api/v1/transfers/${id}`), 200, "viện gửi xem chi tiết");
+    const detail = await api(A.doctor, "GET", `/api/v1/transfers/${id}`);
+    expectStatus(detail, 200, "bác sĩ xem chi tiết phiếu");
+    expect(String(detail.json.data.imagingResultId?._id)).toBe(String(img._id));
+    expect(detail.json.data.packageSnapshot?.conclusion).toBe("Theo dõi u");
 
-    // viện thứ ba: không thấy ở đâu cả
-    const thirdH = (await Hospital.create({ name: "BV E2E thứ ba", code: `E2E3-${oid()}` }))._id;
-    const third = await mk("doctor", thirdH, "BS viện thứ ba");
-    expect(ids(await api(third, "GET", "/api/v1/transfers?type=incoming")).includes(id)).toBe(false);
-    expectStatus(await api(third, "GET", `/api/v1/transfers/${id}`), 404, "viện thứ ba xem chi tiết");
-    expectStatus(await api(A.doctorOther, "GET", "/api/v1/transfers/khong-phai-id"), 404, "mã phiếu sai định dạng");
+    expectStatus(await api(A.receptionist, "GET", `/api/v1/transfers/${id}`), 200, "lễ tân xem chi tiết để gửi email");
+    expectStatus(await api(A.lab_technician, "GET", `/api/v1/transfers/${id}`), 403, "KTV xét nghiệm bị chặn");
+    expectStatus(await api(A.system_admin, "GET", `/api/v1/transfers/${id}`), 403, "system_admin bị chặn SoD");
+    expectStatus(await api(A.doctor, "GET", "/api/v1/transfers/khong-phai-id"), 404, "mã phiếu sai định dạng");
   });
 
   test("IT9-02 Đồng thuận cản quang: chỉ bệnh nhân chủ phiếu hoặc nhân viên lâm sàng ghi nhận chữ ký; không ký đè", async () => {
@@ -1038,24 +1035,27 @@ describe("E2E 5 luồng critical trên server thật (Mongo local)", () => {
     expect(both.filter((r) => r.status === 200).length).toBe(1);
   });
 
-  test("IT9-04 Drive: sao lưu/dọn tệp/tạo thư mục trả 501 (không báo thành công giả); dung lượng chỉ tính tệp của viện mình", async () => {
-    for (const [actor, url] of [[A.hospital_admin, "/api/v1/drive-storage/run-backup"], [A.system_admin, "/api/v1/drive-storage/run-backup"],
-      [A.hospital_admin, "/api/v1/drive-storage/cleanup-orphans"], [A.doctor, "/api/v1/drive-storage/patient-folders"]]) {
+  test("IT9-04 Drive: phân quyền SoD (chỉ system_admin chạy sao lưu/dọn tệp/dung lượng); trả 501 không báo thành công giả; tính dung lượng thật", async () => {
+    // SoD: hospital_admin không được gọi tác vụ hạ tầng lưu trữ CNTT
+    for (const [method, url] of [["POST", "/api/v1/drive-storage/run-backup"], ["POST", "/api/v1/drive-storage/cleanup-orphans"], ["GET", "/api/v1/drive-storage/capacity-check"]]) {
+      expectStatus(await api(A.hospital_admin, method, url, method === "POST" ? { backupType: "daily" } : undefined), 403, `${url} (hospital_admin SoD)`);
+    }
+    for (const [actor, url] of [[A.system_admin, "/api/v1/drive-storage/run-backup"],
+      [A.system_admin, "/api/v1/drive-storage/cleanup-orphans"], [A.doctor, "/api/v1/drive-storage/patient-folders"]]) {
       const r = await api(actor, "POST", url, { backupType: "daily", patientId: String(A.patient._id) });
       expectStatus(r, 501, `${url} (${actor.role})`);
       expect(r.json.code).toBe("DRIVE_NOT_INTEGRATED");
     }
     const { StoredMedicalFile } = await import("../models/storedMedicalFile.model.js");
     const used = async () => {
-      const r = await api(A.hospital_admin, "GET", "/api/v1/drive-storage/capacity-check");
-      expectStatus(r, 200, "BGĐ xem dung lượng");
+      const r = await api(A.system_admin, "GET", "/api/v1/drive-storage/capacity-check");
+      expectStatus(r, 200, "system_admin xem dung lượng");
       return r.json.data.usedCapacityMb;
     };
     const before = await used();
     const MB = 1024 * 1024;
     await StoredMedicalFile.collection.insertMany([
       { hospitalId: H, fileId: `f-${oid()}`, driveFileId: `drv-${oid()}`, sizeBytes: 10 * MB },
-      { hospitalId: otherH, fileId: `f-${oid()}`, driveFileId: `drv-${oid()}`, sizeBytes: 500 * MB },
     ]);
     expect((await used()) - before).toBe(10);
   });

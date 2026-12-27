@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 /**
  * EmergencyEvent / EmergencyAlert — Quản lý sự cố cấp cứu chuyên khoa U Não
@@ -8,7 +8,7 @@ import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
  */
 const emergencyAlertSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
     visitId: { type: Schema.Types.ObjectId, ref: 'Visit', default: null, index: true },
     patientId: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     medicalRecordId: { type: Schema.Types.ObjectId, ref: 'MedicalRecord', default: null },
@@ -118,7 +118,6 @@ const emergencyAlertSchema = new Schema(
         'escalated'              // Đã leo thang
       ],
       default: 'triggered',
-      index: true
     },
 
     // Cơ chế Leo thang cảnh báo đa cấp
@@ -211,8 +210,8 @@ const emergencyAlertSchema = new Schema(
   { timestamps: true }
 );
 
-emergencyAlertSchema.index({ hospitalId: 1, status: 1, triggeredAt: -1 });
-emergencyAlertSchema.plugin(tenancyPlugin);
+emergencyAlertSchema.index({ status: 1, triggeredAt: -1 });
+emergencyAlertSchema.plugin(patientIsolationPlugin);
 
 export const EmergencyAlert = model("EmergencyAlert", emergencyAlertSchema);
 export const EmergencyEvent = EmergencyAlert; // Alias tiêu chuẩn lâm sàng

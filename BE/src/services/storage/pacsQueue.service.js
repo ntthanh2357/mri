@@ -4,6 +4,7 @@ import { readLocalBuffer, existsOnLocal, getLocalRoot } from "./localAdapter.js"
 import path from "path";
 import { uploadEncryptedFile, getDriveFolderLockStats } from "./driveMirrorAdapter.js";
 import { encryptBuffer } from "../../utils/cryptoStorage.util.js";
+import { checkPatientConsentForPurpose } from "../../modules/emr/consentEnforcement.service.js";
 
 // ─── Cấu hình Hàng đợi Google Drive & AI (Có thể điều chỉnh khi chạy Test) ───
 let driveQueueConfig = {
@@ -65,6 +66,19 @@ const executeSingleDriveSyncJob = async (job) => {
   const record = await StoredMedicalFile.findById(fileRecordId);
   if (!record) return;
   if (record.syncStatus === "SYNCED" && record.driveFileId) return;
+
+  // Luật 91/2025/QH15: không đồng bộ bản sao lên Google Drive nếu bệnh nhân từ chối/rút đồng ý sao lưu đám mây
+  if (record.patientId) {
+    const cloudConsent = await checkPatientConsentForPurpose(record.patientId, "cloudStorageBackup");
+    if (!cloudConsent.allowed) {
+      await StoredMedicalFile.findByIdAndUpdate(record._id, {
+        syncStatus: "SKIPPED_CONSENT",
+        syncError: cloudConsent.reason,
+        lastSyncAttemptAt: new Date(),
+      });
+      return;
+    }
+  }
 
   // 1. Kiểm tra Cloud Deduplication theo SHA-256: đã có bản sao Drive dùng được → kế thừa, không tải lại.
   // Bản chính đã mã hóa (localEncrypted): chỉ kế thừa bản Drive của bản ghi dùng CHUNG tệp vật lý (cùng bản mã, cùng IV/tag);

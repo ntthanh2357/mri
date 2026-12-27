@@ -3,6 +3,7 @@ import StoredMedicalFile from "../models/storedMedicalFile.model.js";
 import { readLocalBuffer, existsOnLocal, getLocalRoot } from "../services/storage/localAdapter.js";
 import { uploadEncryptedFile } from "../services/storage/driveMirrorAdapter.js";
 import { encryptBuffer } from "../utils/cryptoStorage.util.js";
+import { checkPatientConsentForPurpose } from "../modules/emr/consentEnforcement.service.js";
 
 // localPath lưu tuyệt đối lúc ghi (vd. C:\... trên Windows): chạy trong Docker Linux phải tìm lại theo logicalPath dưới thư mục kho
 const resolveLocal = (file) => {
@@ -48,6 +49,18 @@ export const runSyncBatch = async () => {
 
     for (const file of pendingFiles) {
       try {
+        // Luật 91/2025/QH15: tôn trọng quyền từ chối / thu hồi đồng ý sao lưu đám mây của bệnh nhân
+        if (file.patientId) {
+          const cloudConsent = await checkPatientConsentForPurpose(file.patientId, "cloudStorageBackup");
+          if (!cloudConsent.allowed) {
+            file.syncStatus = "SKIPPED_CONSENT";
+            file.syncError = cloudConsent.reason;
+            file.lastSyncAttemptAt = new Date();
+            await file.save();
+            continue;
+          }
+        }
+
         const localPath = resolveLocal(file);
         if (!localPath) {
           file.syncStatus = "FAILED";

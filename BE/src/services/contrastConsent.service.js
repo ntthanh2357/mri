@@ -74,7 +74,7 @@ export const contrastConsentPending = async (visit) => {
   // lọc tường minh theo lượt khám + bệnh viện của lượt khám (bệnh nhân xem lượt khám ở bệnh viện khác bệnh viện gắn với tài khoản)
   const consent = await ConsentForm.findOne({ visitId: visit._id, hospitalId: visit.hospitalId, procedureName: CONTRAST_PROCEDURE })
     .select("patientSigned")
-    .setOptions({ bypassTenancy: true })
+    
     .lean();
   return !consent?.patientSigned;
 };
@@ -86,7 +86,7 @@ export const contrastRiskBlockMessage = async (visit) => {
   if (!visit?.mriOrder?.withContrast) return null;
   const consent = await ConsentForm.findOne({ visitId: visit._id, hospitalId: visit.hospitalId, procedureName: CONTRAST_PROCEDURE })
     .select("isBlockedByChecklist isDoctorOverridden")
-    .setOptions({ bypassTenancy: true })
+    
     .lean();
   return consent?.isBlockedByChecklist && !consent.isDoctorOverridden ? CONTRAST_BLOCKED_MESSAGE : null;
 };

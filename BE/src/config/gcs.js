@@ -27,21 +27,41 @@ const initGCS = () => {
 
 // ── Local file fallback ────────────────────────────────────────────────────────
 
+const sanitizeFolderSegment = (folder = "patient-records") =>
+  String(folder || "patient-records")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .map((seg) => seg.replace(/[^a-zA-Z0-9._-]/g, "_"))
+    .join("/") || "patient-records";
+
 const saveLocally = (fileBuffer, originalName, folder) => {
-  const dir = path.join(LOCAL_UPLOADS_DIR, folder);
+  const safeFolder = sanitizeFolderSegment(folder);
+  const dir = path.resolve(LOCAL_UPLOADS_DIR, safeFolder);
+  if (!dir.startsWith(LOCAL_UPLOADS_DIR + path.sep) && dir !== LOCAL_UPLOADS_DIR) {
+    throw new Error("Đường dẫn thư mục lưu trữ không hợp lệ.");
+  }
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
   const timestamp = Date.now();
-  const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safeName = path.basename(String(originalName || "file")).replace(/[^a-zA-Z0-9._-]/g, "_");
   const filename = `${timestamp}_${safeName}`;
-  fs.writeFileSync(path.join(dir, filename), fileBuffer);
-  return `/uploads/${folder}/${filename}`;
+  const fullPath = path.resolve(dir, filename);
+  if (!fullPath.startsWith(LOCAL_UPLOADS_DIR + path.sep)) {
+    throw new Error("Đường dẫn tệp lưu trữ không hợp lệ.");
+  }
+  fs.writeFileSync(fullPath, fileBuffer);
+  return `/uploads/${safeFolder}/${filename}`;
 };
 
 const deleteLocally = (fileUrl) => {
   try {
-    const rel = decodeURIComponent(fileUrl.replace(/^\/uploads\//, ""));
-    const filePath = path.join(LOCAL_UPLOADS_DIR, rel);
+    const cleanUrl = String(fileUrl || "").split("?")[0];
+    const rel = decodeURIComponent(cleanUrl.replace(/^\/uploads\//, ""));
+    const filePath = path.resolve(LOCAL_UPLOADS_DIR, rel);
+    if (!filePath.startsWith(LOCAL_UPLOADS_DIR + path.sep)) {
+      return;
+    }
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
   } catch {
     // Bỏ qua lỗi xóa file local
@@ -58,9 +78,10 @@ export const uploadToGCS = async (fileBuffer, originalName, mimeType, folder = "
     return saveLocally(fileBuffer, originalName, folder);
   }
 
+  const safeFolder = sanitizeFolderSegment(folder);
   const timestamp = Date.now();
-  const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const destPath = `${folder}/${timestamp}_${safeName}`;
+  const safeName = path.basename(String(originalName || "file")).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const destPath = `${safeFolder}/${timestamp}_${safeName}`;
 
   const file = b.file(destPath);
   await file.save(fileBuffer, {
@@ -68,8 +89,13 @@ export const uploadToGCS = async (fileBuffer, originalName, mimeType, folder = "
     resumable: false,
   });
 
-  await file.makePublic();
-  return `https://storage.googleapis.com/${process.env.GCS_BUCKET_NAME}/${destPath}`;
+  // Bảo mật y tế: KHÔNG gọi file.makePublic() — trả Signed URL V4 có hạn 15 phút
+  const [signedUrl] = await file.getSignedUrl({
+    version: "v4",
+    action: "read",
+    expires: Date.now() + 15 * 60 * 1000,
+  });
+  return signedUrl;
 };
 
 export const deleteFromGCS = async (fileUrl) => {

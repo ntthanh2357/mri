@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * R.1 — Thông tin thẻ BHYT của bệnh nhân
@@ -7,8 +7,8 @@ import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
  */
 const bhytInfoSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: "Hospital", required: true, index: true },
-    patientId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: "Hospital", required: false, default: null },
+    patientId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     visitId: { type: Schema.Types.ObjectId, ref: "Visit", default: null }, // Liên kết lần khám cụ thể
 
     // Thông tin thẻ BHYT (R.1) — [P1-9] KHÔNG lưu plaintext
@@ -65,8 +65,8 @@ const bhytInfoSchema = new Schema(
   { timestamps: true }
 );
 
-bhytInfoSchema.index({ hospitalId: 1, patientId: 1, cardNumberHash: 1 });
-bhytInfoSchema.plugin(tenancyPlugin);
+bhytInfoSchema.index({ patientId: 1, cardNumberHash: 1 });
+bhytInfoSchema.plugin(patientIsolationPlugin);
 
 export const BhytInfo = model("BhytInfo", bhytInfoSchema);
 export default BhytInfo;

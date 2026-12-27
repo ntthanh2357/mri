@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * MriSlot — Lịch hẹn chụp MRI (Module A.2, A.3)
@@ -7,12 +7,12 @@ import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
  */
 const mriSlotSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
-    roomId: { type: Schema.Types.ObjectId, ref: 'MriRoom', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
+    roomId: { type: Schema.Types.ObjectId, ref: 'MriRoom', required: true },
     visitId: { type: Schema.Types.ObjectId, ref: 'Visit', default: null, index: true },
     patientId: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     technicianId: { type: Schema.Types.ObjectId, ref: 'User', default: null },
-    startTime: { type: Date, required: true, index: true },
+    startTime: { type: Date, required: true },
     endTime: { type: Date, required: true },
     status: {
       type: String,
@@ -34,9 +34,9 @@ const mriSlotSchema = new Schema(
 
 // Index compound để tìm slot trống hiệu quả
 mriSlotSchema.index({ roomId: 1, startTime: 1 });
-mriSlotSchema.index({ hospitalId: 1, startTime: 1, status: 1 });
+mriSlotSchema.index({ startTime: 1, status: 1 });
 
-mriSlotSchema.plugin(tenancyPlugin);
+mriSlotSchema.plugin(patientIsolationPlugin);
 
 export const MriSlot = model("MriSlot", mriSlotSchema);
 export default MriSlot;

@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * MriRoom — Quản lý phòng máy MRI (Module A.1)
@@ -7,7 +7,7 @@ import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
  */
 const mriRoomSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null, index: true },
     name: { type: String, required: true, trim: true }, // VD: "Phòng MRI 1", "MRI Siemens 3T"
     modelMachine: { type: String, default: "" },        // Model máy: "Siemens MAGNETOM Vida 3T"
     location: { type: String, default: "" },            // Vị trí: "Tầng B1 - Khu CĐHA"
@@ -28,7 +28,7 @@ const mriRoomSchema = new Schema(
   { timestamps: true }
 );
 
-mriRoomSchema.plugin(tenancyPlugin);
+mriRoomSchema.plugin(patientIsolationPlugin);
 
 export const MriRoom = model("MriRoom", mriRoomSchema);
 export default MriRoom;

@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const prescriptionSchema = new Schema({
   visitId: { type: Schema.Types.ObjectId, ref: "Visit", default: null, index: true },
   hospitalId: {
     type: Schema.Types.ObjectId,
     ref: "Hospital",
-    required: true,
-    index: true
+    required: false, default: null
   },
   patient_id: {
     type: Schema.Types.ObjectId,
@@ -28,6 +27,7 @@ const prescriptionSchema = new Schema({
   drugs: [{
     name: { type: String, required: true },
     quantity: { type: Number, required: true },
+    dispensedQuantity: { type: Number, default: 0 },
     unit: { type: String, required: true, default: "viên" },
     usage: { type: String, default: "" },
     timesPerDay: { type: Number, default: 2 },
@@ -86,7 +86,6 @@ const prescriptionSchema = new Schema({
       "PARTIALLY_DISPENSED"
     ],
     default: "PENDING_DISPENSE",
-    index: true
   },
   dispensedAt: { type: Date, default: null },
   dispensedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
@@ -115,7 +114,10 @@ const prescriptionSchema = new Schema({
   timestamps: true
 });
 
-prescriptionSchema.plugin(tenancyPlugin);
+prescriptionSchema.index({ dispenseStatus: 1, createdAt: -1 });
+prescriptionSchema.index({ patient_id: 1, createdAt: -1 });
+prescriptionSchema.index({ invoiceId: 1 });
+prescriptionSchema.plugin(patientIsolationPlugin);
 
 export const Prescription = model("Prescription", prescriptionSchema, "prescriptions");
 export default Prescription;

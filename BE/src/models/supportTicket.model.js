@@ -1,4 +1,5 @@
 import { Schema, model } from "mongoose";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 const supportTicketSchema = new Schema(
   {
@@ -6,7 +7,6 @@ const supportTicketSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: "Hospital",
       default: null,
-      index: true,
     },
     userId: {
       type: Schema.Types.ObjectId,
@@ -50,6 +50,8 @@ const supportTicketSchema = new Schema(
   },
   { timestamps: true }
 );
+
+supportTicketSchema.plugin(patientIsolationPlugin);
 
 export const SupportTicket = model("SupportTicket", supportTicketSchema);
 export default SupportTicket;

@@ -16,6 +16,7 @@ export const createDataset = async (
     description: payload.description || "",
     price: payload.price ?? 0,
     status: payload.status || "pending",
+    isPublic: payload.isPublic !== undefined ? Boolean(payload.isPublic) : true,
   });
 
   await recordAuditLog({

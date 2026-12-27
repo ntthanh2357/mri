@@ -2,7 +2,7 @@ import { Router } from "express";
 import {
   fetchUsers,
   lockUser,
-fetchDatasets,
+  fetchDatasets,
   addDataset,
   fetchAuditLogs,
   fetchUserById,
@@ -10,7 +10,7 @@ fetchDatasets,
   unlockUserById,
   deleteUser,
   fetchStats,
-updateDatasetPrice,
+  updateDatasetPrice,
   anonymizeData,
   getAiFeedback,
   retrainAiModel,
@@ -28,12 +28,7 @@ updateDatasetPrice,
   updateStaffImagingSignPermission,
   createUser,
   fetchHospitals,
-  provisionHospital,
   getHospitalById,
-  activateHospital,
-  resetHospitalPassword,
-  toggleHospitalLock,
-  deleteHospital,
   createRevenueReport,
   getRevenueReports,
   getRevenueReportById,
@@ -41,9 +36,7 @@ updateDatasetPrice,
   createDrugReport,
   getDrugReports,
   getDrugReportById,
-  updateHospitalSubscription,
   getSlaStatus,
-  verifyTenantIsolation,
   backupHospitalData,
   restoreHospitalData,
   downloadHospitalBackup,
@@ -52,15 +45,21 @@ updateDatasetPrice,
   createAnnouncement,
   getAnnouncements,
   repairHospitalDrive,
-  getSubscriptionDashboard,
-  upgradeHospitalSubscription,
   checkAuditIntegrity,
   runEmrMigration,
 } from "./admin.controller.js";
-import { protect, checkRole } from "../../middlewares/auth.middleware.js";
+import { protect, checkRole, denyPlatformAdmin } from "../../middlewares/auth.middleware.js";
 import { requireSystemAdmin, requireHospitalAdmin } from "../../middlewares/role.middleware.js";
+import { streamHospitalLicense } from "./hospital.controller.js";
 
 const router = Router();
+
+// Endpoint xem/tải GPKD có xác thực (?lt= JWT ngắn hạn hoặc Bearer token System Admin)
+router.get(
+  "/hospitals/:id/license",
+  (req, res, next) => (req.query?.lt ? next() : protect(req, res, () => requireSystemAdmin(req, res, next))),
+  streamHospitalLicense
+);
 
 router.use(protect);
 
@@ -84,12 +83,7 @@ router.put("/datasets/:id/price", requireSystemAdmin, updateDatasetPrice);
 router.post("/anonymize", requireSystemAdmin, anonymizeData);
 router.post("/users", requireSystemAdmin, createUser);
 router.get("/hospitals", requireSystemAdmin, fetchHospitals);
-router.post("/hospitals/provision", requireSystemAdmin, provisionHospital);
 router.get("/hospitals/:id", requireSystemAdmin, getHospitalById);
-router.put("/hospitals/:id/activate", requireSystemAdmin, activateHospital);
-router.post("/hospitals/:id/reset-password", requireSystemAdmin, resetHospitalPassword);
-router.put("/hospitals/:id/toggle-lock", requireSystemAdmin, toggleHospitalLock);
-router.delete("/hospitals/:id", requireSystemAdmin, deleteHospital);
 router.post("/hospitals/:id/setup-drive", requireSystemAdmin, repairHospitalDrive);
 
 // ─── AI & Chatbot Management routes ──────────────────────────────────────────
@@ -103,25 +97,26 @@ router.post("/chatbot-config", requireSystemAdmin, saveChatbotConfig);
 router.get("/ai-training-stats", requireSystemAdmin, getAiTrainingStats);
 
 // ─── Hospital Operations Dashboard ───────────────────────────────────────────
-router.get("/dashboard", checkRole(["admin", "system_admin", "hospital_admin", "doctor", "technician", "nurse"]), getDashboardStats);
+router.get("/dashboard", denyPlatformAdmin, checkRole(["hospital_admin", "doctor", "technician", "nurse"]), getDashboardStats);
 router.put("/hospital-pricing", requireHospitalAdmin, updateHospitalPricing);
-router.get("/hospital-policies", checkRole(["hospital_admin"]), getHospitalPolicies);
-router.put("/hospital-policies", checkRole(["hospital_admin"]), updateHospitalPolicies);
-router.put("/staff/:id/imaging-sign-permission", checkRole(["hospital_admin"]), updateStaffImagingSignPermission);
+router.get("/hospital-policies", requireHospitalAdmin, getHospitalPolicies);
+router.put("/hospital-policies", requireHospitalAdmin, updateHospitalPolicies);
+router.put("/staff/:id/imaging-sign-permission", requireHospitalAdmin, updateStaffImagingSignPermission);
 
 // ─── Custom monthly reports (Revenue and Drug reports) ──────────────────────
-router.post("/reports/revenue", checkRole(["admin", "hospital_admin", "doctor"]), createRevenueReport);
-router.get("/reports/revenue-export", checkRole(["admin", "hospital_admin", "doctor"]), exportRevenueCSV);
-router.get("/reports/revenue", checkRole(["admin", "hospital_admin", "doctor"]), getRevenueReports);
-router.get("/reports/revenue/:id", checkRole(["admin", "hospital_admin", "doctor"]), getRevenueReportById);
-router.post("/reports/drugs", checkRole(["admin", "hospital_admin", "doctor"]), createDrugReport);
-router.get("/reports/drugs", checkRole(["admin", "hospital_admin", "doctor"]), getDrugReports);
-router.get("/reports/drugs/:id", checkRole(["admin", "hospital_admin", "doctor"]), getDrugReportById);
+router.post("/reports/revenue", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), createRevenueReport);
+router.get("/reports/revenue-export", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), exportRevenueCSV);
+router.get("/reports/revenue", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), getRevenueReports);
+router.get("/reports/revenue/:id", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), getRevenueReportById);
+router.post("/reports/drugs", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), createDrugReport);
+router.get("/reports/drugs", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), getDrugReports);
+router.get("/reports/drugs/:id", denyPlatformAdmin, checkRole(["hospital_admin", "doctor"]), getDrugReportById);
 
-// ─── SaaS Advanced Routes ───────────────────────────────────────────────────
-router.put("/hospitals/:id/subscription", requireSystemAdmin, updateHospitalSubscription);
+// ─── System Operations Routes (Single-Hospital IT Ops — system_admin only) ──
 router.get("/monitoring/sla", requireSystemAdmin, getSlaStatus);
-router.get("/tenants/verify-isolation", requireSystemAdmin, verifyTenantIsolation);
+router.post("/backup", requireSystemAdmin, backupHospitalData);
+router.get("/backup/download/:fileName", requireSystemAdmin, downloadHospitalBackup);
+router.post("/restore", requireSystemAdmin, restoreHospitalData);
 router.post("/hospitals/:id/backup", requireSystemAdmin, backupHospitalData);
 router.get("/hospitals/:id/backup/download/:fileName", requireSystemAdmin, downloadHospitalBackup);
 router.post("/hospitals/:id/restore", requireSystemAdmin, restoreHospitalData);
@@ -130,11 +125,7 @@ router.post("/ai-models/rollback", requireSystemAdmin, rollbackAiModel);
 router.post("/announcements", requireSystemAdmin, createAnnouncement);
 router.get("/announcements", getAnnouncements);
 
-// ─── K.6 — Subscription Dashboard ──────────────────────────────────────────
-router.get("/subscription-dashboard", requireHospitalAdmin, getSubscriptionDashboard);
-router.put("/hospitals/:hospitalId/upgrade-subscription", requireSystemAdmin, upgradeHospitalSubscription);
-
-// ─── Compliance & Audit Trail Verification (TT 13/2025 & HIPAA §164.312) ─────
+// ─── Compliance & Audit Trail Verification (TT 13/2025 & HIPAA §164.312 — IT Ops only) ──
 router.get("/compliance/audit-integrity", requireSystemAdmin, checkAuditIntegrity);
 router.post("/compliance/migrate-emr", requireSystemAdmin, runEmrMigration);
 

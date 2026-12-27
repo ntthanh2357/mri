@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { normalizeIdentityUpdate } from "./patientIdentity.service.js";
 import { Visit } from "../models/visit.model.js";
 import { PatientProfile } from "../models/patientProfile.model.js";
+import { resolvePatientAccessScope } from "../utils/patientScope.util.js";
 import storageService from "./storage/storageService.js";
 // ── Patient Identity ──────────────────────────────────────────────────────────
 
@@ -20,7 +21,7 @@ export const reviewDeclaredBhyt = async (userId, action, staffId) => {
 // Hồ sơ định danh theo đúng userId đã được controller kiểm tra quyền. Không qua bộ lọc tenancy vì
 // bệnh nhân đăng ký cá nhân có hồ sơ không gắn viện, nhân viên sẽ không thấy rồi tạo trùng.
 export const getOrCreateProfile = async (userId) => {
-  let profile = await PatientProfile.findOne({ userId }).setOptions({ bypassTenancy: true });
+  let profile = await PatientProfile.findOne({ userId }).setOptions({ bypassPatientIsolation: true });
   if (!profile) {
     // Lấy hospitalId từ User để điền vào trường required của PatientProfile
     const { User } = await import("../models/user.model.js");
@@ -30,7 +31,7 @@ export const getOrCreateProfile = async (userId) => {
     } catch (err) {
       // Hai request đầu tiên cùng tạo hồ sơ thì một bên trùng khóa userId: đọc lại bản vừa được tạo
       if (err.code !== 11000) throw err;
-      profile = await PatientProfile.findOne({ userId }).setOptions({ bypassTenancy: true });
+      profile = await PatientProfile.findOne({ userId }).setOptions({ bypassPatientIsolation: true });
     }
   }
   return profile;
@@ -42,7 +43,7 @@ export const updateProfile = async (userId, data) => {
   const firstError = Object.values(errors || {})[0];
   if (firstError) throw { status: 400, message: firstError, errors };
 
-  const upsert = () => PatientProfile.findOneAndUpdate({ userId }, { $set: update }, { new: true, upsert: true }).setOptions({ bypassTenancy: true });
+  const upsert = () => PatientProfile.findOneAndUpdate({ userId }, { $set: update }, { new: true, upsert: true }).setOptions({ bypassPatientIsolation: true });
   try {
     return await upsert();
   } catch (err) {
@@ -55,34 +56,65 @@ export const updateProfile = async (userId, data) => {
 // ── Visits ────────────────────────────────────────────────────────────────────
 
 export const listVisits = async (userId) => {
-  // 1. Fetch user to get their medicalId
-  const { User } = await import("../models/user.model.js");
-  const user = await User.findById(userId).lean();
-  const medicalId = user?.profile?.medicalId;
+  const scope = await resolvePatientAccessScope({ _id: userId }, { role: "patient", id: userId });
+  const emrPatientIds = [...new Set([...scope.patientIdStrings, ...scope.medicalIds])];
 
-  // 2. Fetch all visits related to this patient (both manual and system)
+  // 2. Fetch all visits related to this patient (both manual and system, including linked hospital records)
   const visits = await Visit.find({
     $or: [
-      { userId: userId },
-      { patientId: userId }
+      { userId: { $in: scope.patientIds } },
+      { patientId: { $in: scope.patientIds } }
     ],
     isDeleted: { $ne: true }
   })
+  .setOptions({ bypassPatientIsolation: true })
   .populate("hospitalId", "name")
   .populate("doctorId", "profile.name")
   .sort({ createdAt: -1 })
   .lean();
 
-  // 3. Fetch related clinical entities to dynamically assign them to system visits
-  const [prescriptions, dischargePapers, transferForms, labOrders, EMRRecords] = await Promise.all([
-    mongoose.model("Prescription").find({ patient_id: userId }).lean(),
-    mongoose.model("DischargePaper").find({ patient_id: userId }).lean(),
-    mongoose.model("TransferForm").find({ patient_id: userId }).lean(),
-    mongoose.model("LabOrder").find({ patient_id: userId }).lean(),
-    medicalId ? mongoose.model("MedicalRecord").find({ patientId: medicalId }).lean() : []
+  const invoiceIds = [...new Set(visits.map((v) => v.invoiceId).filter(Boolean).map(String))];
+  const imagingIds = [...new Set(visits.map((v) => v.mriOrder?.imagingResultId).filter(Boolean).map(String))];
+
+  // 3. Fetch related clinical entities, invoices & imaging results in parallel (eliminate N+1)
+  const [prescriptions, dischargePapers, transferForms, labOrders, EMRRecords, invoices, imagingResults] = await Promise.all([
+    mongoose.model("Prescription").find({ patient_id: { $in: scope.patientIds } }).setOptions({ bypassPatientIsolation: true }).lean(),
+    mongoose.model("DischargePaper").find({ patient_id: { $in: scope.patientIds } }).setOptions({ bypassPatientIsolation: true }).lean(),
+    mongoose.model("TransferForm").find({ patient_id: { $in: scope.patientIds } }).setOptions({ bypassPatientIsolation: true }).lean(),
+    mongoose.model("LabOrder").find({ patient_id: { $in: scope.patientIds }, status: { $in: ["VERIFIED", "COMPLETED"] } }).setOptions({ bypassPatientIsolation: true }).lean(),
+    emrPatientIds.length ? mongoose.model("MedicalRecord").find({ patientId: { $in: emrPatientIds } }).setOptions({ bypassPatientIsolation: true }).lean() : Promise.resolve([]),
+    invoiceIds.length
+      ? mongoose.model("Invoice").find({ _id: { $in: invoiceIds } }).setOptions({ bypassPatientIsolation: true }).select("invoiceNumber totalAmount amount status paymentMethod paidAt createdAt").lean().catch((err) => {
+          console.error("Lỗi tải hóa đơn cho patient visit list:", err);
+          return [];
+        })
+      : Promise.resolve([]),
+    imagingIds.length
+      ? mongoose.model("ImagingResult").find({ _id: { $in: imagingIds } }).setOptions({ bypassPatientIsolation: true }).select("isSigned imagingType procedure technique findings conclusion reportDate radiologist").lean().catch((err) => {
+          console.error("Lỗi tải kết quả MRI cho patient visit list:", err);
+          return [];
+        })
+      : Promise.resolve([]),
   ]);
 
-  const compiledVisits = await Promise.all(visits.map(async (visit) => {
+  const emrIds = EMRRecords.map((e) => e._id).filter(Boolean);
+  const allConsents = emrIds.length
+    ? await mongoose.model("ConsentForm").find({ medicalRecordId: { $in: emrIds } }).setOptions({ bypassPatientIsolation: true }).select("medicalRecordId procedureName doctorSignature patientSignature risks doctorSigned patientSigned createdAt").lean().catch((err) => {
+        console.error("Lỗi tải giấy cam đoan cho patient visit list:", err);
+        return [];
+      })
+    : [];
+
+  const invoiceById = new Map(invoices.map((inv) => [String(inv._id), inv]));
+  const imagingById = new Map(imagingResults.map((img) => [String(img._id), img]));
+  const consentsByEmrId = new Map();
+  for (const c of allConsents) {
+    const key = String(c.medicalRecordId);
+    if (!consentsByEmrId.has(key)) consentsByEmrId.set(key, []);
+    consentsByEmrId.get(key).push(c);
+  }
+
+  const compiledVisits = visits.map((visit) => {
     // If it's a manual visit, it already has documents array in DB
     if (visit.userId && !visit.patientId) {
       return {
@@ -117,25 +149,21 @@ export const listVisits = async (userId) => {
 
     // Check Invoice
     if (visit.invoiceId) {
-      try {
-        const invoice = await mongoose.model("Invoice").findById(visit.invoiceId).lean();
-        if (invoice) {
-          docList.push({
-            _id: invoice._id,
-            docKey: "phieu_thu_vien_phi",
-            groupKey: "nhom1",
-            label: "Phiếu thu viện phí",
-            storageType: "manual",
-            manualData: {
-              soPhieu: invoice.invoiceNumber || `HD-${invoice._id.toString().substring(18)}`,
-              tongChiPhi: String(invoice.totalAmount || invoice.amount || 0),
-              danhSachDichVu: invoice.status === "đã thanh toán" ? "Đã thanh toán qua " + (invoice.paymentMethod || "Tiền mặt") : "Chưa thanh toán"
-            },
-            uploadedAt: invoice.paidAt || invoice.createdAt
-          });
-        }
-      } catch (err) {
-        console.error("Lỗi tải hóa đơn cho patient visit list:", err);
+      const invoice = invoiceById.get(String(visit.invoiceId));
+      if (invoice) {
+        docList.push({
+          _id: invoice._id,
+          docKey: "phieu_thu_vien_phi",
+          groupKey: "nhom1",
+          label: "Phiếu thu viện phí",
+          storageType: "manual",
+          manualData: {
+            soPhieu: invoice.invoiceNumber || `HD-${invoice._id.toString().substring(18)}`,
+            tongChiPhi: String(invoice.totalAmount || invoice.amount || 0),
+            danhSachDichVu: invoice.status === "đã thanh toán" ? "Đã thanh toán qua " + (invoice.paymentMethod || "Tiền mặt") : "Chưa thanh toán"
+          },
+          uploadedAt: invoice.paidAt || invoice.createdAt
+        });
       }
     }
 
@@ -156,27 +184,23 @@ export const listVisits = async (userId) => {
       });
 
       if (visit.mriOrder.imagingResultId) {
-        try {
-          const imagingResult = await mongoose.model("ImagingResult").findById(visit.mriOrder.imagingResultId).lean();
-          if (imagingResult) {
-            docList.push({
-              _id: imagingResult._id,
-              docKey: "mri",
-              groupKey: "nhom3",
-              label: `Kết quả MRI ${imagingResult.imagingType || "Não"}`,
-              storageType: "manual",
-              manualData: {
-                chiDinh: imagingResult.procedure || '',
-                kyThuat: imagingResult.technique || '',
-                moTaHinhAnh: imagingResult.findings || '',
-                ketLuan: imagingResult.conclusion || '',
-                bacSiChuyenKhoa: imagingResult.radiologist || ''
-              },
-              uploadedAt: imagingResult.reportDate
-            });
-          }
-        } catch (err) {
-          console.error("Lỗi tải kết quả MRI cho patient visit list:", err);
+        const imagingResult = imagingById.get(String(visit.mriOrder.imagingResultId));
+        if (imagingResult && imagingResult.isSigned === true) {
+          docList.push({
+            _id: imagingResult._id,
+            docKey: "mri",
+            groupKey: "nhom3",
+            label: `Kết quả ${imagingResult.imagingType || "MRI"}`,
+            storageType: "manual",
+            manualData: {
+              chiDinh: imagingResult.procedure || '',
+              kyThuat: imagingResult.technique || '',
+              moTaHinhAnh: imagingResult.findings || '',
+              ketLuan: imagingResult.conclusion || '',
+              bacSiChuyenKhoa: imagingResult.radiologist || ''
+            },
+            uploadedAt: imagingResult.reportDate
+          });
         }
       }
     }
@@ -280,30 +304,26 @@ export const listVisits = async (userId) => {
       });
 
       // Find Consents linked to this MedicalRecord
-      try {
-        const consents = await mongoose.model("ConsentForm").find({ medicalRecordId: emr._id }).lean();
-        consents.forEach(c => {
-          docList.push({
-            _id: c._id,
-            docKey: "cam_ket_phau_thuat",
-            groupKey: "nhom5",
-            label: "Cam kết chấp thuận phẫu thuật",
-            storageType: "manual",
-            manualData: {
-              loaiPhauThuat: "Chương trình/Phiên",
-              chanDoan_pt: c.procedureName || "",
-              bacSiPT_ten: c.doctorSignature || "",
-              nguoiBenh_pt: c.patientSignature || "",
-              tuVanVe: c.risks ? "Tai biến, biến chứng có thể xảy ra" : "",
-              phautthuatVien_ky: c.doctorSigned ? c.doctorSignature : "",
-              nguoiBenh_ky: c.patientSigned ? c.patientSignature : ""
-            },
-            uploadedAt: c.createdAt
-          });
+      const consents = consentsByEmrId.get(String(emr._id)) || [];
+      consents.forEach(c => {
+        docList.push({
+          _id: c._id,
+          docKey: "cam_ket_phau_thuat",
+          groupKey: "nhom5",
+          label: "Cam kết chấp thuận phẫu thuật",
+          storageType: "manual",
+          manualData: {
+            loaiPhauThuat: "Chương trình/Phiên",
+            chanDoan_pt: c.procedureName || "",
+            bacSiPT_ten: c.doctorSignature || "",
+            nguoiBenh_pt: c.patientSignature || "",
+            tuVanVe: c.risks ? "Tai biến, biến chứng có thể xảy ra" : "",
+            phautthuatVien_ky: c.doctorSigned ? c.doctorSignature : "",
+            nguoiBenh_ky: c.patientSigned ? c.patientSignature : ""
+          },
+          uploadedAt: c.createdAt
         });
-      } catch (err) {
-        console.error("Lỗi tải giấy cam đoan cho patient visit list:", err);
-      }
+      });
     }
 
     return {
@@ -312,11 +332,11 @@ export const listVisits = async (userId) => {
       facility: visit.hospitalId?.name || "",
       visitType: "ngoai_tru",
       diagnosis: visit.reason || "",
-      medicalId: medicalId || "Chưa có",
+      medicalId: visit.medicalId || scope.medicalIds?.[0] || "Chưa có",
       doctor: visit.doctorId?.profile?.name || "",
       documents: docList
     };
-  }));
+  });
 
   return compiledVisits;
 };

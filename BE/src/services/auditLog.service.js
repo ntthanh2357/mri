@@ -116,10 +116,13 @@ const anchorSecret = () => process.env.AUDIT_ANCHOR_SECRET || getJwtSecret();
 const signAnchor = (sequenceNumber, currentHash, v2FromSequence) =>
   crypto.createHmac("sha256", anchorSecret()).update(`${sequenceNumber}|${currentHash}|${v2FromSequence}`).digest("hex");
 
-const updateChainAnchor = async (sequenceNumber, currentHash) => {
+const updateChainAnchor = async (sequenceNumber, currentHash, knownV2FromSequence = null) => {
   try {
-    const existing = await AuditChainAnchor.findById("head").select("v2FromSequence").lean();
-    const v2FromSequence = existing?.v2FromSequence ?? sequenceNumber;
+    let v2FromSequence = knownV2FromSequence;
+    if (v2FromSequence == null) {
+      const existing = await AuditChainAnchor.findById("head").select("v2FromSequence").lean();
+      v2FromSequence = existing?.v2FromSequence ?? sequenceNumber;
+    }
     const fields = { sequenceNumber, currentHash, v2FromSequence, signature: signAnchor(sequenceNumber, currentHash, v2FromSequence) };
     await AuditChainAnchor.updateOne(
       { _id: "head", sequenceNumber: { $lt: sequenceNumber } },
@@ -190,14 +193,18 @@ export const recordAuditLog = async ({
         let lastError = null;
         for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
           try {
-            // Lấy bản ghi log gần nhất để trích xuất sequenceNumber và currentHash
-            const lastLog = await AuditLog.findOne({ sequenceNumber: { $exists: true } })
-              .sort({ sequenceNumber: -1 })
-              .select("sequenceNumber currentHash")
-              .lean();
+            // Lấy song song bản ghi log gần nhất & mốc chuỗi AuditChainAnchor để giảm round-trip trong khóa tuần tự
+            const [lastLog, anchorDoc] = await Promise.all([
+              AuditLog.findOne({ sequenceNumber: { $exists: true } })
+                .sort({ sequenceNumber: -1 })
+                .select("sequenceNumber currentHash")
+                .lean(),
+              AuditChainAnchor.findById("head").select("v2FromSequence").lean(),
+            ]);
 
             const sequenceNumber = lastLog?.sequenceNumber ? lastLog.sequenceNumber + 1 : 1;
             const previousHash = lastLog?.currentHash || GENESIS_HASH;
+            const knownV2FromSequence = anchorDoc?.v2FromSequence ?? sequenceNumber;
 
             // Băm payload nếu có (lưu vết before/after diff)
             const payloadHash = resolvedPayload
@@ -243,7 +250,7 @@ export const recordAuditLog = async ({
               tamperVerified: true,
             });
 
-            await updateChainAnchor(sequenceNumber, currentHash);
+            await updateChainAnchor(sequenceNumber, currentHash, knownV2FromSequence);
             return resolve(newLog);
           } catch (err) {
             lastError = err;
@@ -269,13 +276,16 @@ export const recordAuditLog = async ({
 
 /**
  * Thẩm định tính toàn vẹn của chuỗi băm nhật ký kiểm toán.
- * Mặc định xét toàn bộ chuỗi theo con trỏ, không nạp hết vào bộ nhớ. Truyền số để chỉ xét N bản ghi đầu
- * (kết quả có partial: true). Chuỗi là chung toàn hệ thống nên tham số hospitalId không lọc được.
+ * Mặc định xét toàn bộ chuỗi theo con trỏ, không nạp hết vào bộ nhớ.
+ * Truyền `{ tailLimit: N }` để kiểm tra N bản ghi gần nhất tới mốc đầu chuỗi (`AuditChainAnchor`).
+ * Truyền số dương `N` (legacy test compatibility) để kiểm tra `N` bản ghi đầu chuỗi (`partial: true`).
  */
 export const verifyAuditChainIntegrity = async (limitOrHospitalId = null) => {
-  const limit = typeof limitOrHospitalId === "number" && limitOrHospitalId > 0 ? limitOrHospitalId : null;
-  const query = AuditLog.find({ sequenceNumber: { $exists: true } }).sort({ sequenceNumber: 1 });
-  if (limit) query.limit(limit);
+  const tailLimit =
+    limitOrHospitalId && typeof limitOrHospitalId === "object" && Number(limitOrHospitalId.tailLimit) > 0
+      ? Number(limitOrHospitalId.tailLimit)
+      : null;
+  const limit = !tailLimit && typeof limitOrHospitalId === "number" && limitOrHospitalId > 0 ? limitOrHospitalId : null;
 
   const broken = (log, index, reason) => ({
     valid: false,
@@ -283,6 +293,7 @@ export const verifyAuditChainIntegrity = async (limitOrHospitalId = null) => {
     brokenAtIndex: index,
     brokenSequenceNumber: log?.sequenceNumber ?? null,
     logId: log?._id ?? null,
+    brokenHospitalId: log?.hospitalId ? String(log.hospitalId) : null,
     reason,
   });
 
@@ -293,6 +304,34 @@ export const verifyAuditChainIntegrity = async (limitOrHospitalId = null) => {
   let anchorEntry = null;
   let seenV2 = false;
   let legacyUnverifiedCount = 0;
+  let minSeq = 1;
+
+  let query;
+  if (tailLimit) {
+    const head = await AuditLog.findOne({ sequenceNumber: { $exists: true } })
+      .sort({ sequenceNumber: -1 })
+      .select("sequenceNumber")
+      .lean();
+    if (head) {
+      minSeq = Math.max(1, head.sequenceNumber - tailLimit + 1);
+      if (minSeq > 1) {
+        const prev = await AuditLog.findOne({ sequenceNumber: minSeq - 1 })
+          .select("currentHash hashVersion")
+          .lean();
+        if (!prev) {
+          return broken(null, 0, `Chuỗi băm bị thiếu bản ghi tiền nhiệm #${minSeq - 1} ngay trước cửa sổ kiểm tra.`);
+        }
+        expectedPrevHash = prev.currentHash;
+        seenV2 = prev.hashVersion === 2 || Boolean(anchor && minSeq - 1 >= anchor.v2FromSequence);
+      }
+      query = AuditLog.find({ sequenceNumber: { $gte: minSeq } }).sort({ sequenceNumber: 1 });
+    } else {
+      query = AuditLog.find({ sequenceNumber: { $exists: true } }).sort({ sequenceNumber: 1 });
+    }
+  } else {
+    query = AuditLog.find({ sequenceNumber: { $exists: true } }).sort({ sequenceNumber: 1 });
+    if (limit) query.limit(limit);
+  }
 
   for await (const log of query.lean().cursor()) {
     if (log.previousHash !== expectedPrevHash) {
@@ -326,7 +365,7 @@ export const verifyAuditChainIntegrity = async (limitOrHospitalId = null) => {
 
   // Xóa bản ghi cuối không làm đứt liên kết: chỉ phát hiện được bằng mốc đầu chuỗi đã ký
   let anchorChecked = false;
-  if (anchor && !limit) {
+  if (anchor && (!limit || tailLimit)) {
     anchorChecked = true;
     if (anchor.signature !== signAnchor(anchor.sequenceNumber, anchor.currentHash, anchor.v2FromSequence)) {
       return broken(last, index, "Mốc đầu chuỗi nhật ký có chữ ký không hợp lệ.");
@@ -343,7 +382,7 @@ export const verifyAuditChainIntegrity = async (limitOrHospitalId = null) => {
     valid: true,
     isValid: true,
     verifiedCount: index,
-    partial: Boolean(limit),
+    partial: Boolean(limit || (tailLimit && minSeq > 1)),
     anchorChecked,
     legacyUnverifiedCount,
     latestSequenceNumber: last.sequenceNumber,

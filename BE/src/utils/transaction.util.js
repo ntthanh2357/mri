@@ -15,8 +15,14 @@ export const executeWithTransaction = async (workFn) => {
   let session = null;
   try {
     session = await mongoose.startSession();
-    let result;
+  } catch (sessionError) {
+    // Nếu cả việc startSession cũng không khả dụng
+    console.warn("⚠️ [TransactionUtil] Không thể khởi tạo Mongoose session. Thực thi trực tiếp:", sessionError.message);
+    return await workFn(null);
+  }
 
+  try {
+    let result;
     try {
       await session.withTransaction(async () => {
         result = await workFn(session);
@@ -35,10 +41,6 @@ export const executeWithTransaction = async (workFn) => {
       }
       throw txnError;
     }
-  } catch (sessionError) {
-    // Nếu cả việc startSession cũng không khả dụng
-    console.warn("⚠️ [TransactionUtil] Không thể khởi tạo Mongoose session. Thực thi trực tiếp:", sessionError.message);
-    return await workFn(null);
   } finally {
     if (session) {
       await session.endSession().catch(() => {});

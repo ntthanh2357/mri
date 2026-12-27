@@ -5,6 +5,7 @@ import { VitalSign } from "../../../models/vitalSign.model.js";
 import { LabOrder } from "../../../models/labOrder.model.js";
 import { Prescription } from "../../../models/prescription.model.js";
 import { Drug } from "../../../models/drug.model.js";
+import { PatientProfile } from "../../../models/patientProfile.model.js";
 import { escapeRegex } from "../../../utils/escapeRegex.util.js";
 import { ImagingResult } from "../../../models/imagingResult.model.js";
 
@@ -474,6 +475,7 @@ export async function consultAiPharmacist({ patientInfo, medications, diagnosis,
 // =============================================================================
 export async function assessPrescriptionSafety({
   patientId,
+  hospitalId = null,
   patientProfile = null,
   medications = [],
   orders = [],
@@ -491,16 +493,59 @@ export async function assessPrescriptionSafety({
   const isDbConnected = mongoose.connection && mongoose.connection.readyState === 1;
 
   // 1. Lấy thông tin bệnh nhân
+  // 1-4. Tải song song hồ sơ bệnh nhân, sinh hiệu mới nhất, 5 phiếu XN, đơn thuốc 30 ngày & PatientProfile (dị ứng)
   let patient = null;
+  let patientHealthProfile = null;
+  let latestVital = null;
+  let latestLabs = [];
+  let pastPrescriptions = [];
   if (patientId && isDbConnected) {
-    try {
-      patient = await User.findById(patientId).lean();
-    } catch (e) {
-      // CastError
+    const thirtyDaysAgo = new Date();
+    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+
+    const rawPatientStr = String(patientId).trim();
+    const isObjId = mongoose.Types.ObjectId.isValid(rawPatientStr);
+    let queryPatientId = isObjId ? rawPatientStr : null;
+    if (!isObjId && rawPatientStr) {
+      patient = await User.findOne({
+        "profile.medicalId": rawPatientStr,
+        ...(hospitalId ? { hospitalId } : {}),
+        isDeleted: { $ne: true },
+      })
+        .select("_id hospitalId profile")
+        .lean()
+        .catch(() => null);
+      queryPatientId = patient?._id || null;
+    }
+
+    if (queryPatientId) {
+      const [pDoc, vDoc, labDocs, rxDocs, hpDoc] = await Promise.all([
+        patient ? Promise.resolve(patient) : User.findById(queryPatientId).select("hospitalId profile").lean().catch(() => null),
+        VitalSign.findOne({ patient_id: queryPatientId }).sort({ recorded_at: -1 }).lean().catch(() => null),
+        LabOrder.find({
+          patient_id: queryPatientId,
+          // [P2-7] Dùng cả kết quả đã có (RESULTED) và đã duyệt (VERIFIED/COMPLETED)
+          status: { $in: ["RESULTED", "VERIFIED", "COMPLETED"] }
+        }).sort({ ordered_at: -1 }).limit(5).lean().catch(() => []),
+        Prescription.find({
+          patient_id: queryPatientId,
+          createdAt: { $gte: thirtyDaysAgo }
+        }).select("drugs createdAt").sort({ createdAt: -1 }).limit(3).lean().catch(() => []),
+        PatientProfile.findOne({ userId: queryPatientId })
+          
+          .select("drugAllergies")
+          .lean()
+          .catch(() => null),
+      ]);
+      patient = pDoc || patient;
+      latestVital = vDoc;
+      latestLabs = Array.isArray(labDocs) ? labDocs : [];
+      pastPrescriptions = Array.isArray(rxDocs) ? rxDocs : [];
+      patientHealthProfile = hpDoc;
     }
   }
 
-  let allergies = ["Gadolinium"];
+  let allergies = [];
   let medicalHistory = [];
   if (patient && patient.profile) {
     if (Array.isArray(patient.profile.allergies) && patient.profile.allergies.length > 0) {
@@ -517,13 +562,15 @@ export async function assessPrescriptionSafety({
       medicalHistory = patientProfile.medicalHistory;
     }
   }
-
-  // 2. Lấy sinh hiệu mới nhất (BMI, Huyết áp)
-  let latestVital = null;
-  if (patientId && isDbConnected) {
-    try {
-      latestVital = await VitalSign.findOne({ patient_id: patientId }).sort({ recorded_at: -1 }).lean();
-    } catch (e) {}
+  if (Array.isArray(patientHealthProfile?.drugAllergies) && patientHealthProfile.drugAllergies.length > 0) {
+    const seen = new Set(allergies.map((a) => String(a || "").trim().toLowerCase()).filter(Boolean));
+    for (const item of patientHealthProfile.drugAllergies) {
+      const clean = String(item || "").trim();
+      if (clean && !seen.has(clean.toLowerCase())) {
+        seen.add(clean.toLowerCase());
+        allergies.push(clean);
+      }
+    }
   }
 
   let bmi = null;
@@ -533,8 +580,7 @@ export async function assessPrescriptionSafety({
     bmi = Number(patientProfile.bmi);
   }
 
-  // 3. Lấy xét nghiệm sinh hóa và huyết học gần nhất (Chức năng Thận, Gan, Huyết học Stupp)
-  let latestLab = null;
+  let latestLab = latestLabs[0] || null;
   let creatinineValue = null;
   let egfrValue = null;
   let altValue = null;
@@ -542,16 +588,6 @@ export async function assessPrescriptionSafety({
   let pltValue = null; // G/L hoặc 10^9/L (chuẩn Stupp >= 100)
   let ancValue = null; // G/L hoặc 10^9/L (chuẩn Stupp >= 1.5)
   let wbcValue = null; // G/L hoặc 10^9/L (chuẩn Stupp >= 3.0)
-
-  if (patientId && isDbConnected) {
-    try {
-      latestLab = await LabOrder.findOne({ 
-        patient_id: patientId, 
-        // [P2-7] Dùng cả kết quả đã có (RESULTED) và đã duyệt (VERIFIED/COMPLETED)
-        status: { $in: ["RESULTED", "VERIFIED", "COMPLETED"] }
-      }).sort({ ordered_at: -1 }).lean();
-    } catch (e) {}
-  }
 
   // Xác định thời điểm xét nghiệm để kiểm tra độ mới (Recency)
   let resolvedLabDate = labDate || latestLab?.resulted_at || latestLab?.ordered_at || latestLab?.createdAt || null;
@@ -565,16 +601,18 @@ export async function assessPrescriptionSafety({
     }
   }
 
-  // Hợp nhất các kết quả xét nghiệm từ DB và tham số truyền vào (đáp ứng cả kiểm thử & luồng thực tế)
+  // Hợp nhất các kết quả xét nghiệm từ DB (ưu tiên phiếu mới nhất, bổ sung từ các phiếu sinh hóa/huyết học gần nhất) và tham số truyền vào
+  const dbLabResults = [...latestLabs].reverse().flatMap((lab) => (Array.isArray(lab?.results) ? lab.results : []));
   const combinedLabResults = [
-    ...(latestLab && Array.isArray(latestLab.results) ? latestLab.results : []),
+    ...dbLabResults,
     ...(Array.isArray(labResults) ? labResults : [])
   ];
 
   for (const res of combinedLabResults) {
     const code = (res.biomarker_code || "").toUpperCase();
     const name = (res.biomarker_name || "").toLowerCase();
-    const val = Number(res.value);
+    const rawVal = res.value_result !== undefined && res.value_result !== null && res.value_result !== "" ? res.value_result : res.value;
+    const val = rawVal !== undefined && rawVal !== null && rawVal !== "" ? Number(rawVal) : NaN;
 
     if (!isNaN(val)) {
       if (code === "CREA" || name.includes("creatinine")) creatinineValue = val;
@@ -583,72 +621,65 @@ export async function assessPrescriptionSafety({
       if (code === "AST" || name.includes("ast") || name.includes("got")) astValue = val;
       if (code === "PLT" || name.includes("tiểu cầu") || name.includes("platelet")) pltValue = val;
       if (code === "ANC" || code === "NEUT" || name.includes("bạch cầu trung tính") || name.includes("neutrophil")) ancValue = val;
-      if (code === "WBC" || name.includes("bạch cầu") || name.includes("leukocyte")) wbcValue = val;
+      if (code === "WBC" || ((name.includes("bạch cầu") || name.includes("leukocyte")) && !name.includes("trung tính") && !name.includes("neutrophil"))) wbcValue = val;
     }
   }
 
-  // 4. Lấy đơn thuốc cũ đang còn hiệu lực của bệnh nhân (Trong vòng 30 ngày qua)
   let recentDrugs = [];
-  if (patientId && isDbConnected) {
-    try {
-      const thirtyDaysAgo = new Date();
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-
-      const pastPrescriptions = await Prescription.find({
-        patient_id: patientId,
-        createdAt: { $gte: thirtyDaysAgo }
-      }).sort({ createdAt: -1 }).limit(3).lean();
-
-      pastPrescriptions.forEach(p => {
-        (p.drugs || []).forEach(d => {
-          recentDrugs.push({
-            name: d.name,
-            source: `Đơn thuốc cũ ngày ${new Date(p.createdAt).toLocaleDateString("vi-VN")}`
-          });
-        });
+  pastPrescriptions.forEach(p => {
+    (p.drugs || []).forEach(d => {
+      recentDrugs.push({
+        name: d.name,
+        source: `Đơn thuốc cũ ngày ${new Date(p.createdAt).toLocaleDateString("vi-VN")}`
       });
-    } catch (e) {}
-  }
-
-  // 5. Lấy kết quả Chẩn đoán Hình ảnh MRI & AI Nhận diện Khối u (Gemini 3.1 Flash-Lite & ResNet)
-  let latestImaging = null;
-  let resolvedTumorAiResult = tumorAiResult;
-  if (!resolvedTumorAiResult && patientId && isDbConnected) {
-    try {
-      latestImaging = await ImagingResult.findOne({
-        $or: [
-          { medicalId: patient?.medicalId || "__none__" },
-          { patientName: patient?.profile?.name || "__none__" }
-        ]
-      }).sort({ reportDate: -1, createdAt: -1 }).lean();
-
-      if (latestImaging) {
-        resolvedTumorAiResult = {
-          predicted_class: latestImaging.aiReport?.predicted_class || latestImaging.aiReport?.class_name || latestImaging.conclusion || latestImaging.diagnosis || null,
-          confidence: latestImaging.aiReport?.confidence || latestImaging.aiReport?.probability || null,
-          findings: latestImaging.findings || "",
-          conclusion: latestImaging.conclusion || "",
-          imagingType: latestImaging.imagingType || "MRI"
-        };
-      }
-    } catch (e) {}
-  }
+    });
+  });
 
   // Chuẩn bị danh sách tên thuốc đang kê
   const medItems = medications.map(m => (typeof m === "string" ? { name: m } : m));
   const medNames = medItems.map(m => m.name);
 
-  // Tra cứu DB bệnh viện để lấy thông tin thuốc nội bộ
-  let dbDrugs = [];
-  if (isDbConnected && medNames.length > 0) {
-    try {
-      dbDrugs = await Drug.find({ 
-        // escape: tên thuốc như "Mannitol 20% (250ml)", "Amoxicillin + Clavulanat" có ký tự regex; trước đây không khớp
-        // (hoặc ném SyntaxError bị catch nuốt) nên bỏ sót thông tin thuốc trong danh mục viện khi kiểm tra an toàn kê đơn
-        name: { $in: medNames.map(n => new RegExp(`^${escapeRegex(String(n || "").trim())}$`, "i")) } 
-      }).lean();
-    } catch (e) {}
+  // 5-6. Tải song song phim CĐHA mới nhất + thông tin thuốc nội bộ bệnh viện
+  const effectiveHospitalId = hospitalId || patient?.hospitalId || null;
+  let latestImaging = null;
+  let resolvedTumorAiResult = tumorAiResult;
+  const medId = patient?.profile?.medicalId || patient?.medicalId;
+  const shouldFetchImaging = !resolvedTumorAiResult && patientId && isDbConnected && Boolean(medId && effectiveHospitalId);
+  const shouldFetchDrugs = isDbConnected && medNames.length > 0 && Boolean(effectiveHospitalId);
+
+  const [fetchedImaging, fetchedDbDrugs] = await Promise.all([
+    shouldFetchImaging
+      ? ImagingResult.findOne({ medicalId: medId, hospitalId: effectiveHospitalId })
+          
+          .select("aiReport findings conclusion diagnosis imagingType")
+          .sort({ reportDate: -1, createdAt: -1 })
+          .lean()
+          .catch(() => null)
+      : Promise.resolve(null),
+    shouldFetchDrugs
+      ? Drug.find({
+          // escape: tên thuốc như "Mannitol 20% (250ml)", "Amoxicillin + Clavulanat" có ký tự regex
+          name: { $in: medNames.map(n => new RegExp(`^${escapeRegex(String(n || "").trim())}$`, "i")) },
+          hospitalId: effectiveHospitalId,
+        })
+          
+          .select("-stockMovements")
+          .lean()
+          .catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  latestImaging = fetchedImaging;
+  if (latestImaging && !resolvedTumorAiResult) {
+    resolvedTumorAiResult = {
+      predicted_class: latestImaging.aiReport?.predicted_class || latestImaging.aiReport?.class_name || latestImaging.conclusion || latestImaging.diagnosis || null,
+      confidence: latestImaging.aiReport?.confidence || latestImaging.aiReport?.probability || null,
+      findings: latestImaging.findings || "",
+      conclusion: latestImaging.conclusion || "",
+      imagingType: latestImaging.imagingType || "MRI"
+    };
   }
+  const dbDrugs = Array.isArray(fetchedDbDrugs) ? fetchedDbDrugs : [];
 
   // Ánh xạ sang cấu trúc lâm sàng chuẩn
   const resolvedDrugs = medItems.map(item => {
@@ -967,31 +998,38 @@ export async function assessPrescriptionSafety({
 
   // ── KIỂM TRA 7: TRA CỨU OPENFDA LÀM GIÀU DỮ LIỆU CẢNH BÁO HỘP ĐEN ─────────
   let fdaStatus = (process.env.NODE_ENV === "test" && !process.env.ENABLE_OPENFDA_TEST) ? "skipped" : "ok";
-  for (const drug of resolvedDrugs.slice(0, 3)) { // Tra cứu nhanh tối đa 3 thuốc
-    try {
-      const fdaRes = await queryOpenFdaDrug(drug.name);
-      if (fdaRes && fdaRes.status) {
-        if (fdaRes.status === "timeout" || fdaRes.status === "error") {
-          fdaStatus = fdaRes.status;
-        } else if (fdaRes.status === "skipped" && fdaStatus !== "timeout" && fdaStatus !== "error") {
-          fdaStatus = "skipped";
-        }
-      }
-      const fdaData = fdaRes?.data;
-      if (fdaData && fdaData.boxedWarning) {
-        openFdaDetails.push(fdaData);
-        // Nếu có Black Box Warning từ FDA thì bổ sung cảnh báo thông tin
-        warnings.push({
-          type: "BOXED_WARNING",
-          severity: "MEDIUM",
-          drugName: drug.name,
-          message: `[Cảnh báo Hộp Đen FDA - ${drug.name}]: ${fdaData.boxedWarning}`,
-          recommendation: "Đọc kỹ hướng dẫn sử dụng và dặn dò người bệnh về các dấu hiệu cảnh báo sớm.",
-          source: "U.S. FDA Drug Safety Label"
-        });
-      }
-    } catch (e) {
+  const fdaDrugs = resolvedDrugs.slice(0, 3); // Tra cứu nhanh tối đa 3 thuốc (song song)
+  const fdaResults = await Promise.all(
+    fdaDrugs.map((drug) =>
+      queryOpenFdaDrug(drug.name)
+        .then((fdaRes) => ({ drug, fdaRes, err: null }))
+        .catch(() => ({ drug, fdaRes: null, err: true }))
+    )
+  );
+  for (const { drug, fdaRes, err } of fdaResults) {
+    if (err) {
       fdaStatus = "error";
+      continue;
+    }
+    if (fdaRes && fdaRes.status) {
+      if (fdaRes.status === "timeout" || fdaRes.status === "error") {
+        fdaStatus = fdaRes.status;
+      } else if (fdaRes.status === "skipped" && fdaStatus !== "timeout" && fdaStatus !== "error") {
+        fdaStatus = "skipped";
+      }
+    }
+    const fdaData = fdaRes?.data;
+    if (fdaData && fdaData.boxedWarning) {
+      openFdaDetails.push(fdaData);
+      // Nếu có Black Box Warning từ FDA thì bổ sung cảnh báo thông tin
+      warnings.push({
+        type: "BOXED_WARNING",
+        severity: "MEDIUM",
+        drugName: drug.name,
+        message: `[Cảnh báo Hộp Đen FDA - ${drug.name}]: ${fdaData.boxedWarning}`,
+        recommendation: "Đọc kỹ hướng dẫn sử dụng và dặn dò người bệnh về các dấu hiệu cảnh báo sớm.",
+        source: "U.S. FDA Drug Safety Label"
+      });
     }
   }
 
@@ -1123,8 +1161,9 @@ export async function assessPrescriptionSafety({
 
     if (aiRes.data) {
       aiConsultation = aiRes.data;
-      // AI Safeguards: Không cho phép AI nâng điểm an toàn hoặc hạ thấp mức cảnh báo nguy kịch của rule-based
-      if (typeof aiConsultation.safety_score === "number") {
+      // AI Safeguards: Không cho phép AI nâng điểm an toàn hoặc hạ thấp mức cảnh báo nguy kịch của rule-based.
+      // Khi AI offline (aiRes.success === false), không dùng điểm dự phòng 85 để kéo tụt đơn SAFE (100).
+      if (aiRes.success && typeof aiConsultation.safety_score === "number") {
         safetyScore = Math.min(safetyScore, aiConsultation.safety_score);
       }
       if (status === "CRITICAL") {

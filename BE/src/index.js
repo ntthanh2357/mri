@@ -54,6 +54,8 @@ app.use("/api/v1/imaging", requireJwtBeforeLargeBody, express.json({ limit: "50m
 app.use("/api/v1/imaging", express.urlencoded({ limit: "50mb", extended: true }));
 app.use("/api/v1/imaging-results", requireJwtBeforeLargeBody, express.json({ limit: "50mb" }));
 app.use("/api/v1/imaging-results", express.urlencoded({ limit: "50mb", extended: true }));
+app.use("/api/v1/storage/chunked", requireJwtBeforeLargeBody, express.json({ limit: "30mb" }));
+app.use("/api/v1/storage/chunked", express.urlencoded({ limit: "30mb", extended: true }));
 
 // Các API thông thường (Auth, EMR, Bệnh nhân...): Giới hạn 20mb để chống tấn công cạn kiệt RAM / JSON Bomb
 app.use(express.json({ limit: "20mb" }));

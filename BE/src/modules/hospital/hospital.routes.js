@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { protect, checkRole } from "../../middlewares/auth.middleware.js";
 import { uploadSingle } from "../../middlewares/upload.middleware.js";
-import { getMyHospital, submitOnboardingInfo, uploadLicenseFile, getHospitalStaff, toggleStaffLock, getPublicDoctors } from "./hospital.controller.js";
+import { getMyHospital, submitOnboardingInfo, uploadLicenseFile, streamHospitalLicense, getHospitalStaff, toggleStaffLock, getPublicDoctors } from "./hospital.controller.js";
 
 const router = Router();
 
@@ -21,6 +21,11 @@ const ALL_STAFF_ROLES = [
 
 // ─── Public routes (không cần đăng nhập) ─────────────────────────────────────
 router.get("/public/doctors", getPublicDoctors);
+router.get(
+  "/onboarding/license",
+  (req, res, next) => (req.query?.lt ? next() : protect(req, res, () => checkRole(["hospital_admin"])(req, res, next))),
+  streamHospitalLicense
+);
 
 router.use(protect);
 

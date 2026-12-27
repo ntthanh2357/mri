@@ -1,5 +1,5 @@
 import express from "express";
-import { protect, checkRole } from "../../middlewares/auth.middleware.js";
+import { protect, checkRole, denyPlatformAdmin } from "../../middlewares/auth.middleware.js";
 import {
   createAndPayInvoice,
   getInvoices,
@@ -25,9 +25,9 @@ import {
 const router = express.Router();
 
 // Lấy danh sách và thanh toán hóa đơn
-router.get("/stuck-processing", protect, checkRole(["nurse", "admin", "receptionist", "hospital_admin", "pharmacist"]), getStuckProcessingInvoices);
+router.get("/stuck-processing", protect, denyPlatformAdmin, checkRole(["receptionist", "hospital_admin", "pharmacist"]), getStuckProcessingInvoices);
 router.post("/:id/resolve-processing", protect, checkRole(["hospital_admin", "pharmacist"]), resolveProcessingInvoice);
-router.get("/", protect, checkRole(["nurse", "admin", "receptionist", "hospital_admin"]), getInvoices);
+router.get("/", protect, denyPlatformAdmin, checkRole(["nurse", "receptionist", "hospital_admin"]), getInvoices);
 router.put("/:id/pay", protect, checkRole(["receptionist", "hospital_admin"]), payInvoice);
 router.post("/visit/:visitId", protect, checkRole(["receptionist", "hospital_admin"]), createAndPayInvoice);
 router.post("/pending", protect, checkRole(["nurse", "receptionist", "hospital_admin"]), createPendingInvoice);
@@ -45,8 +45,8 @@ router.post("/:id/payos-check", protect, checkRole(["nurse", "receptionist", "ho
 router.post("/:id/bank-transfer", protect, checkRole(["receptionist", "hospital_admin"]), recordBankTransfer);
 
 // Cổng thanh toán trực tuyến PayOS (VietQR)
-router.post("/visit/:visitId/payos", protect, createPayOSPayment);
-router.post("/:visitId/payos", protect, createPayOSPayment);
+router.post("/visit/:visitId/payos", protect, denyPlatformAdmin, checkRole(["patient", "receptionist", "nurse", "hospital_admin"]), createPayOSPayment);
+router.post("/:visitId/payos", protect, denyPlatformAdmin, checkRole(["patient", "receptionist", "nurse", "hospital_admin"]), createPayOSPayment);
 router.post("/payos-webhook", handlePayOSWebhook);
 router.get("/payment/success", paymentSuccess);
 router.get("/payment/cancel", paymentCancel);

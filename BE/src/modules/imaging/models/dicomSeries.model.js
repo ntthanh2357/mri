@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * DicomSeries — Bản ghi từng chuỗi MRI (Module B.2)
@@ -7,8 +7,8 @@ import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
  */
 const dicomSeriesSchema = new Schema(
   {
-    studyId: { type: Schema.Types.ObjectId, ref: 'DicomStudy', required: true, index: true },
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
+    studyId: { type: Schema.Types.ObjectId, ref: 'DicomStudy', required: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
     // B.2 — Phân loại chuỗi theo DICOM metadata
     seriesType: {
       type: String,
@@ -62,7 +62,16 @@ const dicomSeriesSchema = new Schema(
   { timestamps: true }
 );
 
-dicomSeriesSchema.plugin(tenancyPlugin);
+dicomSeriesSchema.index({ studyId: 1, seriesNumber: 1 });
+dicomSeriesSchema.index(
+  { studyId: 1, seriesUID: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { seriesUID: { $type: "string", $gt: "" } },
+  }
+);
+
+dicomSeriesSchema.plugin(patientIsolationPlugin);
 
 export const DicomSeries = model("DicomSeries", dicomSeriesSchema);
 export default DicomSeries;

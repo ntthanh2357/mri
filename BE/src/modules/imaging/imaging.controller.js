@@ -1,8 +1,10 @@
 import { ImagingResult } from "./models/imagingResult.model.js";
+import { AiJob } from "./models/aiJob.model.js";
 import { aiFetch, aiServiceUrl } from "../../utils/aiClient.util.js";
 import { getImageDimensions } from "../../utils/imageDimensions.util.js";
 import { toInternalFilePath } from "../../utils/internalFile.util.js";
 import { checkPatientTenancy } from "../../utils/tenancy.util.js";
+import { resolvePatientAccessScope, canPatientAccessImaging } from "../../utils/patientScope.util.js";
 import {
   AI_CLASS_NAMES,
   normalizeBoundingBox,
@@ -19,6 +21,7 @@ import { analyzeMultipleSlicesInternal } from "./multiSliceRunner.service.js";
 import { buildImagingSignatureMetadata } from "../../utils/imagingSignature.util.js";
 import { User } from "../auth/models/user.model.js";
 import { Visit } from "../../models/visit.model.js";
+import { PeerReview } from "../../models/peerReview.model.js";
 import { successResponse, errorResponse } from "../../utils/response.util.js";
 import crypto from "crypto";
 import fs from "fs";
@@ -31,6 +34,7 @@ import storageService from "../../services/storage/storageService.js";
 import { enqueueAiTask } from "../../services/storage/pacsQueue.service.js";
 import { loadImageBuffer } from "../../utils/imageSource.util.js";
 import { resolveClientImageUrl } from "../../middlewares/uploadSignature.middleware.js";
+import { checkPatientConsentForPurpose } from "../emr/consentEnforcement.service.js";
 
 import { inputErrorStatus } from "../../utils/inputError.util.js";
 const __filename = fileURLToPath(import.meta.url);
@@ -38,7 +42,7 @@ const __dirname = path.dirname(__filename);
 
 // Model CĐHA không có patientId nên bộ lọc tenancy của bệnh nhân không bao giờ khớp. Bệnh nhân đọc
 // theo medicalId và mọi nơi dùng tùy chọn này phải tự kiểm tra đúng phim của người đang đăng nhập.
-const PATIENT_IMAGING_QUERY = { bypassTenancy: true };
+const PATIENT_IMAGING_QUERY = { bypassPatientIsolation: true };
 
 const CLINICAL_CONTENT_FIELDS = [
   "findings", "conclusion", "diagnosis", "technique", "structuredReport", "aiReport", "aiAgreement",
@@ -65,15 +69,57 @@ export const getPatientResults = async (req, res) => {
       return errorResponse(res, "Người dùng không tồn tại.", 404);
     }
 
+    // 2. Bệnh nhân B2C có thể chưa gắn profile.medicalId — truy vấn thêm theo visitId / mriOrder.imagingResultId / sibling scope
+    if (req.user.role === "patient") {
+      const scope = await resolvePatientAccessScope(user, req.user);
+      const visits = await Visit.find({
+        $or: [{ patientId: { $in: scope.patientIds } }, { userId: { $in: scope.patientIds } }],
+        isDeleted: { $ne: true },
+      })
+        .setOptions({ bypassPatientIsolation: true })
+        .select("_id hospitalId mriOrder.imagingResultId")
+        .lean();
+
+      const visitIds = visits.map((v) => v._id).filter(Boolean);
+      const linkedResultIds = visits.map((v) => v.mriOrder?.imagingResultId).filter(Boolean);
+      const allowedHospitalIds = [
+        ...new Set(
+          [user.hospitalId, ...visits.map((v) => v.hospitalId)]
+            .filter(Boolean)
+            .map(String)
+        ),
+      ];
+
+      const orClauses = [];
+      if (visitIds.length) orClauses.push({ visitId: { $in: visitIds } });
+      if (linkedResultIds.length) orClauses.push({ _id: { $in: linkedResultIds } });
+      if (scope.medicalIds.length) {
+        if (allowedHospitalIds.length) {
+          orClauses.push({
+            medicalId: { $in: scope.medicalIds },
+            $or: [{ hospitalId: { $in: allowedHospitalIds } }, { hospitalId: null }],
+          });
+        } else {
+          orClauses.push({
+            medicalId: { $in: scope.medicalIds },
+            hospitalId: null,
+          });
+          const directMedicalId = String(user.profile?.medicalId || "").trim();
+          if (!user.hospitalId && directMedicalId) {
+            orClauses.push({ medicalId: directMedicalId });
+          }
+        }
+      }
+      if (orClauses.length === 0) {
+        return successResponse(res, [], "Tài khoản chưa có kết quả chẩn đoán hình ảnh nào.");
+      }
+      const ownResults = await ImagingResult.find({ isSigned: true, $or: orClauses }, null, PATIENT_IMAGING_QUERY).sort({ reportDate: -1 });
+      return successResponse(res, ownResults, "Lấy danh sách kết quả chẩn đoán hình ảnh thành công.");
+    }
+
     const medicalId = user.profile?.medicalId;
     if (!medicalId) {
       return successResponse(res, [], "Tài khoản chưa được liên kết với Mã y tế (Medical ID) nào.");
-    }
-
-    // 2. Query results matching medicalId
-    if (req.user.role === "patient") {
-      const ownResults = await ImagingResult.find({ medicalId, isSigned: true }, null, PATIENT_IMAGING_QUERY).sort({ reportDate: -1 });
-      return successResponse(res, ownResults, "Lấy danh sách kết quả chẩn đoán hình ảnh thành công.");
     }
     const results = await ImagingResult.find(req.user.hospitalId && !["admin", "system_admin", "patient"].includes(req.user.role) ? { medicalId, hospitalId: req.user.hospitalId } : { medicalId }).sort({ reportDate: -1 });
     return successResponse(res, results, "Lấy danh sách kết quả chẩn đoán hình ảnh thành công.");
@@ -98,10 +144,10 @@ export const getResultById = async (req, res) => {
       return errorResponse(res, "Không tìm thấy kết quả chẩn đoán hình ảnh.", 404);
     }
 
-    // Authorization check: Bệnh nhân chỉ xem kết quả của chính mình; Nhân viên chỉ xem trong cùng viện
+    // Authorization check: Bệnh nhân chỉ xem kết quả của chính mình (hỗ trợ cả B2C theo visitId); Nhân viên chỉ xem trong cùng viện
     if (req.user.role === "patient") {
-      const user = await User.findById(req.user.id);
-      if (!user || user.profile?.medicalId !== result.medicalId) {
+      const allowed = await canPatientAccessImaging(req.user, result);
+      if (!allowed) {
         return errorResponse(res, "Bạn không có quyền xem kết quả chẩn đoán này.", 403);
       }
       if (result.isSigned !== true) {
@@ -300,10 +346,25 @@ export const createImagingResult = async (req, res) => {
     if (effectiveVisitId) {
       const visit = await Visit.findById(effectiveVisitId);
       if (visit) {
+        const prevVisitStatus = visit.status;
         if (!visit.mriOrder) visit.mriOrder = {};
         visit.mriOrder.imagingResultId = newResult._id;
-        visit.status = visit.mriOrder.requestAiAnalysis ? "chờ kết quả AI" : "chờ bác sĩ đọc";
+        const wantsAi = Boolean(visit.mriOrder.requestAiAnalysis);
+        let activeAiJob = null;
+        if (wantsAi && !builtTriageAiReport) {
+          activeAiJob = await AiJob.findOne({
+            $or: [{ visitId: visit._id }, { imagingResultId: newResult._id }],
+            status: { $in: ["queued", "running"] },
+          })
+            .select("_id")
+            .lean();
+        }
+        visit.status = wantsAi && !builtTriageAiReport && activeAiJob ? "chờ kết quả AI" : "chờ bác sĩ đọc";
         await visit.save();
+        if (visit.status !== prevVisitStatus) {
+          const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
+          await syncMriSlotWithVisit(visit, prevVisitStatus);
+        }
       }
     }
 
@@ -319,7 +380,7 @@ export const createImagingResult = async (req, res) => {
 // @access  Private (Doctor, Admin, Technician, Nurse)
 export const getResultsByPatientUserId = async (req, res) => {
   try {
-    if (!["doctor", "radiologist", "department_head", "admin", "hospital_admin", "technician", "lab_technician", "nurse", "receptionist", "pharmacist"].includes(req.user.role)) {
+    if (!["doctor", "radiologist", "department_head", "hospital_admin", "technician", "lab_technician", "nurse", "receptionist", "pharmacist"].includes(req.user.role)) {
       return errorResponse(res, "Bạn không có quyền thực hiện hành động này.", 403);
     }
     const { patientId } = req.params;
@@ -327,11 +388,27 @@ export const getResultsByPatientUserId = async (req, res) => {
       return errorResponse(res, "Thiếu ID bệnh nhân.", 400);
     }
 
+    const patient = await checkPatientTenancy(patientId, req.user);
+    if (!patient) {
+      return errorResponse(res, "Bạn không có quyền truy cập hồ sơ bệnh nhân này.", 403);
+    }
+
+    const scope = await resolvePatientAccessScope(patient, req.user);
+    const isCrossHospitalTransfer = Boolean(
+      patient.hospitalId &&
+      req.user.hospitalId &&
+      String(patient.hospitalId) !== String(req.user.hospitalId)
+    );
+    const queryOpts = isCrossHospitalTransfer ? { bypassPatientIsolation: true } : {};
+
     // 1. Tìm tất cả visits của bệnh nhân này có imagingResultId
     const visits = await Visit.find({
-      patientId,
+      patientId: { $in: scope.patientIds },
       "mriOrder.imagingResultId": { $exists: true, $ne: null }
-    }).select("mriOrder.imagingResultId").lean();
+    })
+      .setOptions(queryOpts)
+      .select("mriOrder.imagingResultId")
+      .lean();
 
     if (!visits || visits.length === 0) {
       return successResponse(res, [], "Bệnh nhân chưa có phim chụp nào.");
@@ -341,9 +418,11 @@ export const getResultsByPatientUserId = async (req, res) => {
       .map(v => v.mriOrder?.imagingResultId)
       .filter(Boolean);
 
-    // 2. Lấy các ImagingResult tương ứng
-    const results = await ImagingResult.find({ _id: { $in: resultIds } }).sort({ reportDate: -1 });
-    return successResponse(res, results, `Lấy danh sách phim chụp theo patientId thành công.`);
+    // 2. Lấy các ImagingResult tương ứng (ẩn nội dung chẩn đoán nếu là lễ tân)
+    const results = await ImagingResult.find({ _id: { $in: resultIds } })
+      .setOptions(queryOpts)
+      .sort({ reportDate: -1 });
+    return successResponse(res, hideClinicalContentFor(req.user, results), `Lấy danh sách phim chụp theo patientId thành công.`);
   } catch (error) {
     console.error("Lỗi khi lấy phim theo patientId:", error);
     return errorResponse(res, "Có lỗi xảy ra khi tải dữ liệu.", inputErrorStatus(res, error));
@@ -619,12 +698,29 @@ export const analyzeImagingResultAI = async (req, res) => {
     // Hồ sơ phải cùng viện và ảnh phải thuộc hồ sơ đó. Bệnh nhân tự phân tích chỉ để tham khảo, không lưu.
     let target = null;
     if (imagingResultId && req.user.role !== "patient") {
-      target = await ImagingResult.findOne({ _id: imagingResultId, hospitalId: req.user.hospitalId }).select("images isSigned").lean();
+      target = await ImagingResult.findOne({ _id: imagingResultId, hospitalId: req.user.hospitalId })
+        .select("images isSigned aiReport representativeSliceUrl visitId medicalId")
+        .lean();
       if (!target) return errorResponse(res, "Không tìm thấy hồ sơ CĐHA.", 404);
       const ownImages = new Set((target.images || []).map(internalFilePath));
       if (!ownImages.has(internalFilePath(resolvedImageUrl))) {
         return errorResponse(res, "Ảnh cần phân tích không thuộc hồ sơ CĐHA này.", 400);
       }
+    }
+
+    // Kiểm tra đồng ý xử lý AI theo Luật BVDLCN 91/2025/QH15
+    let consentPatientId = req.user.role === "patient" ? (req.user.id || req.user._id) : null;
+    let consentMedicalId = target?.medicalId || (req.user.role === "patient" ? req.user.profile?.medicalId : null) || null;
+    const effectiveVisitId = visitId || target?.visitId || null;
+    if (!consentPatientId && effectiveVisitId) {
+      const visitRef = await Visit.findById(effectiveVisitId).select("patientId").lean();
+      consentPatientId = visitRef?.patientId || null;
+    }
+    const aiConsent = await checkPatientConsentForPurpose(consentPatientId, "aiAssistedAnalysis", {
+      medicalId: consentMedicalId,
+    });
+    if (!aiConsent.allowed) {
+      return errorResponse(res, aiConsent.reason, 403);
     }
 
     const seriesHint = typeof req.body?.seriesName === "string" ? req.body.seriesName : null;
@@ -655,7 +751,8 @@ export const analyzeImagingResultAI = async (req, res) => {
             imageUrl: targetPath,
             class_name: singleReport.class_name,
             confidence: singleReport.confidence,
-            probabilities: singleReport.probabilities || null,
+            probabilities: singleReport.all_probabilities || singleReport.probabilities || null,
+            all_probabilities: singleReport.all_probabilities || singleReport.probabilities || null,
             tumor_location: singleReport.class_name === "notumor" ? null : (singleReport.tumor_location || null),
             bounding_box: singleReport.class_name === "notumor" ? null : (singleReport.bounding_box || null),
             heatmapStreamUrl: singleReport.heatmapStreamUrl || null,
@@ -698,9 +795,34 @@ export const analyzeImagingResultAI = async (req, res) => {
 // @desc    Submit doctor feedback on AI results (glioma, meningioma, pituitary, no_tumor)
 // @route   POST /api/v1/imaging/feedback-ai
 // @access  Private (Doctor, Technician, Admin only)
+// Đánh giá sai lệch lớn giữa kết quả AI gốc và hiệu chỉnh của bác sĩ (chuẩn ACR RADPEER / AI Governance)
+export const detectMajorAiDiscrepancy = ({ originalAiClass, originalAiConfidence, correctedClass }) => {
+  const orig = String(originalAiClass || "").trim().toLowerCase();
+  const corr = String(correctedClass || "").trim().toLowerCase();
+  const rawConf = Number(originalAiConfidence);
+  const conf = Number.isFinite(rawConf) && rawConf > 0 ? (rawConf > 1 ? rawConf / 100 : rawConf) : 0;
+
+  if (!orig || !corr || orig === corr) {
+    return { isMajor: false, reason: "" };
+  }
+  if (orig !== "notumor" && corr === "notumor" && conf >= 0.8) {
+    return {
+      isMajor: true,
+      reason: `Bác sĩ phủ nhận kết quả có u của AI (${orig.toUpperCase()} ${Math.round(conf * 100)}% → KHÔNG THẤY U) — nguy cơ bỏ sót u, yêu cầu kiểm tra chéo (Bình duyệt lần 2).`,
+    };
+  }
+  if (orig !== "notumor" && corr !== "notumor" && orig !== corr) {
+    return {
+      isMajor: true,
+      reason: `Bác sĩ thay đổi phân loại khối u (${orig.toUpperCase()} → ${corr.toUpperCase()}) — ảnh hưởng trực tiếp phác đồ điều trị, yêu cầu kiểm tra chéo (Bình duyệt lần 2).`,
+    };
+  }
+  return { isMajor: false, reason: "" };
+};
+
 export const feedbackImagingResultAI = async (req, res) => {
   try {
-    if (!["doctor", "radiologist", "department_head", "admin", "hospital_admin", "technician"].includes(req.user.role)) {
+    if (!["doctor", "radiologist", "department_head"].includes(req.user.role)) {
       return errorResponse(res, "Bạn không có quyền thực hiện hành động này.", 403);
     }
 
@@ -735,7 +857,7 @@ export const feedbackImagingResultAI = async (req, res) => {
         hospitalId: req.user.hospitalId,
       })
         .select("isSigned aiReport aiAgreement images representativeSliceUrl")
-        .setOptions({ bypassTenancy: true })
+        .setOptions({ bypassPatientIsolation: true })
         .lean();
 
       if (!targetRecord) {
@@ -817,28 +939,56 @@ export const feedbackImagingResultAI = async (req, res) => {
     formData.append("w", String(coords[2]));
     formData.append("h", String(coords[3]));
 
+    // Kiểm tra sai lệch lớn (Major Discrepancy) trước khi đồng bộ Active Learning
+    let majorDiscrepancy = { isMajor: false, reason: "" };
+    if (targetRecord && targetRecord.aiReport) {
+      const sliceArr = Array.isArray(targetRecord.aiReport.sliceResults) ? targetRecord.aiReport.sliceResults : [];
+      const targetIdx = Number.isInteger(Number(sliceIndex)) ? Number(sliceIndex) : 0;
+      const origSlice = sliceArr.find((s) => Number(s?.sliceIndex) === targetIdx) || sliceArr[targetIdx] || null;
+      const origClass = origSlice?.class_name || targetRecord.aiReport.class_name || targetRecord.aiReport.prediction || "";
+      const origConf = origSlice?.confidence ?? targetRecord.aiReport.confidence ?? 0;
+      majorDiscrepancy = detectMajorAiDiscrepancy({
+        originalAiClass: origClass,
+        originalAiConfidence: origConf,
+        correctedClass: correct_class,
+      });
+    }
+
     let aiData = {};
     let aiFeedbackSynced = false;
-    try {
-      const aiResponse = await aiFetch(aiServiceUrl("/feedback"), { method: "POST", body: formData });
-      if (aiResponse.ok) {
-        aiData = await aiResponse.json();
-        aiFeedbackSynced = true;
-      } else {
-        const errorText = await aiResponse.text().catch(() => "");
-        console.warn("⚠️ Lỗi gửi feedback tới AI Server:", errorText);
-        if (!targetRecord) {
-          return errorResponse(
-            res,
-            `AI Server trả về lỗi: ${aiResponse.status} - ${errorText || "Mất kết nối hoặc dịch vụ AI chưa chạy."}`,
-            502
-          );
+    let aiFeedbackHeldForPeerReview = false;
+    if (majorDiscrepancy.isMajor) {
+      // Tạm giữ mẫu chưa đẩy ngay vào huấn luyện lại AI tới khi bác sĩ thứ 2 bình duyệt đồng thuận
+      aiFeedbackHeldForPeerReview = true;
+    } else {
+      try {
+        const aiResponse = await aiFetch(aiServiceUrl("/feedback"), { method: "POST", body: formData });
+        if (aiResponse.ok) {
+          aiData = await aiResponse.json();
+          if (aiData && aiData.error) {
+            console.warn("⚠️ AI Server trả về lỗi nghiệp vụ trong body /feedback:", aiData.error);
+            if (!targetRecord) {
+              return errorResponse(res, `AI Server từ chối phản hồi: ${aiData.error}`, 422);
+            }
+          } else {
+            aiFeedbackSynced = true;
+          }
+        } else {
+          const errorText = await aiResponse.text().catch(() => "");
+          console.warn("⚠️ Lỗi gửi feedback tới AI Server:", errorText);
+          if (!targetRecord) {
+            return errorResponse(
+              res,
+              `AI Server trả về lỗi: ${aiResponse.status} - ${errorText || "Mất kết nối hoặc dịch vụ AI chưa chạy."}`,
+              502
+            );
+          }
         }
-      }
-    } catch (aiConnErr) {
-      console.warn("⚠️ Dịch vụ AI /feedback tạm thời không phản hồi:", aiConnErr.message);
-      if (!targetRecord) {
-        return errorResponse(res, `Không thể gửi phản hồi tới AI: ${aiConnErr.message}`, 502);
+      } catch (aiConnErr) {
+        console.warn("⚠️ Dịch vụ AI /feedback tạm thời không phản hồi:", aiConnErr.message);
+        if (!targetRecord) {
+          return errorResponse(res, `Không thể gửi phản hồi tới AI: ${aiConnErr.message}`, 502);
+        }
       }
     }
 
@@ -880,14 +1030,74 @@ export const feedbackImagingResultAI = async (req, res) => {
       const upd = await ImagingResult.updateOne(
         { _id: imagingResultId, hospitalId: req.user.hospitalId, isSigned: { $ne: true } },
         { $set: { aiReport: updatedReport, aiAgreement: nextAgreement } }
-      ).setOptions({ bypassTenancy: true });
+      ).setOptions({ bypassPatientIsolation: true });
 
       persisted = upd.modifiedCount > 0 || upd.matchedCount > 0;
+
+      // Tự động tạo (hoặc tái sử dụng) phiếu Bình duyệt phim lần 2 (PeerReview) khi có sai lệch lớn với AI
+      let peerReviewId = null;
+      if (persisted && majorDiscrepancy.isMajor) {
+        try {
+          const existingPr = await PeerReview.findOne({
+            hospitalId: req.user.hospitalId,
+            imagingResultId: targetRecord._id,
+            status: { $in: ["pending", "in_review", "awaiting_final"] },
+          }).setOptions({ bypassPatientIsolation: true });
+
+          if (existingPr) {
+            peerReviewId = String(existingPr._id);
+          } else {
+            // Chọn 1 bác sĩ khác trong cùng bệnh viện (ưu tiên CĐHA / Trưởng khoa, tuyệt đối không chọn người vừa hiệu chỉnh)
+            const peerDoc = await User.findOne({
+              hospitalId: req.user.hospitalId,
+              _id: { $ne: req.user.id },
+              role: { $in: ["radiologist", "department_head", "doctor"] },
+              isDeleted: { $ne: true },
+              isLocked: { $ne: true },
+            })
+              .sort({ role: -1 })
+              .select("_id")
+              .lean();
+
+            const createdPr = await PeerReview.create({
+              hospitalId: req.user.hospitalId,
+              imagingResultId: targetRecord._id,
+              visitId: targetRecord.visitId || null,
+              requestType: "conflict",
+              conflictReason: majorDiscrepancy.reason,
+              primaryDoctorId: req.user.id,
+              reviewerIds: peerDoc ? [peerDoc._id] : [],
+              status: peerDoc ? "in_review" : "pending",
+              createdBy: req.user.id,
+            });
+            peerReviewId = String(createdPr._id);
+
+            if (peerDoc) {
+              await createNotificationInternal({
+                hospitalId: req.user.hospitalId,
+                recipientId: peerDoc._id,
+                type: "peer_review_assigned",
+                title: "Yêu cầu kiểm tra chéo (Bình duyệt lần 2) — Sai lệch lớn với AI",
+                message: majorDiscrepancy.reason,
+                relatedId: createdPr._id,
+                relatedModel: "PeerReview",
+              }).catch(() => {});
+            }
+          }
+        } catch (prErr) {
+          console.warn("⚠️ Không thể tự tạo phiếu PeerReview kiểm tra chéo:", prErr.message);
+        }
+      }
+
       overrideMeta = {
         sliceIndex: matchedSliceIndex,
         doctorOverride,
         updatedAiReport: updatedReport,
         aiAgreement: nextAgreement,
+        crossCheckRequired: majorDiscrepancy.isMajor,
+        conflictReason: majorDiscrepancy.reason || null,
+        peerReviewId,
+        aiFeedbackHeldForPeerReview,
       };
     }
 
@@ -896,11 +1106,15 @@ export const feedbackImagingResultAI = async (req, res) => {
       {
         ...aiData,
         aiFeedbackSynced,
+        aiFeedbackHeldForPeerReview,
+        crossCheckRequired: majorDiscrepancy.isMajor,
         persisted,
         ...(overrideMeta || {}),
       },
       persisted
-        ? (aiFeedbackSynced
+        ? (majorDiscrepancy.isMajor
+            ? "Đã lưu hiệu chỉnh của bác sĩ. Do có sai lệch lớn với AI, hệ thống đã tự động mở phiếu Bình duyệt phim lần 2 (kiểm tra chéo) và tạm giữ mẫu trước khi huấn luyện lại AI."
+            : aiFeedbackSynced
             ? "Đã lưu hiệu chỉnh của bác sĩ lên lát cắt và đồng bộ huấn luyện AI."
             : "Đã lưu hiệu chỉnh của bác sĩ vào hồ sơ (AI active learning đang ngoại tuyến).")
         : "Ghi nhận phản hồi AI thành công."
@@ -920,7 +1134,7 @@ export const feedbackImagingResultAI = async (req, res) => {
 // @access  Private (Doctor, Technician, Admin only)
 export const approveImagingResultAI = async (req, res) => {
   try {
-    if (!["doctor", "radiologist", "department_head", "admin", "hospital_admin", "technician"].includes(req.user.role)) {
+    if (!["doctor", "radiologist", "department_head"].includes(req.user.role)) {
       return errorResponse(res, "Bạn không có quyền thực hiện hành động này.", 403);
     }
 
@@ -981,8 +1195,8 @@ export const explainImagingResultAI = async (req, res) => {
     }
 
     if (isPatient) {
-      const user = await User.findById(req.user.id);
-      if (!user || !result.medicalId || user.profile?.medicalId !== result.medicalId) {
+      const allowed = await canPatientAccessImaging(req.user, result);
+      if (!allowed) {
         return errorResponse(res, "Bạn không có quyền truy cập hồ sơ này.", 403);
       }
       // Giống GET /imaging/:id: bệnh nhân chỉ xem (và xin giải thích) báo cáo bác sĩ ĐÃ KÝ.
@@ -1039,12 +1253,19 @@ export const getAllImagingResults = async (req, res) => {
     if (req.user.role === "patient") {
       return errorResponse(res, "Bạn không có quyền truy cập thông tin này.", 403);
     }
-    // [BUG-07 FIX] Lọc theo hospitalId — không trả kết quả của bệnh viện khác
-    if (!req.user.hospitalId) {
-      return errorResponse(res, "Bạn chưa được gán vào bệnh viện nào.", 403);
-    }
-    const results = await ImagingResult.find({ hospitalId: req.user.hospitalId }).sort({ reportDate: -1 });
-    return successResponse(res, results, "Lấy tất cả kết quả chẩn đoán hình ảnh thành công.");
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 500) : 200;
+    const rawPage = Number(req.query.page);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+    const skip = (page - 1) * limit;
+
+    const results = await ImagingResult.find({})
+      .select("-aiReport.sliceResults -aiReport.clinical_report -dicomMetadata.sliceSeriesMeta -acknowledgmentHistory")
+      .sort({ reportDate: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean();
+    return successResponse(res, hideClinicalContentFor(req.user, results), "Lấy tất cả kết quả chẩn đoán hình ảnh thành công.");
   } catch (error) {
     console.error("Lỗi khi lấy tất cả kết quả chẩn đoán hình ảnh:", error);
     return errorResponse(res, "Có lỗi xảy ra khi tải dữ liệu.", inputErrorStatus(res, error));
@@ -1109,6 +1330,15 @@ export const createKtvImagingResult = async (req, res) => {
       return res.status(403).json({ message: "Không có quyền tạo kết quả chụp cho ca khám của bệnh viện khác." });
     }
 
+    // Chặn nộp ảnh MRI bỏ qua chỉ định, cổng viện phí và bảng kiểm an toàn (phải ở trạng thái đang chụp/chụp lại/xử lý AI)
+    const ALLOWED_UPLOAD_VISIT_STATUSES = ["đang chụp", "chờ chụp lại", "chờ kết quả AI", "lỗi AI"];
+    if (!ALLOWED_UPLOAD_VISIT_STATUSES.includes(visit.status)) {
+      return res.status(409).json({
+        code: "ERR_VISIT_NOT_IN_SCANNING_STATE",
+        message: `Không thể nộp ảnh chụp MRI khi lượt khám đang ở trạng thái '${visit.status}'. Bệnh nhân cần có chỉ định MRI, qua cổng viện phí và bảng kiểm an toàn (trạng thái 'đang chụp').`,
+      });
+    }
+
     // Bệnh nhân luôn theo lượt khám. Trước đây nhận patientId tùy ý từ client: kết quả chụp của lượt khám này
     // có thể mang tên/mã của một bệnh nhân khác (kể cả viện khác).
     const effectivePatientId = visit.patientId?._id || visit.patientId;
@@ -1141,7 +1371,18 @@ export const createKtvImagingResult = async (req, res) => {
       imageList: normalizedImages,
       primaryIdx: safePrimaryIdx,
     });
-    const shouldQueueBgAi = Boolean(requestAiAnalysis && normalizedImages.length > 0 && !builtTriageAiReport);
+    let aiConsentAllowedForBg = true;
+    if (requestAiAnalysis && normalizedImages.length > 0 && !builtTriageAiReport && visit.patientId) {
+      try {
+        const bgConsent = await checkPatientConsentForPurpose(visit.patientId, "aiAssistedAnalysis");
+        aiConsentAllowedForBg = bgConsent.allowed;
+      } catch (consentErr) {
+        console.warn("⚠️ Không thể kiểm tra consent AI nền:", consentErr.message);
+      }
+    }
+    const shouldQueueBgAi = Boolean(
+      requestAiAnalysis && aiConsentAllowedForBg && normalizedImages.length > 0 && !builtTriageAiReport
+    );
 
     // Tạo bản ghi ImagingResult mới với các trường bắt buộc
     const imagingResult = new ImagingResult({
@@ -1181,10 +1422,15 @@ export const createKtvImagingResult = async (req, res) => {
     await imagingResult.save();
 
     // Liên kết với visit và cập nhật trạng thái an toàn
+    const prevVisitStatus = visit.status;
     if (!visit.mriOrder) visit.mriOrder = {};
     visit.mriOrder.imagingResultId = imagingResult._id;
     visit.status = shouldQueueBgAi ? "chờ kết quả AI" : "chờ bác sĩ đọc";
     await visit.save();
+    if (visit.status !== prevVisitStatus) {
+      const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
+      await syncMriSlotWithVisit(visit, prevVisitStatus);
+    }
 
     // ── Gửi thông báo tới Bác sĩ chỉ định ─────────────────────────────────────
     try {
@@ -1571,8 +1817,30 @@ export const updateImagingResult = async (req, res) => {
       try {
         const visit = linkedVisit;
         if (visit) {
-          if (visit.mriOrder) visit.mriOrder.mriStatus = "completed"; const isPdOrCritical = isCriticalFlag || result.structuredReport?.rano?.category === "PD"; if (isPdOrCritical && !["hoàn tất", "đã đóng", "đã hủy", "chờ nhập viện"].includes(visit.status)) { visit.status = "chờ hội chẩn"; } else if (["chờ chụp", "đang chụp", "chờ kết quả AI", "chờ chụp lại", "lỗi AI", "chờ chụp sau phẫu thuật"].includes(visit.status)) { visit.status = "chờ bác sĩ đọc"; }
+          const prevVisitStatus = visit.status;
+          if (visit.mriOrder) visit.mriOrder.mriStatus = "completed";
+          const isPdOrCritical = isCriticalFlag || result.structuredReport?.rano?.category === "PD";
+          if (isPdOrCritical && !["hoàn tất", "đã đóng", "đã hủy", "chờ nhập viện"].includes(visit.status)) {
+            visit.status = "chờ hội chẩn";
+          } else if (["chờ chụp", "đang chụp", "chờ kết quả AI", "chờ chụp lại", "lỗi AI", "chờ chụp sau phẫu thuật"].includes(visit.status)) {
+            visit.status = "chờ bác sĩ đọc";
+          }
           await visit.save();
+          if (visit.status !== prevVisitStatus) {
+            const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
+            await syncMriSlotWithVisit(visit, prevVisitStatus);
+          }
+          if (visit.patientId) {
+            await createNotificationInternal({
+              hospitalId: result.hospitalId,
+              recipientId: visit.patientId,
+              senderId: req.user.id,
+              type: "result_ready",
+              title: "Kết quả MRI của bạn đã sẵn sàng",
+              message: `Bác sĩ ${result.radiologist} đã đọc và ký kết quả chụp MRI của bạn.`,
+              relatedId: result._id,
+            });
+          }
         }
         if (isCriticalFlag) {
           const recipients = new Set();
@@ -1655,13 +1923,30 @@ export const getImagingResultByVisitId = async (req, res) => {
     }
 
     const isPatient = req.user.role === "patient";
-    const imagingQuery = isPatient ? PATIENT_IMAGING_QUERY : undefined;
-    let result = await ImagingResult.findOne({ visitId }, null, imagingQuery).sort({ createdAt: -1 });
-    const visit = await Visit.findById(visitId);
+    let imagingQuery = isPatient ? PATIENT_IMAGING_QUERY : undefined;
+    let visit = await Visit.findById(visitId).setOptions(imagingQuery || {});
+    let isCrossHospital = false;
 
-    if (isPatient && String(visit?.patientId || "") !== String(req.user.id)) {
-      return errorResponse(res, "Bạn không có quyền xem kết quả chẩn đoán này.", 403);
+    if (!visit && !isPatient) {
+      const crossVisit = await Visit.findById(visitId).setOptions({ bypassPatientIsolation: true });
+      if (crossVisit) {
+        const crossPatient = await checkPatientTenancy(crossVisit.patientId, req.user);
+        if (crossPatient && (!crossVisit.hospitalId || !crossPatient.hospitalId || String(crossVisit.hospitalId) === String(crossPatient.hospitalId))) {
+          visit = crossVisit;
+          imagingQuery = PATIENT_IMAGING_QUERY;
+          isCrossHospital = true;
+        }
+      }
     }
+
+    if (isPatient) {
+      const scope = await resolvePatientAccessScope({ _id: req.user.id }, req.user);
+      if (!visit || !scope.patientIdStrings.includes(String(visit.patientId || ""))) {
+        return errorResponse(res, "Bạn không có quyền xem kết quả chẩn đoán này.", 403);
+      }
+    }
+
+    let result = await ImagingResult.findOne({ visitId }, null, imagingQuery).sort({ createdAt: -1 });
 
     if (!result && visit?.mriOrder?.imagingResultId) {
       result = await ImagingResult.findById(visit.mriOrder.imagingResultId, null, imagingQuery);
@@ -1675,8 +1960,8 @@ export const getImagingResultByVisitId = async (req, res) => {
       return successResponse(res, result, "Lấy thông tin phim chụp theo lượt khám thành công.");
     }
 
-    // Auto-heal: Đồng bộ liên kết nếu visit.mriOrder.imagingResultId bị thiếu
-    if (visit && (!visit.mriOrder?.imagingResultId || visit.mriOrder.imagingResultId.toString() !== result._id.toString())) {
+    // Auto-heal: Đồng bộ liên kết nếu visit.mriOrder.imagingResultId bị thiếu (chỉ trong cùng bệnh viện)
+    if (visit && !isCrossHospital && (!visit.mriOrder?.imagingResultId || visit.mriOrder.imagingResultId.toString() !== result._id.toString())) {
       if (!visit.mriOrder) visit.mriOrder = {};
       visit.mriOrder.imagingResultId = result._id;
       await visit.save();
@@ -1911,6 +2196,7 @@ export const getPatientRanoTimeline = async (req, res) => {
     }
 
     const results = await ImagingResult.find(query)
+      .select("visitId reportDate createdAt procedure radiologist isSigned structuredReport criticalFinding")
       .sort({ reportDate: 1, createdAt: 1 })
       .lean();
 

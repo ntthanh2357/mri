@@ -27,7 +27,7 @@ export const runDailyWeeklyBackup = async (req, res) => driveNotIntegrated(res, 
 // @access Private (Admin)
 export const checkDriveCapacity = async (req, res) => {
   try {
-    if (!["admin", "hospital_admin"].includes(req.user.role)) {
+    if (!["admin", "system_admin", "hospital_admin"].includes(req.user.role)) {
       return errorResponse(res, "Chỉ admin mới xem được cảnh báo dung lượng.", 403);
     }
 

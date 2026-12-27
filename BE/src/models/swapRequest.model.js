@@ -5,8 +5,7 @@ const swapRequestSchema = new Schema(
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: "Hospital",
-      required: true,
-      index: true,
+      required: false, default: null,
     },
     requesterId: {
       type: Schema.Types.ObjectId,
@@ -54,7 +53,7 @@ const swapRequestSchema = new Schema(
   }
 );
 
-swapRequestSchema.index({ hospitalId: 1, status: 1 });
+swapRequestSchema.index({ status: 1 });
 
 export const SwapRequest = model("SwapRequest", swapRequestSchema);
 export default SwapRequest;

@@ -6,8 +6,7 @@ const drugSchema = new Schema(
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: "Hospital",
-      required: true,
-      index: true,
+      required: false, default: null,
     },
 
     // ── Thông tin cơ bản ──────────────────────────────────────────────────────
@@ -126,11 +125,11 @@ const drugSchema = new Schema(
 );
 
 // Index tìm kiếm theo bệnh viện + tên thuốc
-drugSchema.index({ hospitalId: 1, name: 1 });
+drugSchema.index({ name: 1 });
 // Index cảnh báo tồn kho thấp
-drugSchema.index({ hospitalId: 1, "stock.quantity": 1 });
+drugSchema.index({ "stock.quantity": 1 });
 // Index cảnh báo hết hạn theo lô (UC-PHA-07)
-drugSchema.index({ hospitalId: 1, "batches.expiryDate": 1 });
+drugSchema.index({ "batches.expiryDate": 1 });
 
 export const Drug = model("Drug", drugSchema);
 export default Drug;

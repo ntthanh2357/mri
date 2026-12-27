@@ -1,5 +1,6 @@
+import { pipeline } from "stream/promises";
 import * as shareService from "../services/recordShare.service.js";
-import { buildSharedRecord, buildShareCatalog } from "../services/sharedRecord.service.js";
+import { buildSharedRecord, buildShareCatalog, verifySharedImagingToken, resolveSharedImagingFile } from "../services/sharedRecord.service.js";
 import { successResponse, errorResponse } from "../utils/response.util.js";
 
 // UC-PAT-09 — Chia sẻ bệnh án qua QR. Phân quyền role ở routes.
@@ -73,3 +74,31 @@ export const view = wrap(async (req, res) => {
   res.set("Cache-Control", "no-store");
   return successResponse(res, await buildSharedRecord(patientId, sections, { shareId, documentIds, itemIds }));
 });
+
+// GET /api/v1/shared-records/imaging-file/:token — proxy ảnh phim chia sẻ gắn chặt với shareId (thu hồi QR là chặn ngay)
+export const streamSharedImagingFile = async (req, res) => {
+  let payload;
+  try {
+    payload = verifySharedImagingToken(req.params.token);
+  } catch {
+    return errorResponse(res, "Liên kết ảnh phim đã hết hạn hoặc không hợp lệ.", 401);
+  }
+  let file;
+  try {
+    file = await resolveSharedImagingFile(payload);
+  } catch (err) {
+    return errorResponse(res, "Không tìm thấy tệp phim chia sẻ.", err.status || 404);
+  }
+  res.set({
+    "Content-Type": file.mimeType,
+    "Content-Disposition": "inline",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, no-store",
+  });
+  try {
+    await pipeline(file.stream, res);
+  } catch (err) {
+    if (!res.headersSent) return errorResponse(res, "Không tìm thấy tệp phim chia sẻ.", 404);
+    res.destroy();
+  }
+};

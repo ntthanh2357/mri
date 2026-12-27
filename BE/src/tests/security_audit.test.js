@@ -4,10 +4,15 @@
  * secure upload gatekeeping, file upload extension filtering, and PII masking.
  */
 
+import mongoose from "mongoose";
 import { securityHeaders } from "../middlewares/securityHeaders.middleware.js";
 import { sanitizeNoSql } from "../middlewares/noSqlSanitize.middleware.js";
 import { createRateLimiter, resetRateLimiters } from "../middlewares/rateLimiter.middleware.js";
 import { secureUploadsProtection } from "../middlewares/secureUploads.middleware.js";
+import { requireSystemAdmin, requireHospitalAdmin } from "../middlewares/role.middleware.js";
+import { denyPlatformAdmin } from "../middlewares/auth.middleware.js";
+import { tenantStorage } from "../middlewares/tenant.middleware.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 import { maskPhone, maskIdCard, maskBhyt, maskEmail } from "../utils/masking.util.js";
 
 // Mock Express response object
@@ -202,22 +207,60 @@ console.log("\nRUNNING SUITE 5: Personal Identifiable Information (PII) Masking"
   assert(maskedMail === "doc***@hospital.com", `Làm mờ email chính xác: ${maskedMail}`);
 }
 
-// ── 6. TEST SUITE: Multi-Tenant Isolation & B2C Patient Privacy ─────────────
-console.log("\nRUNNING SUITE 6: Multi-Tenant Isolation & B2C Patient Privacy");
+// ── 6. TEST SUITE: Single-Hospital RBAC Separation & Patient Privacy ─────────
+console.log("\nRUNNING SUITE 6: Separation of Duties (System Admin vs Hospital Admin) & Patient Privacy");
 {
-  // 1. Nhân viên y tế (Bác sĩ, Điều dưỡng) chỉ được truy xuất bệnh nhân cùng viện
-  const mockDoctorReq = { user: { role: "doctor", hospitalId: "HOSP_001" }, query: {} };
-  const staffQuery = { role: "patient", hospitalId: mockDoctorReq.user.hospitalId };
-  assert(staffQuery.hospitalId === "HOSP_001", "Bác sĩ bị khóa chặt vào bệnh viện HOSP_001");
-  assert(!staffQuery.$or, "Bác sĩ không được chứa toán tử $or lỏng lẻo tìm bệnh nhân B2C (hospitalId: null)");
-
-  // 2. Admin được quyền xem B2C khi yêu cầu b2cOnly
-  const mockAdminReq = { user: { role: "admin" }, query: { b2cOnly: "true" } };
-  const adminQuery = { role: "patient" };
-  if (mockAdminReq.query.b2cOnly === "true") {
-    adminQuery.$or = [{ hospitalId: null }, { hospitalId: { $exists: false } }];
+  // 1. Quản trị Hệ thống (CNTT) KHÔNG được truy cập hồ sơ bệnh án lâm sàng
+  {
+    const res = createMockRes();
+    let nextCalled = false;
+    denyPlatformAdmin({ user: { role: "system_admin" } }, res, () => { nextCalled = true; });
+    assert(!nextCalled && res.getStatusCode() === 403, "system_admin bị chặn tuyệt đối khỏi API lâm sàng (denyPlatformAdmin)");
   }
-  assert(Array.isArray(adminQuery.$or) && adminQuery.$or.length === 2, "Chỉ Quản trị viên mới được phép truy xuất phân hệ B2C độc lập");
+
+  // 2. Quản trị Hệ thống (CNTT) KHÔNG được sửa bảng giá / vận hành tài chính bệnh viện
+  {
+    const res = createMockRes();
+    let nextCalled = false;
+    requireHospitalAdmin({ user: { role: "system_admin" } }, res, () => { nextCalled = true; });
+    assert(!nextCalled && res.getStatusCode() === 403, "system_admin bị chặn khỏi requireHospitalAdmin (Separation of Duties)");
+  }
+
+  // 3. Quản trị Bệnh viện (Ban Giám đốc) được vào nghiệp vụ bệnh viện nhưng KHÔNG được vào hạ tầng CNTT
+  {
+    const resHosp = createMockRes();
+    let hospAllowed = false;
+    requireHospitalAdmin({ user: { role: "hospital_admin" } }, resHosp, () => { hospAllowed = true; });
+    assert(hospAllowed, "hospital_admin đi qua requireHospitalAdmin hợp lệ");
+
+    const resSys = createMockRes();
+    let sysAllowed = false;
+    requireSystemAdmin({ user: { role: "hospital_admin" } }, resSys, () => { sysAllowed = true; });
+    assert(!sysAllowed && resSys.getStatusCode() === 403, "hospital_admin bị chặn khỏi cấu hình hạ tầng/sao lưu CNTT (requireSystemAdmin)");
+  }
+
+  // 4. Kiểm thử thực thi patientIsolationPlugin (Anti-IDOR thật, không phải literal giả)
+  {
+    const schema = new mongoose.Schema({ patientId: mongoose.Schema.Types.ObjectId, userId: mongoose.Schema.Types.ObjectId, title: String });
+    schema.plugin(patientIsolationPlugin);
+    const SecPatientModel = mongoose.models.SecAuditPatientModel || mongoose.model("SecAuditPatientModel", schema);
+    const pid = new mongoose.Types.ObjectId();
+
+    const runFindHooks = (q, store) => {
+      tenantStorage.run(store, () => {
+        for (const h of schema.s.hooks._pres.get("find") || []) {
+          h.fn.call(q, () => {});
+        }
+      });
+      return q.getFilter();
+    };
+
+    const isolatedFilter = runFindHooks(SecPatientModel.find({ $or: [{ title: "A" }, { title: "B" }] }), { role: "patient", userId: String(pid) });
+    assert(Array.isArray(isolatedFilter.$and) && isolatedFilter.$and.length === 1, "patientIsolationPlugin dùng $and để cô lập bệnh nhân mà không ghi đè $or gốc");
+
+    const missingIdFilter = runFindHooks(SecPatientModel.find({}), { role: "patient", userId: null });
+    assert(missingIdFilter._id === null, "patientIsolationPlugin fail-closed {_id: null} khi phiên bệnh nhân thiếu userId");
+  }
 }
 
 console.log("\n======================================================================");

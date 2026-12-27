@@ -3,6 +3,7 @@ import jwt from "jsonwebtoken";
 import { RecordCopyRequest } from "../models/recordCopyRequest.model.js";
 import { User } from "../models/user.model.js";
 import { Hospital } from "../models/hospital.model.js";
+import { Visit } from "../models/visit.model.js";
 import { getJwtSecret } from "../config/jwt.config.js";
 import { buildSharedRecord } from "./sharedRecord.service.js";
 import { createNotificationInternal } from "../controllers/notification.controller.js";
@@ -15,7 +16,7 @@ import { getPdfSigner } from "./pdfSignature.service.js";
  * và chỉ gồm dữ liệu của bệnh viện duyệt. Mọi truy vấn lọc tường minh theo bệnh nhân / bệnh viện (bỏ qua tenancy).
  */
 
-const BYPASS = { bypassTenancy: true };
+const BYPASS = { bypassPatientIsolation: true };
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 
 /** Nhóm bệnh viện cấp bản sao được (không gồm dị ứng tự khai và giấy tờ bệnh nhân tự quét: đó không phải hồ sơ của bệnh viện). */
@@ -59,18 +60,26 @@ const toPatientView = (r) => ({
 
 // ── Bệnh nhân ───────────────────────────────────────────────────────────────
 
-export const createCopyRequest = async (patientId, { sections, reason } = {}) => {
+export const createCopyRequest = async (patientId, { sections, reason, hospitalId: requestedHospitalId } = {}) => {
   const chosen = cleanSections(sections);
   const why = cleanText(reason);
   const user = await User.findById(patientId).select("hospitalId role profile.name").setOptions(BYPASS).lean();
-  if (!user?.hospitalId) throw httpError(409, "Tài khoản của bạn chưa gắn với bệnh viện nào nên chưa gửi được yêu cầu. Hãy hỏi quầy tiếp đón.");
+  let targetHospitalId = user?.hospitalId || null;
+  if (!targetHospitalId) {
+    const visitFilter = requestedHospitalId && isId(requestedHospitalId)
+      ? { patientId, hospitalId: requestedHospitalId }
+      : { patientId, hospitalId: { $ne: null } };
+    const latestVisit = await Visit.findOne(visitFilter).sort({ createdAt: -1 }).select("hospitalId").setOptions(BYPASS).lean();
+    targetHospitalId = latestVisit?.hospitalId || null;
+  }
+  if (!targetHospitalId) throw httpError(409, "Tài khoản của bạn chưa gắn với bệnh viện nào nên chưa gửi được yêu cầu. Hãy hỏi quầy tiếp đón.");
   const tooManyPending = () => httpError(429, `Bạn đang có ${MAX_PENDING} yêu cầu chờ duyệt. Hãy đợi bệnh viện xử lý hoặc huỷ bớt yêu cầu.`);
   if ((await RecordCopyRequest.countDocuments({ patientId, status: "pending" }).setOptions(BYPASS)) >= MAX_PENDING) throw tooManyPending();
   if ((await RecordCopyRequest.countDocuments({ patientId, createdAt: { $gte: startOfVnDay() } }).setOptions(BYPASS)) >= MAX_PER_DAY) {
     throw httpError(429, `Hôm nay bạn đã gửi ${MAX_PER_DAY} yêu cầu. Vui lòng gửi lại vào ngày mai.`);
   }
   const doc = await RecordCopyRequest.create({
-    patientId, hospitalId: user.hospitalId, sections: chosen, reason: why, patientName: oneLine(user.profile?.name || "Bệnh nhân", 100),
+    patientId, hospitalId: targetHospitalId, sections: chosen, reason: why, patientName: oneLine(user?.profile?.name || "Bệnh nhân", 100),
   });
   // nhiều yêu cầu gửi cùng lúc có thể cùng lọt qua bước đếm → đếm lại sau khi tạo
   if ((await RecordCopyRequest.countDocuments({ patientId, status: "pending" }).setOptions(BYPASS)) > MAX_PENDING) {

@@ -2,6 +2,7 @@ import mongoose, { isValidObjectId } from "mongoose";
 import { Drug } from "./models/drug.model.js";
 import { Prescription } from "./models/prescription.model.js";
 import { Invoice } from "../billing/models/invoice.model.js";
+import { Visit } from "../../models/visit.model.js";
 import { User } from "../auth/models/user.model.js";
 import { VitalSign } from "../emr/models/vitalSign.model.js";
 import { successResponse, errorResponse } from "../../utils/response.util.js";
@@ -80,6 +81,7 @@ export const getDrugs = async (req, res) => {
     }
 
     const drugs = await Drug.find(filter)
+      .select("-stockMovements")
       .sort({ name: 1 })
       .lean();
 
@@ -391,13 +393,14 @@ export const updateStock = async (req, res) => {
     }
 
     const hasBatches = Array.isArray(drug.batches) && drug.batches.length > 0;
+    const hasBatchMeta = Boolean(batchNumber || expiryDate || supplier);
     const now = new Date();
 
     if (action === "add" || action === "import") {
       // ── NHẬP KHO THEO LÔ (UC-PHA-07): 'import' luôn tạo/gộp lô; 'add' khai báo
-      // số lô thì tạo/gộp lô; thuốc chưa theo lô và không khai báo lô → cộng tổng
+      // số lô, hạn dùng hoặc nhà cung cấp thì tạo/gộp lô; thuốc chưa theo lô và không khai báo → cộng tổng
       // truyền thống (tương thích ngược).
-      if (action === "import" || batchNumber || hasBatches) {
+      if (action === "import" || hasBatchMeta || hasBatches) {
         const resImport = await importDrugBatch({
           drugId: drug._id,
           qty,
@@ -446,12 +449,17 @@ export const updateStock = async (req, res) => {
         const plain = drug.batches.map((b) => (b.toObject ? b.toObject() : { ...b }));
         const sorted = sortBatchesFEFO(plain);
         let remaining = qty;
-        drug.batches = sorted.map((b) => {
+        const redistributed = sorted.map((b) => {
           const orig = Number(b.quantity) || 0;
           const take = Math.min(orig, remaining);
           remaining -= take;
           return { ...b, quantity: take };
         });
+        if (remaining > 0 && redistributed.length > 0) {
+          const lastIdx = redistributed.length - 1;
+          redistributed[lastIdx].quantity = (Number(redistributed[lastIdx].quantity) || 0) + remaining;
+        }
+        drug.batches = redistributed;
         drug.stock.quantity = sumBatches(drug.batches);
       } else {
         drug.stock.quantity = qty;
@@ -469,8 +477,12 @@ export const updateStock = async (req, res) => {
       }
     }
 
-    // Nạp lại bản mới nhất (service cập nhật nguyên tử thẳng DB), áp đơn vị/ngưỡng
-    const finalDrug = (await Drug.findById(drug._id)) || drug;
+    // Nạp lại bản mới nhất chỉ khi service cập nhật nguyên tử thẳng DB (import / add theo lô / subtract FEFO)
+    const usedAtomicService = (action === "add" && (hasBatchMeta || hasBatches)) || action === "import" || action === "subtract";
+    const finalDrug = usedAtomicService ? ((await Drug.findById(drug._id)) || drug) : drug;
+    if (!usedAtomicService && Array.isArray(finalDrug.stockMovements) && finalDrug.stockMovements.length > 50) {
+      finalDrug.stockMovements = finalDrug.stockMovements.slice(-50);
+    }
     if (unit) finalDrug.stock.unit = unit;
     if (minStock !== undefined) finalDrug.stock.minStock = Number(minStock);
     finalDrug.stock.lastUpdated = new Date();
@@ -677,12 +689,13 @@ export const checkPrescription = async (req, res) => {
     }
     const isMedItem = (m) => typeof m === "string" || (m && typeof m === "object" && !Array.isArray(m) && typeof m.name === "string");
     if ((medications != null && (!Array.isArray(medications) || !medications.every(isMedItem))) ||
-        (orders != null && !Array.isArray(orders))) {
+      (orders != null && !Array.isArray(orders))) {
       return errorResponse(res, "Danh sách thuốc/chỉ định không hợp lệ.", 400);
     }
 
     const safetyResult = await assessPrescriptionSafety({
       patientId,
+      hospitalId: req.user?.hospitalId || null,
       medications: medications || [],
       orders: orders || [],
       diagnosis: diagnosis || "",
@@ -697,7 +710,7 @@ export const checkPrescription = async (req, res) => {
       evaluationCoverage: safetyResult.evaluationCoverage,
       sources: safetyResult.sources,
       bmi: safetyResult.patientContext?.bmi || null,
-      allergies: safetyResult.patientContext?.allergies || ["Gadolinium"],
+      allergies: safetyResult.patientContext?.allergies || [],
       patientContext: safetyResult.patientContext,
       openFdaDetails: safetyResult.openFdaDetails,
       aiConsultation: safetyResult.aiConsultation
@@ -724,21 +737,42 @@ export const getPharmacyQueue = async (req, res) => {
     if (postHocOnly === "true") {
       // Trang hậu kiểm: đơn phát khẩn đang chờ dược sĩ khác kiểm tra, ở mọi trạng thái phát thuốc
       filter.postHocReviewRequired = true;
+    } else if (status === "ALL") {
+      // Lấy tất cả trạng thái (bao gồm DISPENSED, PARTIALLY_DISPENSED, REJECTED_BY_PHARMACY, CANCELLED)
     } else if (status) {
-      filter.dispenseStatus = status;
+      const statuses = String(status)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      filter.dispenseStatus = statuses.length > 1 ? { $in: statuses } : statuses[0];
     } else {
-      // Mặc định lấy các đơn cần xử lý: chờ thẩm định, sẵn sàng phát, hoặc chờ phát
-      filter.dispenseStatus = { 
-        $in: ["AWAITING_PHARMACY_VERIFICATION", "READY", "PENDING_DISPENSE"] 
+      // Mặc định lấy các đơn cần xử lý: chờ thẩm định, sẵn sàng phát, chờ phát hoặc phát một phần
+      filter.dispenseStatus = {
+        $in: ["AWAITING_PHARMACY_VERIFICATION", "READY", "PENDING_DISPENSE", "PARTIALLY_DISPENSED"]
       };
     }
 
-    const prescriptions = await Prescription.find(filter)
-      .populate("patient_id", "profile email")
-      .populate("doctorId", "profile email")
-      .populate("invoiceId", "totalAmount status paymentMethod dispenseStatus")
-      .sort({ createdAt: -1 })
-      .lean();
+    const hospitalObjId = mongoose.Types.ObjectId.isValid(hospitalId)
+      ? mongoose.Types.ObjectId.createFromHexString(hospitalId.toString())
+      : hospitalId;
+
+    const [prescriptions, statusCountsAgg] = await Promise.all([
+      Prescription.find(filter)
+        .populate("patient_id", "profile email")
+        .populate("doctorId", "profile email")
+        .populate("invoiceId", "totalAmount status paymentMethod billingType dispenseStatus")
+        .sort({ createdAt: -1 })
+        .lean(),
+      Prescription.aggregate([
+        { $match: { hospitalId: hospitalObjId } },
+        { $group: { _id: "$dispenseStatus", count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const countsByStatus = {};
+    for (const row of statusCountsAgg) {
+      if (row?._id) countsByStatus[row._id] = row.count;
+    }
 
     // Sắp xếp ưu tiên: CRITICAL và Cấp cứu lên đầu hàng đợi
     prescriptions.sort((a, b) => {
@@ -749,7 +783,7 @@ export const getPharmacyQueue = async (req, res) => {
       return new Date(b.createdAt) - new Date(a.createdAt);
     });
 
-    return successResponse(res, { prescriptions, total: prescriptions.length }, "Lấy hàng đợi quầy Dược thành công.");
+    return successResponse(res, { prescriptions, total: prescriptions.length, countsByStatus }, "Lấy hàng đợi quầy Dược thành công.");
   } catch (error) {
     console.error("Lỗi getPharmacyQueue:", error);
     return errorResponse(res, "Lỗi hệ thống khi lấy hàng đợi Dược.", inputErrorStatus(res, error));
@@ -776,6 +810,12 @@ export const verifyPrescription = async (req, res) => {
 
     if (prescription.dispenseStatus === "DISPENSED") {
       return errorResponse(res, "Đơn thuốc đã được phát, không thể thẩm định lại.", 400);
+    }
+    if (prescription.dispenseStatus === "CANCELLED") {
+      return errorResponse(res, "Đơn thuốc đã bị hủy, không thể thẩm định.", 400);
+    }
+    if (prescription.dispenseStatus === "REJECTED_BY_PHARMACY") {
+      return errorResponse(res, "Đơn thuốc đã bị Dược sĩ từ chối, không thể thẩm định lại.", 400);
     }
 
     const prevStatus = prescription.dispenseStatus;
@@ -921,39 +961,70 @@ const dispensePrescriptionLocked = async (req, res) => {
       return errorResponse(res, "Đơn thuốc này đã được phát hoàn tất trước đó.", 400);
     }
 
+    if (prescription.dispenseStatus === "CANCELLED") {
+      return errorResponse(res, "Đơn thuốc đã bị hủy, không thể xuất phát.", 400);
+    }
+
     if (prescription.dispenseStatus === "REJECTED_BY_PHARMACY") {
       return errorResponse(res, "Đơn thuốc đã bị Dược sĩ từ chối, không thể xuất phát.", 400);
     }
 
-    // 1. Kiểm tra hạn sử dụng của thuốc trước khi giao (Chống phát thuốc quá hạn)
-    for (const item of (prescription.drugs || [])) {
-      const escapedDrugName = (item.name || "").replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const drugDoc = await Drug.findOne({
+    // Tra cứu hóa đơn gắn với đơn thuốc trước để nhận diện đơn đã thanh toán & trừ kho
+    let linkedInvoice = null;
+    if (prescription.invoiceId) {
+      linkedInvoice = await Invoice.findById(prescription.invoiceId);
+    } else if (prescription.visitId) {
+      // Đơn chưa gắn hóa đơn: chỉ nhận hóa đơn thuốc của đúng lượt khám, không lấy hóa đơn cũ bất kỳ của bệnh nhân
+      linkedInvoice = await Invoice.findOne({
         hospitalId: prescription.hospitalId,
-        name: new RegExp(`^${escapedDrugName}$`, "i")
-      });
-      if (!drugDoc) continue;
-      const itemBatches = Array.isArray(drugDoc.batches) ? drugDoc.batches : [];
-      if (itemBatches.length > 0) {
-        // Thuốc đã theo lô: FEFO tự loại lô hết hạn khỏi mọi phép xuất; chỉ chặn
-        // khi TOÀN BỘ tồn kho usable đã hết hạn (dead stock chờ tiêu hủy).
-        const usableQty = itemBatches.reduce((s, b) => {
-          const q = Number(b.quantity) || 0;
-          return s + (!b.expiryDate || new Date(b.expiryDate) >= now ? q : 0);
-        }, 0);
-        if (usableQty === 0) {
+        patientId: prescription.patient_id,
+        visitId: prescription.visitId,
+        "items.type": "drug"
+      }).sort({ createdAt: -1 });
+    }
+    const invoiceAlreadyDeducted = linkedInvoice?.stockDeductionStatus === "DEDUCTED";
+
+    // 1. Kiểm tra hạn sử dụng của thuốc trước khi giao (Chống phát thuốc quá hạn)
+    // Nếu hóa đơn đã trừ kho khi thu tiền (DEDUCTED) thì lô tồn về 0 không phải do hết hạn — bỏ qua chặn nhầm.
+    if (!invoiceAlreadyDeducted && Array.isArray(prescription.drugs) && prescription.drugs.length > 0) {
+      const rawNames = [...new Set(prescription.drugs.map((i) => String(i.name || "").trim()).filter(Boolean))];
+      const nameRegexes = rawNames.map((n) => new RegExp(`^${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, "i"));
+      const drugDocs = nameRegexes.length > 0
+        ? await Drug.find({
+            hospitalId: prescription.hospitalId,
+            name: { $in: nameRegexes },
+          }).select("name batches expiryDate").lean()
+        : [];
+      const drugByLower = new Map(drugDocs.map((d) => [String(d.name || "").trim().toLowerCase(), d]));
+
+      for (const item of prescription.drugs) {
+        const drugDoc = drugByLower.get(String(item.name || "").trim().toLowerCase());
+        if (!drugDoc) continue;
+        const itemBatches = Array.isArray(drugDoc.batches) ? drugDoc.batches : [];
+        if (itemBatches.length > 0) {
+          // Chỉ chặn khi KHÔNG còn tồn usable nhưng VẪN còn tồn nằm trong lô hết hạn (dead stock chờ tiêu hủy).
+          const usableQty = itemBatches.reduce((s, b) => {
+            const q = Number(b.quantity) || 0;
+            return s + (!b.expiryDate || new Date(b.expiryDate) >= now ? q : 0);
+          }, 0);
+          const expiredQty = itemBatches.reduce((s, b) => {
+            const q = Number(b.quantity) || 0;
+            return s + (b.expiryDate && new Date(b.expiryDate) < now ? q : 0);
+          }, 0);
+          if (usableQty === 0 && expiredQty > 0) {
+            return errorResponse(
+              res,
+              `[CẢNH BÁO AN TOÀN DƯỢC] Thuốc '${item.name}' đã hết hạn sử dụng toàn bộ các lô còn tồn kho. Tuyệt đối cấm cấp phát cho người bệnh — đề nghị lập thủ tục tiêu hủy theo quy chế GPP!`,
+              400
+            );
+          }
+        } else if (drugDoc.expiryDate && new Date(drugDoc.expiryDate) < now) {
           return errorResponse(
             res,
-            `[CẢNH BÁO AN TOÀN DƯỢC] Thuốc '${item.name}' đã hết hạn sử dụng toàn bộ các lô còn tồn kho. Tuyệt đối cấm cấp phát cho người bệnh — đề nghị lập thủ tục tiêu hủy theo quy chế GPP!`,
+            `[CẢNH BÁO AN TOÀN DƯỢC] Thuốc '${item.name}' đã hết hạn sử dụng (Hạn dùng: ${new Date(drugDoc.expiryDate).toLocaleDateString("vi-VN")}). Tuyệt đối cấm cấp phát cho người bệnh!`,
             400
           );
         }
-      } else if (drugDoc.expiryDate && new Date(drugDoc.expiryDate) < now) {
-        return errorResponse(
-          res, 
-          `[CẢNH BÁO AN TOÀN DƯỢC] Thuốc '${item.name}' đã hết hạn sử dụng (Hạn dùng: ${new Date(drugDoc.expiryDate).toLocaleDateString("vi-VN")}). Tuyệt đối cấm cấp phát cho người bệnh!`, 
-          400
-        );
       }
     }
 
@@ -978,30 +1049,29 @@ const dispensePrescriptionLocked = async (req, res) => {
       }
     }
 
-    // 3. Kiểm tra trạng thái thanh toán viện phí (Payment check)
-    let linkedInvoice = null;
-    if (prescription.invoiceId) {
-      linkedInvoice = await Invoice.findById(prescription.invoiceId);
-    } else if (prescription.visitId) {
-      // Đơn chưa gắn hóa đơn: chỉ nhận hóa đơn thuốc của đúng lượt khám, không lấy hóa đơn cũ bất kỳ của bệnh nhân
-      linkedInvoice = await Invoice.findOne({
-        hospitalId: prescription.hospitalId,
-        patientId: prescription.patient_id,
-        visitId: prescription.visitId,
-        "items.type": "drug"
-      }).sort({ createdAt: -1 });
+    // 3. Kiểm tra trạng thái thanh toán viện phí (linkedInvoice đã được tra cứu ở bước đầu)
+    const isAcuteEmergency = prescription.clinicalSafety?.overrideCategory === "ACUTE_EMERGENCY";
+
+    // Bảo lãnh nợ hợp lệ của lượt khám (chưa hết hạn & đủ hạn mức)
+    let isVisitDebtApproved = false;
+    if (prescription.visitId && linkedInvoice && !["đã thanh toán", "đang xử lý"].includes(linkedInvoice.status)) {
+      const visitDoc = await Visit.findById(prescription.visitId).select("debtApproval").lean();
+      const debt = visitDoc?.debtApproval;
+      const owed = Math.max(0, Math.round(linkedInvoice.patientPayAmount ?? ((linkedInvoice.totalAmount || 0) - (linkedInvoice.bhytInfo?.bhytAmount || 0))));
+      const paidAmt = linkedInvoice.status === "thanh toán một phần" ? Math.round(Number(linkedInvoice.paidAmount) || 0) : 0;
+      const remaining = Math.max(0, owed - paidAmt);
+      if (debt?.isApproved === true && debt.expiresAt && new Date(debt.expiresAt) > now && remaining <= Number(debt.maxAmount || 0)) {
+        isVisitDebtApproved = true;
+      }
     }
 
-    const isAcuteEmergency = prescription.clinicalSafety?.overrideCategory === "ACUTE_EMERGENCY";
-    const isEmergencyDebt = linkedInvoice && (linkedInvoice.billingType === "emergency_debt" || linkedInvoice.paymentMethod === "ghi nợ cấp cứu");
-
     // Miễn viện phí / BHYT 100% / Thử nghiệm lâm sàng / Tài trợ từ thiện có nguồn gốc xác thực
-    const isVerifiedCharity = 
+    const isVerifiedCharity =
       linkedInvoice?.billingType === "charity" &&
       linkedInvoice?.charityApproval?.isApproved === true &&
       Boolean(linkedInvoice?.charityApproval?.programCode || linkedInvoice?.charityApproval?.approvedBy);
 
-    const isVerifiedTrial = 
+    const isVerifiedTrial =
       ["clinical_trial", "sponsored"].includes(linkedInvoice?.billingType) &&
       Boolean(linkedInvoice?.clinicalTrialProtocol?.protocolId) &&
       Boolean(linkedInvoice?.clinicalTrialProtocol?.sponsorContractId || linkedInvoice?.clinicalTrialProtocol?.sponsorName);
@@ -1019,89 +1089,166 @@ const dispensePrescriptionLocked = async (req, res) => {
     const isZeroCopay = isVerifiedCharity || isVerifiedTrial || isVerifiedBHYT100;
 
     // Nguyên tắc cấp cứu y khoa (Luật Khám bệnh, chữa bệnh): Cấp cứu đe dọa tính mạng không được trì hoãn vì viện phí
-    const isInvoiceSettled = 
-      linkedInvoice && 
-      (linkedInvoice.status === "đã thanh toán" || isZeroCopay || isEmergencyDebt);
+    const isInvoiceSettled =
+      linkedInvoice &&
+      (["đã thanh toán", "đang xử lý"].includes(linkedInvoice.status) || isZeroCopay || isVisitDebtApproved);
 
     // Nếu không phải ca cấp cứu và hóa đơn chưa thanh toán -> Chặn phát thuốc tại quầy
     if (!isInvoiceSettled && !isAcuteEmergency) {
       return errorResponse(
-        res, 
-        `Hóa đơn viện phí chưa được thanh toán hoàn tất (Trạng thái: ${linkedInvoice ? linkedInvoice.status : 'Chưa có hóa đơn'}). Bệnh nhân phải hoàn tất viện phí trước khi quầy Dược giao thuốc.`, 
+        res,
+        `Hóa đơn viện phí chưa được thanh toán hoàn tất (Trạng thái: ${linkedInvoice ? linkedInvoice.status : 'Chưa có hóa đơn'}). Bệnh nhân phải hoàn tất viện phí trước khi quầy Dược giao thuốc.`,
         400
       );
     }
 
     // Nếu là ca cấp cứu: Ưu tiên xuất thuốc cứu người trước theo nguyên tắc cấp cứu y khoa.
-    // Đồng thời TRỪ KHO VẬT LÝ TỪNG DÒNG THUỐC CỦA ĐƠN THUỐC NÀY để sổ sách phản ánh đúng thực tế quầy:
-    if (isAcuteEmergency) {
+    // Chỉ trừ PHẦN CHÊNH LỆCH chưa xuất (dispensedQuantity < quantity) để không bao giờ trừ kho 2 lần khi phát từng phần.
+    const requestedQtyForDrug = (drugName) => {
+      if (!Array.isArray(dispensedItems) || dispensedItems.length === 0) return null;
+      const lower = String(drugName || "").toLowerCase();
+      const found = dispensedItems.find((entry) => {
+        if (typeof entry === "string") return entry.toLowerCase() === lower;
+        const n = String(entry?.name || entry?.drugName || "").toLowerCase();
+        return n && n === lower;
+      });
+      if (!found) return 0;
+      if (typeof found === "object" && found.quantity !== undefined && found.quantity !== null) {
+        return Math.max(0, Number(found.quantity) || 0);
+      }
+      return null;
+    };
+
+    if ((isAcuteEmergency || isInvoiceSettled) && linkedInvoice?.stockDeductionStatus !== "DEDUCTED") {
+      // Thu thập các thuốc cần xuất; với đơn không phải cấp cứu, kiểm tra đủ tồn kho trước khi trừ bất kỳ thuốc nào
+      const toDeductPlan = [];
       for (const pDrug of (prescription.drugs || [])) {
-        const qty = pDrug.quantity || 1;
+        const totalQty = Number(pDrug.quantity) || 1;
+        const matchingInvoiceItems = Array.isArray(linkedInvoice?.items)
+          ? linkedInvoice.items.filter((it) =>
+              it.type === "drug" &&
+              pDrug.name &&
+              (it.drugName || it.description || "").toLowerCase().includes(pDrug.name.toLowerCase())
+            )
+          : [];
+        const invItemDispensed = matchingInvoiceItems.reduce((mx, it) => {
+          const dQty = it.dispenseStatus === "DISPENSED"
+            ? Math.max(Number(it.quantity) || totalQty, Number(it.dispensedQuantity) || 0)
+            : (Number(it.dispensedQuantity) || 0);
+          return Math.max(mx, dQty);
+        }, 0);
+        const alreadyDispensed = Math.max(Number(pDrug.dispensedQuantity) || 0, invItemDispensed);
+        const remainingQty = Math.max(0, totalQty - alreadyDispensed);
+        if (remainingQty <= 0) continue;
+
+        const reqQty = requestedQtyForDrug(pDrug.name);
+        const qty = reqQty === null ? remainingQty : Math.min(remainingQty, reqQty);
+        if (qty <= 0) continue;
+
         const escapedDrugName = (pDrug.name || "").replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        
         const drugDoc = await Drug.findOne({
           hospitalId: prescription.hospitalId,
           name: new RegExp(`^${escapedDrugName}$`, "i")
         });
 
+        if (!isAcuteEmergency && drugDoc) {
+          const itemBatches = Array.isArray(drugDoc.batches) ? drugDoc.batches : [];
+          const availableQty = itemBatches.length > 0
+            ? itemBatches.reduce((s, b) => {
+                const q = Number(b.quantity) || 0;
+                return s + (!b.expiryDate || new Date(b.expiryDate) >= now ? q : 0);
+              }, 0)
+            : Number(drugDoc.stock?.quantity) || 0;
+          if (availableQty < qty) {
+            return errorResponse(
+              res,
+              `Thuốc '${pDrug.name}' không đủ tồn kho khả dụng (Cần: ${qty}, Hiện còn: ${availableQty}).`,
+              400
+            );
+          }
+        }
+        toDeductPlan.push({ pDrug, totalQty, matchingInvoiceItems, alreadyDispensed, qty, drugDoc });
+      }
+
+      for (const entry of toDeductPlan) {
+        const { pDrug, totalQty, matchingInvoiceItems, alreadyDispensed, qty, drugDoc } = entry;
+        let actualDeducted = qty;
         if (drugDoc) {
           // Xuất kho THEO LÔ FEFO (lô hết hạn sớm trước, bỏ qua lô hết hạn).
-          // Thiếu kho cấp cứu: không chặn cứu người — xuất hết số usable đang có
-          // và bắn cảnh báo khẩn yêu cầu kiểm kê nhập bù (Emergency Variance).
+          // Cấp cứu cho phép allowShortage để cứu người; đơn thường phải đủ tồn kho.
           const resDeduct = await deductDrugStockFEFO({
             drugId: drugDoc._id,
             qty,
             performedBy: req.user.id,
-            reason: `[Cấp cứu khẩn cấp - Luật KCB] Xuất thuốc cấp cứu đơn ${prescription._id}`,
+            reason: isAcuteEmergency
+              ? `[Cấp cứu khẩn cấp - Luật KCB] Xuất thuốc cấp cứu đơn ${prescription._id}`
+              : `Xuất kho quầy Dược theo đơn ${prescription._id}`,
             invoiceId: linkedInvoice?._id || null,
-            allowShortage: true,
+            allowShortage: isAcuteEmergency,
             now,
           });
 
           if (!resDeduct.ok) {
-            console.error(`⚠️ [EMERGENCY_DISPENSE_VARIANCE] Không trừ được kho cho thuốc '${pDrug.name}': ${resDeduct.error}`);
-          } else if (resDeduct.shortage > 0) {
-            console.error(`🚨 [CẤP CỨU THIẾU KHO SỔ SÁCH] Thuốc '${pDrug.name}' cần ${qty} nhưng chỉ xuất được ${resDeduct.dispensed}${resDeduct.expiredQty ? ` (${resDeduct.expiredQty} đơn vị kẹt trong lô hết hạn)` : ""}.`);
-            try {
-              const chiefs = await User.find({ hospitalId: prescription.hospitalId, role: { $in: ["hospital_admin", "admin", "pharmacist"] } });
-              for (const chief of chiefs) {
-                await createNotificationInternal({
-                  hospitalId: prescription.hospitalId,
-                  recipientId: chief._id,
-                  type: "stock_shortage",
-                  title: "🚨 Báo động lệch kho cấp cứu (Emergency Variance Alert)",
-                  message: `Thuốc cấp cứu '${pDrug.name}' (Đơn ${prescription._id}) đã được xuất phát cứu người bệnh nhưng sổ sách thiếu tồn kho (Yêu cầu: ${qty}, Thực tế xuất: ${resDeduct.dispensed}). Đề nghị Dược sĩ kiểm kê và nhập bù tồn kho gấp!`,
-                  relatedId: prescription._id
-                });
-              }
-            } catch (notifErr) {
-              console.error("[Emergency Shortage Notif Error]", notifErr.message);
+            if (!isAcuteEmergency) {
+              return errorResponse(
+                res,
+                resDeduct.error || `Không đủ tồn kho để xuất thuốc '${pDrug.name}'.`,
+                400
+              );
             }
+            actualDeducted = 0;
+            console.error(`⚠️ [EMERGENCY_DISPENSE_VARIANCE] Không trừ được kho cho thuốc '${pDrug.name}': ${resDeduct.error}`);
+          } else {
+            actualDeducted = Number(resDeduct.dispensed) || 0;
+            if (isAcuteEmergency && resDeduct.shortage > 0) {
+              console.error(`🚨 [CẤP CỨU THIẾU KHO SỔ SÁCH] Thuốc '${pDrug.name}' cần ${qty} nhưng chỉ xuất được ${resDeduct.dispensed}${resDeduct.expiredQty ? ` (${resDeduct.expiredQty} đơn vị kẹt trong lô hết hạn)` : ""}.`);
+              try {
+                const chiefs = await User.find({ hospitalId: prescription.hospitalId, role: { $in: ["hospital_admin", "admin", "pharmacist"] } });
+                for (const chief of chiefs) {
+                  await createNotificationInternal({
+                    hospitalId: prescription.hospitalId,
+                    recipientId: chief._id,
+                    type: "stock_shortage",
+                    title: "🚨 Báo động lệch kho cấp cứu (Emergency Variance Alert)",
+                    message: `Thuốc cấp cứu '${pDrug.name}' (Đơn ${prescription._id}) đã được xuất phát cứu người bệnh nhưng sổ sách thiếu tồn kho (Yêu cầu: ${qty}, Thực tế xuất: ${resDeduct.dispensed}). Đề nghị Dược sĩ kiểm kê và nhập bù tồn kho gấp!`,
+                    relatedId: prescription._id
+                  });
+                }
+              } catch (notifErr) {
+                console.error("[Emergency Shortage Notif Error]", notifErr.message);
+              }
+            }
+          }
+        }
+
+        if (actualDeducted > 0) {
+          pDrug.dispensedQuantity = Math.min(totalQty, alreadyDispensed + actualDeducted);
+          for (const it of matchingInvoiceItems) {
+            const itemMax = Number(it.quantity) || totalQty;
+            it.dispensedQuantity = Math.min(itemMax, Math.max(Number(it.dispensedQuantity) || 0, alreadyDispensed) + actualDeducted);
+            it.dispenseStatus = it.dispensedQuantity >= itemMax ? "DISPENSED" : "PARTIALLY_DISPENSED";
+            it.dispensedAt = now;
+            it.dispensedBy = req.user.id;
           }
         }
       }
 
-      // Cập nhật trạng thái dòng thuốc trên hóa đơn liên kết (để thanh toán sau không trừ lại)
+      // Chỉ đánh dấu DEDUCTED khi toàn bộ các dòng thuốc của đơn / hóa đơn đã xuất đủ số lượng
       if (linkedInvoice) {
-        let allItemsDispensed = true;
-        if (Array.isArray(linkedInvoice.items)) {
-          linkedInvoice.items.forEach(it => {
-            const matchesDrug = (prescription.drugs || []).some(pd => 
-              pd.name && (it.drugName || it.description || "").toLowerCase().includes(pd.name.toLowerCase())
-            );
-            if (matchesDrug) {
-              it.dispenseStatus = "DISPENSED";
-              it.dispensedAt = now;
-              it.dispensedBy = req.user.id;
-            } else if (it.type === "drug" && it.dispenseStatus !== "DISPENSED") {
-              allItemsDispensed = false;
-            }
-          });
-        }
-        if (allItemsDispensed) {
+        const allRxDrugsDispensed = (prescription.drugs || []).every(
+          (pd) => (Number(pd.dispensedQuantity) || 0) >= (Number(pd.quantity) || 1)
+        );
+        const allInvoiceDrugsDispensed = !Array.isArray(linkedInvoice.items) || linkedInvoice.items
+          .filter((it) => it.type === "drug")
+          .every((it) => it.dispenseStatus === "DISPENSED" || (Number(it.dispensedQuantity) || 0) >= (Number(it.quantity) || 1));
+        if (allRxDrugsDispensed && allInvoiceDrugsDispensed) {
           linkedInvoice.stockDeductionStatus = "DEDUCTED";
         }
-        linkedInvoice.paymentNotes = (linkedInvoice.paymentNotes || "") + " | [Cấp cứu khẩn cấp - Luật KCB] Đã trừ kho cấp cứu tại quầy; chờ quyết toán viện phí.";
+        if (isAcuteEmergency) {
+          linkedInvoice.paymentNotes = (linkedInvoice.paymentNotes || "") + " | [Cấp cứu khẩn cấp - Luật KCB] Đã trừ kho cấp cứu tại quầy; chờ quyết toán viện phí.";
+        } else {
+          linkedInvoice.paymentNotes = (linkedInvoice.paymentNotes || "") + " | [Quầy Dược] Đã xuất kho FEFO khi phát thuốc.";
+        }
         await linkedInvoice.save();
       }
     }
@@ -1109,6 +1256,14 @@ const dispensePrescriptionLocked = async (req, res) => {
     // 4. Cập nhật trạng thái DISPENSED hoặc PARTIALLY_DISPENSED
     const prevStatus = prescription.dispenseStatus;
     const targetStatus = partiallyDispensed ? "PARTIALLY_DISPENSED" : "DISPENSED";
+    if (!partiallyDispensed) {
+      // Phát đủ đơn: đảm bảo đánh dấu các dòng thuốc đã xuất đủ nếu đã tất toán qua hóa đơn
+      (prescription.drugs || []).forEach((pd) => {
+        if ((Number(pd.dispensedQuantity) || 0) < (Number(pd.quantity) || 1) && isInvoiceSettled) {
+          pd.dispensedQuantity = Number(pd.quantity) || 1;
+        }
+      });
+    }
     prescription.dispenseStatus = targetStatus;
     prescription.dispensedAt = now;
     prescription.dispensedBy = req.user.id;
@@ -1118,26 +1273,33 @@ const dispensePrescriptionLocked = async (req, res) => {
       toStatus: targetStatus,
       performedBy: req.user.id,
       performerName: req.user?.profile?.name || req.user?.email || "Dược sĩ quầy",
-      reason: prescription.postHocReviewRequired 
-        ? "[Cấp cứu] Phát thuốc trước khẩn cấp, đưa vào hàng đợi hậu kiểm Dược 24h" 
+      reason: prescription.postHocReviewRequired
+        ? "[Cấp cứu] Phát thuốc trước khẩn cấp, đưa vào hàng đợi hậu kiểm Dược 24h"
         : (partiallyDispensed ? "Phát thuốc từng phần (do thiếu số lượng hoặc người bệnh hoãn một số thuốc)" : "Đã kiểm tra đối chiếu và giao thuốc vật lý cho người bệnh"),
       timestamp: now
     });
 
     await prescription.save();
 
-    // 5. Đồng bộ hóa sang hóa đơn nếu có (theo từng dòng thuốc khớp với đơn)
+    // 5. Đồng bộ hóa sang hóa đơn nếu có (không hạ trạng thái dòng thuốc đã DISPENSED xuống PARTIALLY_DISPENSED)
     if (linkedInvoice) {
       linkedInvoice.dispensedAt = now;
       linkedInvoice.dispensedBy = req.user.id;
       if (Array.isArray(linkedInvoice.items)) {
         linkedInvoice.items.forEach(it => {
           if (it.type === "drug") {
-            const matchesDrug = (prescription.drugs || []).some(pd => 
+            const matchedDrug = (prescription.drugs || []).find(pd =>
               pd.name && (it.drugName || it.description || "").toLowerCase().includes(pd.name.toLowerCase())
             );
-            if (matchesDrug) {
-              it.dispenseStatus = targetStatus;
+            if (matchedDrug) {
+              const itemTotal = Number(it.quantity) || Number(matchedDrug.quantity) || 1;
+              const itemDispensed = Math.max(Number(it.dispensedQuantity) || 0, Number(matchedDrug.dispensedQuantity) || 0);
+              if (itemDispensed >= itemTotal || it.dispenseStatus === "DISPENSED" || !partiallyDispensed) {
+                it.dispenseStatus = "DISPENSED";
+                if (itemDispensed >= itemTotal) it.dispensedQuantity = itemTotal;
+              } else {
+                it.dispenseStatus = targetStatus;
+              }
               it.dispensedAt = now;
               it.dispensedBy = req.user.id;
             }
@@ -1257,11 +1419,11 @@ export const getDoctorOverrideStats = async (req, res) => {
     if (!hospitalId) return errorResponse(res, "Không xác định được bệnh viện.", 400);
 
     const stats = await Prescription.aggregate([
-      { 
-        $match: { 
+      {
+        $match: {
           hospitalId: { $eq: mongoose.Types.ObjectId.createFromHexString(hospitalId.toString()) },
           "clinicalSafety.isOverridden": true
-        } 
+        }
       },
       {
         $group: {
@@ -1279,6 +1441,22 @@ export const getDoctorOverrideStats = async (req, res) => {
           alternativeUnavailableCount: {
             $sum: { $cond: [{ $eq: ["$clinicalSafety.overrideCategory", "ALTERNATIVE_UNAVAILABLE"] }, 1, 0] }
           },
+          specialistConsultedCount: {
+            $sum: { $cond: [{ $eq: ["$clinicalSafety.overrideCategory", "SPECIALIST_CONSULTED"] }, 1, 0] }
+          },
+          closeMonitoringPlannedCount: {
+            $sum: { $cond: [{ $eq: ["$clinicalSafety.overrideCategory", "CLOSE_MONITORING_PLANNED"] }, 1, 0] }
+          },
+          patientInformedConsentCount: {
+            $sum: { $cond: [{ $eq: ["$clinicalSafety.overrideCategory", "PATIENT_INFORMED_CONSENT"] }, 1, 0] }
+          },
+          clinicalDiscretionCount: {
+            $sum: { $cond: [{ $eq: ["$clinicalSafety.overrideCategory", "CLINICAL_DISCRETION"] }, 1, 0] }
+          },
+          otherCount: {
+            $sum: { $cond: [{ $eq: ["$clinicalSafety.overrideCategory", "OTHER"] }, 1, 0] }
+          },
+          rawCategories: { $push: "$clinicalSafety.overrideCategory" },
           pendingPostHocCount: {
             $sum: { $cond: [{ $eq: ["$postHocReviewRequired", true] }, 1, 0] }
           }
@@ -1309,6 +1487,12 @@ export const getDoctorOverrideStats = async (req, res) => {
           benefitExceedsRiskCount: 1,
           toleratedPreviouslyCount: 1,
           alternativeUnavailableCount: 1,
+          specialistConsultedCount: 1,
+          closeMonitoringPlannedCount: 1,
+          patientInformedConsentCount: 1,
+          clinicalDiscretionCount: 1,
+          otherCount: 1,
+          rawCategories: 1,
           pendingPostHocCount: 1,
           alertFlag: {
             $cond: [
@@ -1327,9 +1511,18 @@ export const getDoctorOverrideStats = async (req, res) => {
       { $sort: { acuteEmergencyCount: -1, totalOverrides: -1 } }
     ]);
 
-    return successResponse(res, { stats, totalDoctors: stats.length }, "Lấy thống kê ghi đè lâm sàng theo bác sĩ thành công.");
+    const enrichedStats = stats.map(({ rawCategories, ...rest }) => {
+      const categoryBreakdown = {};
+      for (const cat of (rawCategories || [])) {
+        const key = String(cat || "OTHER").trim() || "OTHER";
+        categoryBreakdown[key] = (categoryBreakdown[key] || 0) + 1;
+      }
+      return { ...rest, categoryBreakdown };
+    });
+
+    return successResponse(res, { stats: enrichedStats, totalDoctors: enrichedStats.length }, "Lấy thống kê ghi đè lâm sàng theo bác sĩ thành công.");
   } catch (error) {
     console.error("Lỗi getDoctorOverrideStats:", error);
     return errorResponse(res, "Lỗi hệ thống khi lấy thống kê ghi đè.", inputErrorStatus(res, error));
   }
-};
+};

@@ -7,7 +7,7 @@ import {
   getSystemMetrics,
 } from "../controllers/support.controller.js";
 import { protect, checkRole } from "../middlewares/auth.middleware.js";
-import { requireSystemAdmin, requireHospitalAdmin } from "../middlewares/role.middleware.js";
+import { requireSystemAdmin } from "../middlewares/role.middleware.js";
 
 const router = Router();
 
@@ -24,7 +24,7 @@ router.get("/tickets/all", requireSystemAdmin, getAllTickets);
 router.put("/tickets/:id/status", requireSystemAdmin, updateTicketStatus);
 
 // ─── System Metrics ───────────────────────────────────────────────────────────
-// Metrics hệ thống cho màn hình SystemAdmin (staff hoặc admin)
-router.get("/system-metrics", checkRole(["admin", "system_admin", "hospital_admin"]), getSystemMetrics);
+// Metrics hệ thống (chỉ kỹ thuật CNTT — tuân thủ Separation of Duties)
+router.get("/system-metrics", requireSystemAdmin, getSystemMetrics);
 
 export default router;

@@ -29,5 +29,7 @@ const emrVersionSchema = new Schema(
   }
 );
 
+emrVersionSchema.index({ medicalRecordId: 1, version: -1 });
+
 export const EMRVersion = model("EMRVersion", emrVersionSchema);
 export default EMRVersion;

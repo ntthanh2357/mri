@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 /**
  * Assignment — Phân công bác sĩ đọc phim / điều trị (Module D.1, D.2)
@@ -7,11 +7,11 @@ import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
  */
 const assignmentSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
-    visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
+    visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true },
     imagingResultId: { type: Schema.Types.ObjectId, ref: 'ImagingResult', default: null },
     // Bác sĩ được phân công
-    doctorId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    doctorId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     // Loại phân công (D.1 đọc phim / D.2 điều trị)
     type: {
       type: String,
@@ -47,9 +47,9 @@ const assignmentSchema = new Schema(
   { timestamps: true }
 );
 
-assignmentSchema.index({ hospitalId: 1, doctorId: 1, status: 1 });
+assignmentSchema.index({ doctorId: 1, status: 1 });
 assignmentSchema.index({ visitId: 1, type: 1 });
-assignmentSchema.plugin(tenancyPlugin);
+assignmentSchema.plugin(patientIsolationPlugin);
 
 export const Assignment = model("Assignment", assignmentSchema);
 export default Assignment;

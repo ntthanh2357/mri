@@ -8,6 +8,7 @@ import { successResponse, errorResponse } from "../../utils/response.util.js";
 import { createNotificationInternal } from "../../controllers/notification.controller.js";
 import { enqueueAiPipelineJob } from "./aiPipeline.controller.js";
 import { computeEffectiveSliceOverlay } from "./multiSliceAi.util.js";
+import { resolvePatientAccessScope, canPatientAccessImaging } from "../../utils/patientScope.util.js";
 
 // ─── DICOM Series Type Classification (B.2) ───────────────────────────────────
 const SERIES_TYPE_MAP = {
@@ -67,27 +68,48 @@ export const MRI_BRAIN_TUMOR_PROTOCOLS = {
   }
 };
 
+const NEGATED_CONTRAST_RE = /(?:^|[\s_\-/])(?:non|no|without|pre|khong)[\s_\-]*(?:contrast|ce|gad|thuoc)/i;
+
 /**
  * Phân loại series theo DICOM metadata (B.2)
  * Ưu tiên: SeriesDescription tag > tên thư mục (gợi ý dự phòng)
  */
 function classifySeriesType(seriesDescription = "", folderName = "") {
   const desc = (seriesDescription || folderName || "").toLowerCase().trim();
+  const isNegatedContrast = NEGATED_CONTRAST_RE.test(desc);
   for (const [keyword, type] of Object.entries(SERIES_TYPE_MAP)) {
+    if (type === 'T1C+' && isNegatedContrast) continue;
     if (desc.includes(keyword)) return type;
   }
   return 'OTHER';
 }
 
+// ─── DICOM PS3.5 §9 UID Validation ────────────────────────────────────────────
+// Chuẩn DICOM UID: chỉ gồm chữ số 0-9 và dấu chấm, không có số 0 đứng đầu thừa ở mỗi thành phần, tối đa 64 ký tự.
+const DICOM_UID_REGEX = /^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*$/;
+const MAX_DICOM_UID_LENGTH = 64;
+const MAX_SERIES_SLICE_COUNT = 100000;
+
+export function isValidDicomUid(uid) {
+  if (typeof uid !== "string") return false;
+  const trimmed = uid.trim();
+  if (!trimmed || trimmed.length > MAX_DICOM_UID_LENGTH) return false;
+  return DICOM_UID_REGEX.test(trimmed);
+}
+
 // ─── B.5 — Validate DICOM trước khi xử lý ────────────────────────────────────
-function validateDicomSeries(seriesList = []) {
+function validateDicomSeries(seriesList = [], imagingType = "MRI") {
   const errors = [];
   const warnings = [];
   const seriesTypes = seriesList.map(s => s.seriesType);
+  const normalizedType = String(imagingType || "MRI").trim().toUpperCase();
+  const isCT = normalizedType === "CT";
 
-  // Kiểm tra có ít nhất T2 FLAIR
-  if (!seriesTypes.includes('T2_FLAIR')) {
-    errors.push("Thiếu chuỗi T2 FLAIR — đây là chuỗi bắt buộc để phân tích u não.");
+  if (!Array.isArray(seriesList) || seriesList.length === 0) {
+    errors.push("Study DICOM không có chuỗi ảnh (Series) nào.");
+  } else if (!isCT && !seriesTypes.includes('T2_FLAIR')) {
+    // Chỉ bắt buộc chuỗi T2 FLAIR đối với MRI sọ não (không áp dụng cho CT)
+    errors.push("Thiếu chuỗi T2 FLAIR — đây là chuỗi bắt buộc để phân tích u não trên MRI.");
   }
 
   // Kiểm tra slice count
@@ -105,7 +127,7 @@ function validateDicomSeries(seriesList = []) {
 // @access Private (Technician, Admin)
 export const createDicomStudy = async (req, res) => {
   try {
-    if (!["technician", "doctor", "admin", "hospital_admin"].includes(req.user.role)) {
+    if (!["technician", "doctor", "radiologist", "department_head", "admin", "system_admin", "hospital_admin"].includes(req.user.role)) {
       return errorResponse(res, "Chỉ kỹ thuật viên mới có thể tạo bản ghi DICOM Study.", 403);
     }
 
@@ -124,17 +146,90 @@ export const createDicomStudy = async (req, res) => {
 
     if (!visitId) return errorResponse(res, "Thiếu ID lượt khám.", 400);
 
+    // Chuẩn hóa và kiểm tra định dạng StudyInstanceUID (DICOM PS3.5 §9)
+    let normalizedStudyUID = "";
+    if (studyUID !== undefined && studyUID !== null && studyUID !== "") {
+      if (typeof studyUID !== "string" || !isValidDicomUid(studyUID)) {
+        return errorResponse(
+          res,
+          "StudyInstanceUID không hợp lệ theo chuẩn DICOM PS3.5 §9 (chỉ gồm chữ số và dấu chấm, tối đa 64 ký tự).",
+          400
+        );
+      }
+      normalizedStudyUID = studyUID.trim();
+    }
+
+    if (!Array.isArray(seriesList)) {
+      return errorResponse(res, "Danh sách chuỗi xung (seriesList) phải là mảng.", 400);
+    }
+
+    // Kiểm tra từng series: SeriesInstanceUID (nếu có) và sliceCount không âm
+    const sanitizedSeriesInput = [];
+    for (let idx = 0; idx < seriesList.length; idx++) {
+      const s = seriesList[idx];
+      if (!s || typeof s !== "object" || Array.isArray(s)) {
+        return errorResponse(res, `Chuỗi xung ở vị trí ${idx + 1} không hợp lệ.`, 400);
+      }
+
+      let normalizedSeriesUID = "";
+      if (s.seriesUID !== undefined && s.seriesUID !== null && s.seriesUID !== "") {
+        if (typeof s.seriesUID !== "string" || !isValidDicomUid(s.seriesUID)) {
+          return errorResponse(
+            res,
+            `SeriesInstanceUID ở chuỗi thứ ${idx + 1} không hợp lệ theo chuẩn DICOM PS3.5 §9.`,
+            400
+          );
+        }
+        normalizedSeriesUID = s.seriesUID.trim();
+      }
+
+      let parsedSliceCount = 0;
+      if (s.sliceCount !== undefined && s.sliceCount !== null && s.sliceCount !== "") {
+        const num = Number(s.sliceCount);
+        if (!Number.isInteger(num) || num < 0 || num > MAX_SERIES_SLICE_COUNT) {
+          return errorResponse(
+            res,
+            `Số lát cắt (sliceCount) ở chuỗi thứ ${idx + 1} phải là số nguyên không âm (0–${MAX_SERIES_SLICE_COUNT}).`,
+            400
+          );
+        }
+        parsedSliceCount = num;
+      }
+
+      sanitizedSeriesInput.push({
+        ...s,
+        seriesUID: normalizedSeriesUID,
+        sliceCount: parsedSliceCount,
+      });
+    }
+
     const visit = await Visit.findOne({ _id: visitId, hospitalId });
     if (!visit) return errorResponse(res, "Không tìm thấy lượt khám.", 404);
 
+    // Chống trùng StudyInstanceUID trong cùng bệnh viện (chuẩn PACS: 409 Conflict)
+    if (normalizedStudyUID) {
+      const existingStudy = await DicomStudy.findOne({
+        hospitalId,
+        studyUID: normalizedStudyUID,
+      }).lean();
+      if (existingStudy) {
+        return errorResponse(
+          res,
+          `DICOM Study với StudyInstanceUID '${normalizedStudyUID}' đã tồn tại trong hệ thống.`,
+          409
+        );
+      }
+    }
+
     // B.2 — Phân loại và validate series
-    const classifiedSeries = seriesList.map(s => ({
+    const classifiedSeries = sanitizedSeriesInput.map(s => ({
       ...s,
       seriesType: classifySeriesType(s.seriesDescription, s.folderName)
     }));
 
-    // B.5 — Validate
-    const validation = validateDicomSeries(classifiedSeries);
+    // B.5 — Validate (phân biệt theo modality MRI / CT)
+    const effectiveImagingType = String(imagingType || "MRI").trim().toUpperCase() === "CT" ? "CT" : "MRI";
+    const validation = validateDicomSeries(classifiedSeries, effectiveImagingType);
 
     // Tạo DicomStudy
     const study = new DicomStudy({
@@ -142,17 +237,29 @@ export const createDicomStudy = async (req, res) => {
       patientId: visit.patientId,
       visitId,
       studyDate: studyDate ? new Date(studyDate) : new Date(),
-      studyUID: studyUID || "",
+      studyUID: normalizedStudyUID,
       accessionNumber: accessionNumber || "",
       imagingType: imagingType || "MRI",
       description: description || "",
       seriesCount: classifiedSeries.length,
+      totalSlices: classifiedSeries.reduce((sum, s) => sum + (s.sliceCount || 0), 0),
       uploadedBy: req.user.id,
       uploadedAt: new Date(),
       status: validation.isValid ? 'upload_complete' : 'error',
       validationErrors: [...validation.errors, ...validation.warnings],
     });
-    await study.save();
+    try {
+      await study.save();
+    } catch (saveErr) {
+      if (saveErr?.code === 11000) {
+        return errorResponse(
+          res,
+          `DICOM Study với StudyInstanceUID '${normalizedStudyUID}' đã tồn tại trong hệ thống.`,
+          409
+        );
+      }
+      throw saveErr;
+    }
 
     // Tạo DicomSeries cho từng chuỗi
     const savedSeries = [];
@@ -163,6 +270,8 @@ export const createDicomStudy = async (req, res) => {
         seriesType: s.seriesType,
         seriesUID: s.seriesUID || "",
         seriesDescription: s.seriesDescription || s.folderName || "",
+        seriesNumber: Number.isFinite(Number(s.seriesNumber)) ? Number(s.seriesNumber) : null,
+        modality: s.modality || (effectiveImagingType === "CT" ? "CT" : "MR"),
         sliceCount: s.sliceCount || 0,
         dicomFileUrls: s.dicomFileUrls || [],
         metadata: s.metadata || {},
@@ -236,11 +345,21 @@ export const createDicomStudy = async (req, res) => {
         );
         enqueueAiPipelineJob(aiJob);
       }
+      const prevVisitStatus = visit.status;
       visit.status = 'chờ kết quả AI';
       await visit.save();
+      if (visit.status !== prevVisitStatus) {
+        const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
+        await syncMriSlotWithVisit(visit, prevVisitStatus);
+      }
     } else {
+      const prevVisitStatus = visit.status;
       visit.status = 'chờ bác sĩ đọc';
       await visit.save();
+      if (visit.status !== prevVisitStatus) {
+        const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
+        await syncMriSlotWithVisit(visit, prevVisitStatus);
+      }
     }
 
     // Gửi thông báo cho bác sĩ chỉ định
@@ -279,10 +398,10 @@ export const createDicomStudy = async (req, res) => {
 // @access Private
 export const getStudyById = async (req, res) => {
   try {
-    const study = await DicomStudy.findOne({
-      _id: req.params.id,
-      hospitalId: req.user.hospitalId
-    });
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) {
+      return errorResponse(res, "ID DICOM Study không hợp lệ.", 400);
+    }
+    const study = await DicomStudy.findById(req.params.id).lean();
     if (!study) return errorResponse(res, "Không tìm thấy DICOM Study.", 404);
 
     const series = await DicomSeries.find({ studyId: study._id }).lean();
@@ -297,14 +416,26 @@ export const getStudyById = async (req, res) => {
 // @access Private
 export const getStudiesByVisit = async (req, res) => {
   try {
-    const studies = await DicomStudy.find({
-      visitId: req.params.visitId,
-      hospitalId: req.user.hospitalId
-    }).sort({ createdAt: -1 });
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.visitId))) {
+      return errorResponse(res, "ID lượt khám không hợp lệ.", 400);
+    }
+    const studies = await DicomStudy.find({ visitId: req.params.visitId })
+      .sort({ createdAt: -1 })
+      .lean();
 
-    const results = await Promise.all(studies.map(async (study) => {
-      const series = await DicomSeries.find({ studyId: study._id }).lean();
-      return { study, series };
+    const studyIds = studies.map((s) => s._id);
+    const allSeries = studyIds.length > 0
+      ? await DicomSeries.find({ studyId: { $in: studyIds } }).lean()
+      : [];
+    const seriesByStudy = new Map();
+    for (const ser of allSeries) {
+      const key = String(ser.studyId);
+      if (!seriesByStudy.has(key)) seriesByStudy.set(key, []);
+      seriesByStudy.get(key).push(ser);
+    }
+    const results = studies.map((study) => ({
+      study,
+      series: seriesByStudy.get(String(study._id)) || [],
     }));
 
     return successResponse(res, results, "Lấy DICOM Studies theo lượt khám thành công.");
@@ -318,14 +449,14 @@ export const getStudiesByVisit = async (req, res) => {
 // @access Private (Technician, Admin)
 export const validateStudy = async (req, res) => {
   try {
-    const study = await DicomStudy.findOne({
-      _id: req.params.id,
-      hospitalId: req.user.hospitalId
-    });
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) {
+      return errorResponse(res, "ID DICOM Study không hợp lệ.", 400);
+    }
+    const study = await DicomStudy.findById(req.params.id);
     if (!study) return errorResponse(res, "Không tìm thấy DICOM Study.", 404);
 
     const series = await DicomSeries.find({ studyId: study._id }).lean();
-    const validation = validateDicomSeries(series);
+    const validation = validateDicomSeries(series, study.imagingType || "MRI");
 
     study.validationErrors = [...validation.errors, ...validation.warnings];
     study.status = validation.isValid ? 'upload_complete' : 'error';
@@ -349,10 +480,11 @@ export const validateStudy = async (req, res) => {
 export const getAllStudies = async (req, res) => {
   try {
     if (req.user.role === "patient") return errorResponse(res, "Không có quyền.", 403);
-    const hospitalId = req.user.hospitalId;
 
-    const { status, limit = 20, page = 1 } = req.query;
-    const filter = { hospitalId };
+    const { status } = req.query;
+    const limitNum = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const filter = {};
     if (status) filter.status = status;
 
     const total = await DicomStudy.countDocuments(filter);
@@ -360,11 +492,11 @@ export const getAllStudies = async (req, res) => {
       .populate("patientId", "profile.name profile.fullName email")
       .populate("uploadedBy", "profile.name")
       .sort({ createdAt: -1 })
-      .skip((parseInt(page) - 1) * parseInt(limit))
-      .limit(parseInt(limit))
+      .skip((pageNum - 1) * limitNum)
+      .limit(limitNum)
       .lean();
 
-    return successResponse(res, { studies, total, page: parseInt(page), limit: parseInt(limit) }, "Lấy danh sách DICOM Studies thành công.");
+    return successResponse(res, { studies, total, page: pageNum, limit: limitNum }, "Lấy danh sách DICOM Studies thành công.");
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);
   }
@@ -379,7 +511,7 @@ export const getViewerManifest = async (req, res) => {
     const hospitalId = req.user.hospitalId;
 
     // Model CĐHA không có patientId nên bộ lọc tenancy của bệnh nhân không khớp; bên dưới kiểm tra đúng phim của họ
-    const imagingQuery = req.user.role === "patient" ? { bypassTenancy: true } : undefined;
+    const imagingQuery = req.user.role === "patient" ? { bypassPatientIsolation: true } : undefined;
 
     // Cho phép truyền studyId hoặc imagingResultId
     let study = await DicomStudy.findById(id, null, imagingQuery).lean();
@@ -402,10 +534,18 @@ export const getViewerManifest = async (req, res) => {
 
     // Bệnh nhân không gắn viện nên không qua được kiểm tra bên dưới: phải kiểm tra đúng phim của mình
     if (req.user.role === "patient") {
-      const owner = await User.findById(req.user.id).select("profile.medicalId").lean();
+      const owner = await User.findById(req.user.id)
+        .select("hospitalId email phone profile.medicalId profile.cccdHash")
+        .lean();
+      const scope = owner ? await resolvePatientAccessScope(owner, req.user) : { patientIdStrings: [String(req.user.id)], patientIds: [req.user.id], medicalIds: [] };
       const ownsStudy =
-        String(study?.patientId || "") === String(req.user.id) ||
-        (Boolean(imagingResult?.medicalId) && owner?.profile?.medicalId === imagingResult.medicalId);
+        (study?.patientId && scope.patientIdStrings.includes(String(study.patientId))) ||
+        (imagingResult
+          ? await canPatientAccessImaging(req.user, imagingResult, {
+              resolvedUser: owner,
+              resolvedScope: scope,
+            })
+          : false);
       if (!ownsStudy || imagingResult?.isSigned !== true) {
         return errorResponse(res, "Bạn không có quyền xem phim chụp này.", 403);
       }
@@ -416,7 +556,7 @@ export const getViewerManifest = async (req, res) => {
       return errorResponse(res, "Không có quyền truy cập phim chụp của bệnh viện khác.", 403);
     }
 
-    const dbSeries = study ? await DicomSeries.find({ studyId: study._id }).lean() : [];
+    const dbSeries = study ? await DicomSeries.find({ studyId: study._id }).setOptions(imagingQuery || {}).lean() : [];
     const fallbackImages = imagingResult?.images?.length ? imagingResult.images : [];
     const top5Slices = imagingResult?.top5SlicesUrls?.length ? imagingResult.top5SlicesUrls : [];
 
@@ -495,6 +635,7 @@ export const getViewerManifest = async (req, res) => {
         medicalId: imagingResult.medicalId,
         isSigned: true
       })
+        .setOptions(imagingQuery || {})
         .sort({ reportDate: -1, createdAt: -1 })
         .select("_id reportDate procedure images representativeSliceUrl structuredReport findings conclusion")
         .lean();
@@ -555,7 +696,7 @@ export const getViewerManifest = async (req, res) => {
       medicalId: imagingResult?.medicalId || "",
       patientName: imagingResult?.patientName || "",
       studyDate: study?.studyDate || imagingResult?.orderDate || imagingResult?.reportDate || new Date(),
-      modality: "MR",
+      modality: (study?.imagingType || imagingResult?.imagingType) === "CT" ? "CT" : "MR",
       protocols: Object.values(MRI_BRAIN_TUMOR_PROTOCOLS),
       windowPresets: [
         { id: "brain_standard", label: "Não chuẩn (W:80 L:40)", ww: 80, wl: 40, brightness: 100, contrast: 100 },

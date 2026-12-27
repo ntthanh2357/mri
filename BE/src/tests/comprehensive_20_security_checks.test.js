@@ -215,8 +215,11 @@ console.log("\n▶ [MỤC 8] Giới hạn dung lượng file:");
 {
   const indexJsPath = path.resolve(__dirname, "../index.js");
   const indexContent = fs.readFileSync(indexJsPath, "utf8");
-  assert(indexContent.includes('limit: "700mb"'), "Hỗ trợ upload ảnh/phim MRI lên đến 700mb cho endpoint imaging");
+  assert(indexContent.includes('limit: "50mb"') && indexContent.includes("requireJwtBeforeLargeBody"), "Endpoint imaging giới hạn JSON ở 50mb kèm kiểm tra JWT trước khi đọc body");
   assert(indexContent.includes('limit: "20mb"'), "Các API thông thường được bảo vệ ở ngưỡng 20mb chống JSON Bomb");
+
+  const nginxConfForUpload = fs.readFileSync(path.resolve(__dirname, "../../../docker/nginx.conf"), "utf8");
+  assert(nginxConfForUpload.includes("client_max_body_size 700M"), "Nginx Gateway cho phép upload DICOM/MRI đến 700M chỉ trên các route chuyên biệt");
 
   const imagingUploadPath = path.resolve(__dirname, "../middlewares/imagingUpload.middleware.js");
   const uploadContent = fs.readFileSync(imagingUploadPath, "utf8");
@@ -228,7 +231,7 @@ console.log("\n▶ [MỤC 9] Validate lại ở server:");
 {
   const authControllerPath = path.resolve(__dirname, "../modules/auth/auth.controller.js");
   const authCode = fs.readFileSync(authControllerPath, "utf8");
-  assert(authCode.includes("rolesAvailable.includes(role)"), "Server kiểm thực nghiêm ngặt danh sách vai trò (Role Whitelist)");
+  assert(authCode.includes("rolesAvailable.includes(normalizedRegisterRole)") || authCode.includes("rolesAvailable.includes(role)"), "Server kiểm thực nghiêm ngặt danh sách vai trò (Role Whitelist)");
 }
 
 // ── 10. Chống IDOR (user123 sang user124) ──
@@ -244,7 +247,7 @@ console.log("\n▶ [MỤC 11] Chống leo thang đặc quyền (Privilege Escala
 {
   const authControllerPath = path.resolve(__dirname, "../modules/auth/auth.controller.js");
   const authCode = fs.readFileSync(authControllerPath, "utf8");
-  assert(authCode.includes('if (role !== "patient")') && authCode.includes("Chỉ quản trị viên mới được tạo tài khoản nhân viên y tế"), "Đã vá lỗ hổng chặn người dùng thường tự đăng ký role bác sĩ / nhân viên y tế");
+  assert((authCode.includes('normalizedRegisterRole !== "patient"') || authCode.includes('if (role !== "patient")')) && authCode.includes("Chỉ quản trị viên mới được tạo tài khoản nhân viên y tế"), "Đã vá lỗ hổng chặn người dùng thường tự đăng ký role bác sĩ / nhân viên y tế");
 }
 
 // ── 12. Query DB parameterized & khử độc NoSQL ──
@@ -317,7 +320,12 @@ console.log("\n▶ [MỤC 17] Database không mở public:");
 {
   const dockerComposePath = path.resolve(__dirname, "../../../docker-compose.yml");
   const composeContent = fs.readFileSync(dockerComposePath, "utf8");
-  assert(composeContent.includes('"127.0.0.1:27017:27017"'), "Cổng MongoDB 27017 chỉ lắng nghe trên 127.0.0.1 (Localhost), không mở 0.0.0.0 ra Internet");
+  assert(
+    !composeContent.includes('"27017:27017"') &&
+      !composeContent.includes('"0.0.0.0:27017:27017"') &&
+      (composeContent.includes("internal: true") || composeContent.includes('"127.0.0.1:27017:27017"')),
+    "MongoDB không mở cổng public 0.0.0.0:27017 (cô lập trong mạng internal: true hoặc chỉ 127.0.0.1)"
+  );
 }
 
 // ── 18. DB user chỉ cấp đúng quyền cần dùng (Least Privilege) ──

@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const consultationSchema = new Schema(
   {
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: 'Hospital',
-      required: true,
-      index: true
+      required: false, default: null
     },
     medicalRecordId: {
       type: Schema.Types.ObjectId,
@@ -63,13 +62,59 @@ const consultationSchema = new Schema(
       postOpMriVisitId: { type: Schema.Types.ObjectId, ref: "Visit", default: null },
       nextSurveillanceDate: { type: Date, default: null },
     },
+    // [MDT DISCUSSION & CONSENSUS VOTING]: Luồng thảo luận đa chuyên khoa & biểu quyết giữa các bác sĩ
+    discussions: {
+      type: [
+        {
+          authorId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          authorName: { type: String, required: true },
+          authorRole: { type: String, default: "doctor" },
+          specialty: {
+            type: String,
+            enum: ["noi_than_kinh", "ngoai_than_kinh", "cdha", "xa_tri", "ung_buou", "giai_phau_benh", "khac"],
+            default: "noi_than_kinh",
+          },
+          stance: {
+            type: String,
+            enum: ["agree", "suggest_change", "disagree", "note"],
+            default: "note",
+          },
+          message: { type: String, required: true, trim: true },
+          createdAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
+    votes: {
+      type: [
+        {
+          doctorId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          doctorName: { type: String, required: true },
+          specialty: {
+            type: String,
+            enum: ["noi_than_kinh", "ngoai_than_kinh", "cdha", "xa_tri", "ung_buou", "giai_phau_benh", "khac"],
+            default: "noi_than_kinh",
+          },
+          decision: {
+            type: String,
+            enum: ["approve", "modify", "reject"],
+            required: true,
+          },
+          reason: { type: String, default: "", trim: true },
+          votedAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
+    },
   },
   {
     timestamps: true,
   }
 );
 
-consultationSchema.plugin(tenancyPlugin);
+consultationSchema.index({ medicalRecordId: 1, meetingDate: -1 });
+consultationSchema.index({ consultationType: 1, meetingDate: -1 });
+consultationSchema.plugin(patientIsolationPlugin);
 
 export const Consultation = model("Consultation", consultationSchema);
 export default Consultation;

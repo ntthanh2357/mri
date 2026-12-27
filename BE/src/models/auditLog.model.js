@@ -40,12 +40,11 @@ const auditLogSchema = new Schema(
       default: "",
       trim: true,
     },
-    // Chuỗi băm mật mã chống giả mạo (Cryptographic Tamper-Evidence - HIPAA §164.312(b), TT 13/2025/TT-BYT & Luật 86/2015/QH13)
+    // Chuỗi băm mật mã chống giả mạo (Cryptographic Tamper-Evidence - HIPAA §164.312(b), TT 13/2025/TT-BYT & Luật An ninh mạng 116/2025/QH15)
     sequenceNumber: {
       type: Number,
       unique: true,
       sparse: true,
-      index: true,
     },
     // 2 = băm cả hospitalId, ipAddress, location và bản băm người thực hiện (cho phép ẩn danh mà không làm đứt chuỗi)
     hashVersion: {
@@ -83,5 +82,9 @@ const auditLogSchema = new Schema(
     timestamps: { createdAt: true, updatedAt: false },
   }
 );
+
+auditLogSchema.index({ createdAt: -1 });
+auditLogSchema.index({ entity: 1, entityId: 1, createdAt: -1 });
+auditLogSchema.index({ action: 1, createdAt: -1 });
 
 export const AuditLog = model("AuditLog", auditLogSchema);

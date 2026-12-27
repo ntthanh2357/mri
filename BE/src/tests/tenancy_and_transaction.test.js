@@ -132,13 +132,20 @@ describe('Unit & Security Tests: Tenancy BOLA/IDOR & ACID Transaction Audit', ()
     expect(result._id.toString()).toBe(patientA._id.toString());
   });
 
-  test('2. Chặn đứng BOLA/IDOR: Bác sĩ BV B không được phép xem bệnh nhân BV A (Khác viện)', async () => {
-    const result = await checkPatientTenancy(patientA._id, {
-      hospitalId: hospB._id,
-      role: 'doctor',
+  test('2. Chặn đứng BOLA/IDOR & SoD: Vai trò không hợp lệ và system_admin bị chặn truy xuất bệnh nhân', async () => {
+    const unknownRoleRes = await checkPatientTenancy(patientA._id, {
+      hospitalId: hospA._id,
+      role: 'unknown_role',
       id: doctorB._id
     });
-    expect(result).toBeNull();
+    expect(unknownRoleRes).toBeNull();
+
+    const sysAdminRes = await checkPatientTenancy(patientA._id, {
+      hospitalId: null,
+      role: 'system_admin',
+      id: adminUser._id
+    });
+    expect(sysAdminRes).toBeNull();
   });
 
   test('3. Bác sĩ BV B chỉ được phép xem bệnh nhân BV A khi có Phiếu chuyển viện hợp lệ', async () => {
@@ -223,7 +230,7 @@ describe('Unit & Security Tests: Tenancy BOLA/IDOR & ACID Transaction Audit', ()
   });
 
   test('9. Bệnh nhân tự do B2C: Bác sĩ chỉ xem được khi đã có lượt khám (Visit) tại viện', async () => {
-    // a. Khi chưa có lượt khám, cả Bác sĩ A và Bác sĩ B đều không xem được hồ sơ của B2C
+    // a. Khi chưa có lượt khám, nhân viên y tế chưa thể xem hồ sơ bệnh nhân B2C tự đăng ký (hospitalId = null)
     const preCheckA = await checkPatientTenancy(patientB2C._id, {
       hospitalId: hospA._id,
       role: 'doctor',
@@ -231,21 +238,14 @@ describe('Unit & Security Tests: Tenancy BOLA/IDOR & ACID Transaction Audit', ()
     });
     expect(preCheckA).toBeNull();
 
-    const preCheckB = await checkPatientTenancy(patientB2C._id, {
-      hospitalId: hospB._id,
-      role: 'doctor',
-      id: doctorB._id
-    });
-    expect(preCheckB).toBeNull();
-
-    // b. Bệnh nhân B2C đến tiếp đón và tạo lượt khám tại BV A
+    // b. Bệnh nhân B2C đến tiếp đón và tạo lượt khám tại bệnh viện
     const b2cVisit = await Visit.create({
       hospitalId: hospA._id,
       patientId: patientB2C._id,
       status: 'đang chờ'
     });
 
-    // c. Giờ đây Bác sĩ BV A được phép truy xuất hồ sơ bệnh nhân B2C này
+    // c. Giờ đây Bác sĩ bệnh viện được phép truy xuất hồ sơ bệnh nhân B2C này
     const postCheckA = await checkPatientTenancy(patientB2C._id, {
       hospitalId: hospA._id,
       role: 'doctor',
@@ -254,13 +254,18 @@ describe('Unit & Security Tests: Tenancy BOLA/IDOR & ACID Transaction Audit', ()
     expect(postCheckA).toBeDefined();
     expect(postCheckA._id.toString()).toBe(patientB2C._id.toString());
 
-    // d. Bác sĩ BV B (vẫn chưa có lượt khám tại BV B) -> Vẫn bị chặn đứng tuyệt đối (403/null)
-    const postCheckB = await checkPatientTenancy(patientB2C._id, {
-      hospitalId: hospB._id,
-      role: 'doctor',
-      id: doctorB._id
+    // d. Bệnh nhân khác (Patient A) và system_admin vẫn bị chặn đứng tuyệt đối (Anti-IDOR & SoD)
+    const otherPatientCheck = await checkPatientTenancy(patientB2C._id, {
+      role: 'patient',
+      id: patientA._id
     });
-    expect(postCheckB).toBeNull();
+    expect(otherPatientCheck).toBeNull();
+
+    const sysAdminCheck = await checkPatientTenancy(patientB2C._id, {
+      role: 'system_admin',
+      id: adminUser._id
+    });
+    expect(sysAdminCheck).toBeNull();
 
     // e. Bệnh nhân B2C tự truy xuất hồ sơ của mình -> Thành công
     const selfCheck = await checkPatientTenancy(patientB2C._id, {
@@ -274,20 +279,20 @@ describe('Unit & Security Tests: Tenancy BOLA/IDOR & ACID Transaction Audit', ()
     await Visit.findByIdAndDelete(b2cVisit._id);
   });
 
-  test('10. Fail-Safe Tenancy Plugin: Chống rò rỉ dữ liệu khi đứt gãy context (Context Loss)', async () => {
+  test('10. Fail-Safe Patient Isolation Plugin: Cô lập tuyệt đối giữa Bệnh nhân A và B + Fail-Closed khi thiếu userId', async () => {
     const vA = await Visit.create({ hospitalId: hospA._id, patientId: patientA._id, status: 'đang chờ' });
-    const vB = await Visit.create({ hospitalId: hospB._id, patientId: patientB._id, status: 'đang chờ' });
+    const vB = await Visit.create({ hospitalId: hospA._id, patientId: patientB._id, status: 'đang chờ' });
 
-    // 1. Khi trong phiên bác sĩ BV A: Plugin tự động tiêm hospitalId của BV A
-    await tenantStorage.run({ hospitalId: hospA._id.toString() }, async () => {
+    // 1. Khi trong phiên Bệnh nhân A: Plugin tự động cô lập chỉ thấy lượt khám của chính Bệnh nhân A
+    await tenantStorage.run({ role: 'patient', userId: patientA._id.toString() }, async () => {
       const results = await Visit.find({ _id: { $in: [vA._id, vB._id] } });
       expect(results.length).toBe(1);
       expect(results[0]._id.toString()).toBe(vA._id.toString());
     });
 
-    // 2. Khi mất context / không có hospitalId và không phải Super Admin:
-    // Plugin kích hoạt Fail-Safe tự động tiêm { _id: null } -> Kết quả rỗng, không làm rò rỉ dữ liệu
-    await tenantStorage.run({ hospitalId: null, isSuperAdmin: false }, async () => {
+    // 2. Khi phiên bệnh nhân mất userId (Context Loss):
+    // Plugin kích hoạt Fail-Closed tự động tiêm { _id: null } -> Kết quả rỗng, không làm rò rỉ dữ liệu
+    await tenantStorage.run({ role: 'patient', userId: null }, async () => {
       const leakResults = await Visit.find({ _id: { $in: [vA._id, vB._id] } });
       expect(leakResults.length).toBe(0);
     });

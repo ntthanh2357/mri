@@ -1,33 +1,36 @@
 import mongoose from "mongoose";
 import { User } from "../models/user.model.js";
-import { TransferForm } from "../models/transferForm.model.js";
 import { Visit } from "../models/visit.model.js";
 
+const HOSPITAL_STAFF_ROLES = [
+  "hospital_admin",
+  "department_head",
+  "doctor",
+  "radiologist",
+  "nurse",
+  "technician",
+  "lab_technician",
+  "pharmacist",
+  "receptionist",
+];
+
 /**
- * Kiểm tra phân quyền truy cập hồ sơ bệnh nhân đa cơ sở (Multi-Tenant Access Control)
- * Ngăn chặn tuyệt đối lỗ hổng BOLA / IDOR truy xuất chéo hồ sơ y tế giữa các bệnh viện.
- *
- * @param {string|Object} patientId - ID của bệnh nhân cần truy xuất
- * @param {Object|string} userOrHospitalId - Đối tượng req.user hoặc hospitalId
- * @param {string} [roleArg] - Vai trò người dùng (nếu truyền tham số rời rạc)
- * @param {string} [userIdArg] - ID người dùng (nếu truyền tham số rời rạc)
- * @returns {Promise<Object|null>} Trả về tài liệu bệnh nhân nếu hợp lệ, ngược lại trả về null (Forbidden)
+ * Kiểm tra quyền truy cập hồ sơ bệnh nhân trong mô hình 1 Bệnh viện (Single-Hospital).
+ * - Chặn tuyệt đối tài khoản CNTT (system_admin / admin) truy cập hồ sơ lâm sàng (Separation of Duties).
+ * - Chặn tuyệt đối IDOR/BOLA giữa các bệnh nhân: bệnh nhân chỉ được truy xuất đúng hồ sơ của chính mình.
+ * - Nhân viên y tế tại bệnh viện được truy cập bệnh nhân đã đăng ký hồ sơ tại viện hoặc đã có lượt khám (Visit).
  */
 export const checkPatientTenancy = async (patientId, userOrHospitalId, roleArg, userIdArg) => {
   if (!patientId) return null;
 
-  let userHospitalId = userOrHospitalId;
   let userRole = roleArg;
   let userId = userIdArg;
 
-  // Hỗ trợ truyền req.user trực tiếp hoặc các tham số rời rạc
   if (userOrHospitalId && typeof userOrHospitalId === "object") {
-    userHospitalId = userOrHospitalId.hospitalId;
     userRole = userOrHospitalId.role;
     userId = userOrHospitalId.id || userOrHospitalId._id || userOrHospitalId.userId;
   }
 
-  // Hỗ trợ tìm bệnh nhân bằng ObjectId hoặc profile.medicalId chuỗi, tránh CastError
   let patient = null;
   if (mongoose.Types.ObjectId.isValid(patientId)) {
     patient = await User.findById(patientId);
@@ -37,69 +40,38 @@ export const checkPatientTenancy = async (patientId, userOrHospitalId, roleArg, 
   }
   if (!patient || patient.role !== "patient") return null;
 
-  // 1. Tài khoản quản trị nền tảng (admin, system_admin) không có quyền với hồ sơ bệnh nhân (RELEASE_v3.4)
+  // 1. Tài khoản Quản trị Hệ thống (CNTT) tuyệt đối không truy cập hồ sơ lâm sàng bệnh nhân
   if (userRole === "admin" || userRole === "system_admin") {
     return null;
   }
 
-  // 2. Chính bệnh nhân đang tự truy xuất hồ sơ của mình (Token cá nhân B2C)
+  // 2. Chính bệnh nhân tự truy xuất hồ sơ của mình
   if (userId && patient._id.toString() === userId.toString()) {
     return patient;
   }
 
-  // 2.1. Chặn đứng BOLA giữa các bệnh nhân: Nếu là tài khoản vai trò patient mà không phải chính mình,
-  // tuyệt đối không được xem hồ sơ bệnh nhân khác (kể cả cùng cơ sở khám chữa bệnh)
+  // 2.1. Chặn tuyệt đối IDOR giữa các bệnh nhân
   if (userRole === "patient") {
     return null;
   }
 
-  // 3. Nhân viên y tế bắt buộc phải được gán vào bệnh viện
-  if (!userHospitalId) {
+  // 3. Chỉ nhân viên y tế hợp lệ mới được truy cập hồ sơ bệnh nhân (fail-closed nếu thiếu role)
+  if (!userRole || !HOSPITAL_STAFF_ROLES.includes(userRole)) {
     return null;
   }
 
-  const patientHospId = patient.hospitalId ? patient.hospitalId.toString() : null;
-  const currentHospId = userHospitalId.toString();
-
-  // 4. Bệnh nhân thuộc cùng bệnh viện với nhân viên y tế
-  if (patientHospId && patientHospId === currentHospId) {
+  // 4. Bệnh nhân đã có hồ sơ tại bệnh viện
+  if (patient.hospitalId) {
     return patient;
   }
 
-  // 5. Nếu bệnh nhân thuộc bệnh viện khác: BẮT BUỘC phải có Phiếu chuyển viện hợp lệ
-  if (patientHospId && patientHospId !== currentHospId) {
-    const activeTransfer = await TransferForm.findOne({
-      patient_id: patient._id,
-      $or: [
-        { targetHospitalId: currentHospId },
-        { to_hospital_id: currentHospId }
-      ],
-      status: { $in: ["pending", "accepted", "in_transit", "completed", "PENDING", "APPROVED", "ACCEPTED"] },
-    })
-      .setOptions({ bypassTenancy: true })
-      .lean();
-
-    if (activeTransfer) {
-      return patient;
-    }
-    // Thuộc viện khác và không có phiếu chuyển viện -> Chặn IDOR trái phép
-    return null;
-  }
-
-  // 6. Bệnh nhân tự do B2C (chưa gán viện - patientHospId == null):
-  // Chỉ nhân viên y tế của bệnh viện mà bệnh nhân này ĐÃ CÓ lượt khám (Visit) tiếp đón mới được xem
-  const activeVisit = await Visit.findOne({
-    patientId: patient._id,
-    hospitalId: currentHospId,
-  })
-    .setOptions({ bypassTenancy: true })
-    .lean();
-
+  // 5. Bệnh nhân tự đăng ký qua cổng bệnh nhân (hospitalId == null):
+  // chỉ cho phép nhân viên truy cập khi bệnh nhân đã có ít nhất 1 lượt khám (Visit) tại viện
+  const activeVisit = await Visit.findOne({ patientId: patient._id }).lean();
   if (activeVisit) {
     return patient;
   }
 
-  // Bệnh nhân B2C chưa từng khám tại bệnh viện này -> Chặn tuyệt đối (Bảo vệ quyền riêng tư y bạ)
   return null;
 };
 

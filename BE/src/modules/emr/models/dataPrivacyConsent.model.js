@@ -1,36 +1,35 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * Model: DataPrivacyConsent
- * Tuân thủ Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 & Nghị định 13/2023/NĐ-CP
- * Quản lý sự đồng thuận xử lý Dữ liệu Sức khỏe Nhạy cảm và Quyền thu hồi sự đồng ý (Điều 9)
+ * Tuân thủ Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 & Nghị định 356/2025/NĐ-CP (hiệu lực 01/01/2026)
+ * Quản lý sự đồng thuận xử lý Dữ liệu Sức khỏe Nhạy cảm và Quyền thu hồi sự đồng ý (Điều 9, 10)
  */
 const dataPrivacyConsentSchema = new Schema(
   {
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: "Hospital",
-      required: true,
-      index: true,
+      required: false, default: null,
     },
     patientId: {
       type: Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
     medicalId: {
       type: String,
       trim: true,
       default: "",
     },
-    // Các mục đích xử lý được tách bạch rõ ràng (Điều 11 Luật 91/2025/QH15)
+    // Các mục đích xử lý được tách bạch rõ ràng (Điều 9 Luật 91/2025/QH15; khoản 3 Điều 6 NĐ 356/2025/NĐ-CP)
+    // Không đặt mặc định đồng ý (pre-ticked) cho các mục đích tùy chọn (AI, nghiên cứu, sao lưu đám mây)
     purposes: {
       medicalCareAndEmr: { type: Boolean, default: true, required: true }, // Khám chữa bệnh & lưu EMR
-      aiAssistedAnalysis: { type: Boolean, default: true }, // Cho phép AI hỗ trợ phân tích tổn thương não
+      aiAssistedAnalysis: { type: Boolean, default: false }, // Cho phép AI hỗ trợ phân tích tổn thương não
       scientificResearchAnonymized: { type: Boolean, default: false }, // Nghiên cứu khoa học ẩn danh
-      cloudStorageBackup: { type: Boolean, default: true }, // Sao lưu hồ sơ đám mây an toàn
+      cloudStorageBackup: { type: Boolean, default: false }, // Sao lưu hồ sơ đám mây an toàn
     },
     // Quyền rút lại sự đồng ý theo Điều 9 Luật 91/2025/QH15
     consentStatus: {
@@ -81,7 +80,9 @@ const dataPrivacyConsentSchema = new Schema(
   }
 );
 
-dataPrivacyConsentSchema.plugin(tenancyPlugin);
+dataPrivacyConsentSchema.index({ patientId: 1, createdAt: -1 });
+dataPrivacyConsentSchema.index({ medicalId: 1, createdAt: -1 });
+dataPrivacyConsentSchema.plugin(patientIsolationPlugin);
 
 export const DataPrivacyConsent = model("DataPrivacyConsent", dataPrivacyConsentSchema);
 export default DataPrivacyConsent;

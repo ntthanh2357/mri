@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../plugins/patientIsolation.plugin.js";
 
 /**
  * PeerReview — Bình duyệt lần 2 (Module P.1, P.2, P.3)
@@ -7,7 +7,7 @@ import { tenancyPlugin } from "../plugins/tenancy.plugin.js";
  */
 const peerReviewSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
     imagingResultId: { type: Schema.Types.ObjectId, ref: 'ImagingResult', required: true, index: true },
     visitId: { type: Schema.Types.ObjectId, ref: 'Visit', default: null },
     // P.1 — Loại yêu cầu bình duyệt
@@ -47,7 +47,6 @@ const peerReviewSchema = new Schema(
       type: String,
       enum: ['pending', 'in_review', 'awaiting_final', 'completed', 'cancelled'],
       default: 'pending',
-      index: true
     },
     // P.2 — Tuần chọn ngẫu nhiên
     samplingWeek: { type: String, default: null }, // VD "2026-W32"
@@ -56,8 +55,10 @@ const peerReviewSchema = new Schema(
   { timestamps: true }
 );
 
-peerReviewSchema.index({ hospitalId: 1, status: 1 });
-peerReviewSchema.plugin(tenancyPlugin);
+peerReviewSchema.index({ status: 1 });
+peerReviewSchema.index({ reviewerIds: 1, status: 1 });
+peerReviewSchema.index({ samplingWeek: 1 });
+peerReviewSchema.plugin(patientIsolationPlugin);
 
 export const PeerReview = model("PeerReview", peerReviewSchema);
 export default PeerReview;

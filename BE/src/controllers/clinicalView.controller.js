@@ -344,10 +344,15 @@ export const signImagingReport = async (req, res) => {
       ? Visit.findById(signedImaging.visitId)
       : Visit.findOne({ hospitalId: signedImaging.hospitalId, "mriOrder.imagingResultId": imagingResultId }));
     if (visit) {
+      const prevVisitStatus = visit.status;
       if (["chờ chụp", "đang chụp", "chờ kết quả AI", "chờ chụp lại", "lỗi AI", "chờ chụp sau phẫu thuật"].includes(visit.status)) {
         visit.status = "chờ bác sĩ đọc";
       }
       await visit.save();
+      if (visit.status !== prevVisitStatus) {
+        const { syncMriSlotWithVisit } = await import("../services/visit.service.js");
+        await syncMriSlotWithVisit(visit, prevVisitStatus);
+      }
 
       // H.6 — Gửi thông báo bệnh nhân (kết quả sẵn sàng)
       // Fix 0011: call-site cũ truyền userId/body/data — createNotificationInternal

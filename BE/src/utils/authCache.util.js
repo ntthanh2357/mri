@@ -7,8 +7,11 @@
  * - AUTH_CACHE_TTL_MS: Cấu hình thời gian sống của cache (mặc định 60,000ms)
  */
 
-class AuthCache {
-  constructor() {
+const MAX_CACHE_SIZE = 5000;
+
+export class AuthCache {
+  constructor(maxSize = MAX_CACHE_SIZE) {
+    this.maxSize = maxSize;
     this.userStore = new Map();
     this.hospitalStore = new Map();
     this.stats = {
@@ -54,12 +57,27 @@ class AuthCache {
     return entry.data;
   }
 
+  _pruneAndEvict(store, key) {
+    if (store.has(key) || store.size < this.maxSize) return;
+    const now = Date.now();
+    for (const [k, entry] of store.entries()) {
+      if (now > entry.expiresAt) store.delete(k);
+    }
+    while (store.size >= this.maxSize) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey === undefined) break;
+      store.delete(oldestKey);
+    }
+  }
+
   setUserAuth(userId, data, ttlMs) {
     if (!userId || !this.isEnabled()) return;
     const duration = ttlMs !== undefined ? ttlMs : this.getDefaultTtl();
     if (duration <= 0) return; // Không lưu cache nếu TTL = 0
 
-    this.userStore.set(userId.toString(), {
+    const key = userId.toString();
+    this._pruneAndEvict(this.userStore, key);
+    this.userStore.set(key, {
       data,
       expiresAt: Date.now() + duration,
     });
@@ -85,7 +103,9 @@ class AuthCache {
 
   setHospitalAuth(hospitalId, data, ttlMs = 120000) {
     if (!hospitalId || !this.isEnabled()) return;
-    this.hospitalStore.set(hospitalId.toString(), {
+    const key = hospitalId.toString();
+    this._pruneAndEvict(this.hospitalStore, key);
+    this.hospitalStore.set(key, {
       data,
       expiresAt: Date.now() + ttlMs,
     });

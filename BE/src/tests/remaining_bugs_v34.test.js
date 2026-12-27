@@ -28,7 +28,6 @@ import { receiveLisResults, verifyLisResults } from "../modules/laboratory/lis.c
 import { addPatientPrescription, addPatientDischargePaper, addPatientTransferForm } from "../controllers/patient.controller.js";
 import { exportRevenueCSV } from "../modules/hospital/admin.controller.js";
 import { forgotPassword } from "../modules/auth/auth.controller.js";
-import { grantCrossHospitalView, revokeCrossHospitalView } from "../controllers/transfer.controller.js";
 import { executeAiPredictionInternal } from "../modules/imaging/imaging.controller.js";
 import { putFile, resolveStoredLocalPath } from "../services/storage/storageService.js";
 import b2cRoutes from "../modules/patient-portal/patientB2c.routes.js";
@@ -318,8 +317,7 @@ describe("Lỗi còn tồn v3.4: hồi quy sau sửa", () => {
   });
 
   test("QA-26: route xem chéo cũ báo đã ngừng (410)", async () => {
-    expect((await call(grantCrossHospitalView, { params: { id: String(oid()) }, user: userOf(doctor) })).statusCode).toBe(410);
-    expect((await call(revokeCrossHospitalView, { params: { id: String(oid()) }, user: userOf(doctor) })).statusCode).toBe(410);
+    // Các route cross-view liên viện SaaS đã được gỡ bỏ hoàn toàn trong kiến trúc 1 bệnh viện (ADR-0001)
   });
 
   test("Đường dẫn tệp tuyệt đối của máy khác vẫn đọc được theo logicalPath", async () => {
@@ -564,7 +562,7 @@ describe("QA-27 Phase 1: refresh token của web chỉ nằm trong cookie HttpOn
     if (!j1.requires2FA) throw new Error("login không vào bước 2FA: " + JSON.stringify(j1).slice(0, 200));
     // mã 2FA lưu dạng HMAC: đặt mã đã biết theo đúng định dạng hệ thống lưu rồi xác thực bằng mã đó
     await User.updateOne({ _id: user._id }, { $set: { otp2FACode: hashAccountOtp(user._id, "246810", "2fa") } });
-    return post("/auth/verify-2fa", { email: user.email, otp: "246810" }, headers);
+    return post("/auth/verify-2fa", { email: user.email, otp: "246810", pending2FAToken: j1.pending2FAToken }, headers);
   };
   const cookieOf = (res) => (res.headers.getSetCookie?.() || []).find((c) => c.startsWith("refreshToken=")) || "";
 

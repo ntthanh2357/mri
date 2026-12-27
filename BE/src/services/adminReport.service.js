@@ -68,7 +68,7 @@ export const getMriClassificationStatsService = async (hospitalId = null) => {
  */
 export const getRevenueReportsService = async (hospitalId = null, limit = 12) => {
   const filter = hospitalId ? { hospitalId } : {};
-  return await RevenueReport.find(filter).sort({ month: -1, year: -1 }).limit(limit).lean();
+  return await RevenueReport.find(filter).sort({ year: -1, month: -1 }).limit(limit).lean();
 };
 
 /**

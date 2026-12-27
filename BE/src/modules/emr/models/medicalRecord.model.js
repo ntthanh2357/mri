@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const medicalRecordSchema = new Schema(
   {
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: 'Hospital',
-      required: true,
-      index: true,
+      required: false, default: null,
     },
     patientId: {
       type: String,
@@ -272,12 +271,15 @@ const medicalRecordSchema = new Schema(
   }
 );
 
+medicalRecordSchema.index({ patientId: 1, updatedAt: -1 });
+medicalRecordSchema.index({ userId: 1, updatedAt: -1 });
+medicalRecordSchema.index({ signStatus: 1, updatedAt: -1 });
 medicalRecordSchema.index({ "verbalOrders._id": 1 });
 medicalRecordSchema.index({ "verbalOrders.status": 1, "verbalOrders.countersignDeadline": 1 });
-medicalRecordSchema.index({ hospitalId: 1, "verbalOrders.nurseReceivedId": 1, "verbalOrders.status": 1 });
-medicalRecordSchema.index({ hospitalId: 1, "verbalOrders.prescribedByDoctorId": 1, "verbalOrders.status": 1 });
+medicalRecordSchema.index({ "verbalOrders.nurseReceivedId": 1, "verbalOrders.status": 1 });
+medicalRecordSchema.index({ "verbalOrders.prescribedByDoctorId": 1, "verbalOrders.status": 1 });
 
-medicalRecordSchema.plugin(tenancyPlugin);
+medicalRecordSchema.plugin(patientIsolationPlugin);
 
 export const MedicalRecord = model("MedicalRecord", medicalRecordSchema);
 export default MedicalRecord;

@@ -1,5 +1,6 @@
 import { Router } from "express";
-import { protect, checkRole } from "../middlewares/auth.middleware.js";
+import { protect, checkRole, denyPlatformAdmin } from "../middlewares/auth.middleware.js";
+import { requireSystemAdmin } from "../middlewares/role.middleware.js";
 import {
   createPatientFolderStructure,
   runDailyWeeklyBackup,
@@ -10,9 +11,10 @@ import {
 const router = Router();
 router.use(protect);
 
-router.post("/patient-folders", checkRole(["admin", "system_admin", "hospital_admin", "doctor", "technician"]), createPatientFolderStructure);
-router.post("/run-backup", checkRole(["admin", "system_admin", "hospital_admin"]), runDailyWeeklyBackup);
-router.get("/capacity-check", checkRole(["admin", "hospital_admin"]), checkDriveCapacity);
-router.post("/cleanup-orphans", checkRole(["admin", "hospital_admin"]), cleanupOrphanFiles);
+// SoD: thư mục bệnh nhân thuộc luồng lâm sàng/bệnh viện; tác vụ sao lưu/dung lượng/dọn rác Drive thuộc Quản trị Hệ thống (IT)
+router.post("/patient-folders", denyPlatformAdmin, checkRole(["hospital_admin", "doctor", "technician"]), createPatientFolderStructure);
+router.post("/run-backup", requireSystemAdmin, runDailyWeeklyBackup);
+router.get("/capacity-check", requireSystemAdmin, checkDriveCapacity);
+router.post("/cleanup-orphans", requireSystemAdmin, cleanupOrphanFiles);
 
 export default router;

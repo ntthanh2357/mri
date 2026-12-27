@@ -29,12 +29,17 @@ const getTargetPatientId = async (req) => {
 // Nhân viên tiếp đón cần xem đủ số thẻ để đối chiếu với thẻ thật; người khác chỉ thấy dạng che
 const CARD_REVIEW_ROLES = ["receptionist", "nurse", "hospital_admin", "admin"];
 const canReviewCard = (req) => CARD_REVIEW_ROLES.includes(req.user?.role);
+const loadUserForIdentity = (userId) =>
+  userId ? User.findById(userId).select("profile.name profile.fullName").lean() : Promise.resolve(null);
 
 export const getIdentity = async (req, res, next) => {
   try {
     const targetId = await getTargetPatientId(req);
-    const profile = await service.getOrCreateProfile(targetId);
-    return successResponse(res, toPublicIdentity(profile, { revealCard: canReviewCard(req) }));
+    const [profile, user] = await Promise.all([
+      service.getOrCreateProfile(targetId),
+      loadUserForIdentity(targetId),
+    ]);
+    return successResponse(res, toPublicIdentity(profile, { revealCard: canReviewCard(req), user }));
   } catch (err) {
     if (err.status) return errorResponse(res, err.message, err.status);
     next(err);
@@ -44,8 +49,11 @@ export const getIdentity = async (req, res, next) => {
 export const updateIdentity = async (req, res, next) => {
   try {
     const targetId = await getTargetPatientId(req);
-    const profile = await service.updateProfile(targetId, req.body);
-    return successResponse(res, toPublicIdentity(profile, { revealCard: canReviewCard(req) }), "Cập nhật thông tin thành công.");
+    const [profile, user] = await Promise.all([
+      service.updateProfile(targetId, req.body),
+      loadUserForIdentity(targetId),
+    ]);
+    return successResponse(res, toPublicIdentity(profile, { revealCard: canReviewCard(req), user }), "Cập nhật thông tin thành công.");
   } catch (err) {
     if (err.status) return errorResponse(res, err.message, err.status, err.errors || null);
     next(err);
@@ -57,8 +65,11 @@ export const reviewDeclaredBhyt = async (req, res, next) => {
   try {
     if (!canReviewCard(req)) return errorResponse(res, "Chỉ nhân viên tiếp đón được xác nhận thẻ BHYT.", 403);
     const targetId = await getTargetPatientId(req);
-    const profile = await service.reviewDeclaredBhyt(targetId, req.body?.action, req.user.id);
-    return successResponse(res, toPublicIdentity(profile, { revealCard: true }),
+    const [profile, user] = await Promise.all([
+      service.reviewDeclaredBhyt(targetId, req.body?.action, req.user.id),
+      loadUserForIdentity(targetId),
+    ]);
+    return successResponse(res, toPublicIdentity(profile, { revealCard: true, user }),
       req.body?.action === "verify" ? "Đã xác nhận thẻ BHYT." : "Đã đánh dấu thông tin thẻ BHYT chưa đúng.");
   } catch (err) {
     if (err.status) return errorResponse(res, err.message, err.status);

@@ -23,24 +23,25 @@ const WORKFLOW_STEPS = [
 // ─── I.2 — Tự động tạo 8 task khi visit được tạo ─────────────────────────────
 export const createTasksForVisit = async (visitId, hospitalId) => {
   try {
-    const visit = await Visit.findById(visitId);
+    const [visit, hospital] = await Promise.all([
+      Visit.findById(visitId).select("patientId").lean(),
+      Hospital.findById(hospitalId).select("aiThresholds").lean(),
+    ]);
     if (!visit) return null;
 
-    const hospital = await Hospital.findById(hospitalId).lean();
     const taskDeadlines = hospital?.aiThresholds?.taskDeadlines || {};
 
     const now = new Date();
     let currentDeadline = new Date(now);
 
-    const createdTasks = [];
-    for (const step of WORKFLOW_STEPS) {
+    const tasksToInsert = WORKFLOW_STEPS.map((step) => {
       let hours = step.defaultHours;
       if (step.stepNumber === 6 && taskDeadlines.readFilmHours) hours = taskDeadlines.readFilmHours;
       if (step.stepNumber === 7 && taskDeadlines.signReportHours) hours = taskDeadlines.signReportHours;
 
       currentDeadline = new Date(currentDeadline.getTime() + hours * 60 * 60 * 1000);
 
-      const task = new Task({
+      return {
         hospitalId,
         visitId,
         patientId: visit.patientId,
@@ -51,11 +52,10 @@ export const createTasksForVisit = async (visitId, hospitalId) => {
         status: step.stepNumber === 1 ? 'in_progress' : 'pending',
         deadlineAt: currentDeadline,
         startedAt: step.stepNumber === 1 ? now : null,
-      });
-      await task.save();
-      createdTasks.push(task);
-    }
+      };
+    });
 
+    const createdTasks = await Task.insertMany(tasksToInsert);
     return createdTasks;
   } catch (err) {
     console.error("Lỗi createTasksForVisit:", err.message);
@@ -80,8 +80,13 @@ export const getKanbanBoard = async (req, res) => {
     const LEAD_ROLES = ["admin", "system_admin", "hospital_admin", "department_head"];
     const userRole = LEAD_ROLES.includes(req.user.role) && typeof role === "string" && role ? role : req.user.role;
     if (!LEAD_ROLES.includes(userRole)) {
+      const roleAliases = userRole === "radiologist"
+        ? ["radiologist", "doctor"]
+        : userRole === "lab_technician"
+          ? ["lab_technician", "technician"]
+          : [userRole];
       filter.$or = [
-        { roleRequired: userRole },
+        { roleRequired: { $in: roleAliases } },
         { assignedToUserId: req.user.id }
       ];
     } else if (userId) {
@@ -125,6 +130,9 @@ export { canUpdateTask };
 
 export const updateTaskStatus = async (req, res) => {
   try {
+    if (!req.params.id || !/^[a-f\d]{24}$/i.test(String(req.params.id))) {
+      return errorResponse(res, "ID task không hợp lệ.", 400);
+    }
     const task = await Task.findOne({
       _id: req.params.id,
       hospitalId: req.user.hospitalId
@@ -151,7 +159,9 @@ export const updateTaskStatus = async (req, res) => {
     if (status === 'completed') {
       task.completedAt = new Date();
       task.completedByUserId = req.user.id;
+    }
 
+    if (status === 'completed' || status === 'skipped') {
       // Kích hoạt task kế tiếp (stepNumber + 1)
       const nextTask = await Task.findOne({
         visitId: task.visitId,
@@ -228,6 +238,8 @@ export const checkTaskDeadlines = async (req, res) => {
           message: `Task "${task.title}" (Bước ${task.stepNumber}) đã quá hạn xử lý. Vui lòng hoàn thành ngay.`,
           relatedId: task._id,
         });
+      } else {
+        await notifyNextRole(task, task.hospitalId);
       }
     }
 

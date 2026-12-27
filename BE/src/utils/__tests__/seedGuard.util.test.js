@@ -25,7 +25,6 @@ const directSeedScripts = [
   "seed_mock_data.js",
   "seed_drugs.js",
   "src/scripts/seed_rooms_and_beds.js",
-  "src/scripts/renew_hospitals.js",
 ];
 
 test("accepts only localhost and loopback MongoDB URIs with an exact _test database", () => {

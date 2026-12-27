@@ -2,9 +2,12 @@ import mongoose from 'mongoose';
 import {
   pickNextTicket, ticketStats, AVG_SERVE_MINUTES, normalizeQueueSettings,
   takeTicket, getMyTicket, cancelMyTicket, callNext, markArrived, markMissed, markServed,
+  findMyTicketToday, allocateVisitQueueNumber, ACTIVE_STATUSES, todayKey,
 } from '../queueTicket.service.js';
 import { QueueTicket } from '../../models/queueTicket.model.js';
 import { QueueCounter } from '../../models/queueCounter.model.js';
+import { SystemLock } from '../../models/systemLock.model.js';
+import { getDayRangeVN } from '../../utils/date.util.js';
 import { tenantStorage } from '../../middlewares/tenant.middleware.js';
 
 const t = (number, status, extra = {}) => ({ _id: `t${number}`, number, status, ...extra });
@@ -53,9 +56,12 @@ describe('Cài đặt số phút tiếp nhận mỗi người (UC-PAT-03)', () =
 
 describe('Số thứ tự tiếp đón — trên DB (UC-PAT-03)', () => {
   const hospitalId = new mongoose.Types.ObjectId();
+  const hospIso = new mongoose.Types.ObjectId();
+  const otherHospId = new mongoose.Types.ObjectId();
+  const visitHospId = new mongoose.Types.ObjectId();
   const [p1, p2, p3] = [1, 2, 3].map(() => new mongoose.Types.ObjectId());
-  const asPatient = (id, fn) => tenantStorage.run({ role: 'patient', userId: String(id), hospitalId: String(hospitalId) }, fn);
-  const asStaff = (fn) => tenantStorage.run({ role: 'receptionist', userId: 'staff', hospitalId: String(hospitalId) }, fn);
+  const asPatient = (id, fn, hId = hospitalId) => tenantStorage.run({ role: 'patient', userId: String(id), hospitalId: hId ? String(hId) : null }, fn);
+  const asStaff = (fn, hId = hospitalId) => tenantStorage.run({ role: 'receptionist', userId: 'staff', hospitalId: String(hId) }, fn);
 
   beforeAll(async () => {
     const mongoUri = process.env.TEST_MONGO_URI || 'mongodb://127.0.0.1:27017/neuroscan_test_logic';
@@ -63,8 +69,10 @@ describe('Số thứ tự tiếp đón — trên DB (UC-PAT-03)', () => {
   });
 
   afterAll(async () => {
-    await QueueTicket.deleteMany({ hospitalId });
-    await QueueCounter.deleteMany({ hospitalId });
+    const hIds = [hospitalId, hospIso, otherHospId, visitHospId];
+    await QueueTicket.deleteMany({ hospitalId: { $in: hIds } });
+    await QueueCounter.deleteMany({ hospitalId: { $in: hIds } });
+    await SystemLock.deleteMany({ lockKey: { $regex: /^take_ticket_/ } });
   });
 
   it('cấp số tăng dần; lấy lại khi đang có số thì trả về số cũ', async () => {
@@ -102,5 +110,64 @@ describe('Số thứ tự tiếp đón — trên DB (UC-PAT-03)', () => {
     expect(cancelled.status).toBe('cancelled');
     const fresh = await asPatient(p4, () => takeTicket(p4, hospitalId));
     expect(fresh.number).toBe(5); // huỷ xong lấy lại thì nhận số mới
+  });
+
+  it('bệnh nhân xem số thấy đúng hàng chờ toàn viện (không bị tenancyPlugin che số người trước)', async () => {
+    const [q1, q2, q3] = [1, 2, 3].map(() => new mongoose.Types.ObjectId());
+    const now = new Date();
+    await asPatient(q1, () => takeTicket(q1, hospIso, now), null);
+    await asPatient(q2, () => takeTicket(q2, hospIso, now), null);
+    await asPatient(q3, () => takeTicket(q3, hospIso, now), null);
+    await asStaff(() => callNext(hospIso, now), hospIso); // gọi số 1
+
+    const mine = await asPatient(q3, () => getMyTicket(q3, hospIso, now), null);
+    expect(mine.current).toBe(1);
+    expect(mine.waiting).toBe(2); // số 2 và số 3
+    expect(mine.ahead).toBe(1);   // số 2 đứng trước số 3
+    expect(mine.estimatedAt instanceof Date).toBe(true);
+    expect(mine.estimatedAt.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it('B2C phục hồi số trong ngày, chặn lấy trùng ở 2 viện khác nhau và chống bấm đúp đồng thời', async () => {
+    const q4 = new mongoose.Types.ObjectId();
+    const now = new Date();
+    const recovered = await asPatient(q4, async () => {
+      await takeTicket(q4, hospIso, now);
+      return findMyTicketToday(q4, now);
+    }, null);
+    expect(String(recovered.hospitalId)).toBe(String(hospIso));
+
+    let crossErr = null;
+    try {
+      await asPatient(q4, () => takeTicket(q4, otherHospId, now), null);
+    } catch (err) {
+      crossErr = err;
+    }
+    expect(crossErr?.status).toBe(409);
+
+    const q5 = new mongoose.Types.ObjectId();
+    const results = await Promise.allSettled([
+      asPatient(q5, () => takeTicket(q5, hospIso, now), null),
+      asPatient(q5, () => takeTicket(q5, hospIso, now), null),
+    ]);
+    const okNums = results.filter((r) => r.status === 'fulfilled').map((r) => r.value.number);
+    expect(okNums.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(okNums).size).toBe(1);
+    const activeCount = await QueueTicket.countDocuments({
+      hospitalId: hospIso,
+      patientId: q5,
+      dateKey: todayKey(now),
+      status: { $in: ACTIVE_STATUSES },
+    });
+    expect(activeCount).toBe(1);
+  });
+
+  it('allocateVisitQueueNumber cấp số lượt khám nguyên tử, không trùng khi gọi song song', async () => {
+    const now = new Date();
+    const { startOfDay, endOfDay } = getDayRangeVN(now);
+    const nums = await Promise.all(
+      Array.from({ length: 5 }, () => allocateVisitQueueNumber(visitHospId, { startOfDay, endOfDay }, now))
+    );
+    expect([...nums].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
   });
 });

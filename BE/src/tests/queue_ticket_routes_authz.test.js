@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import router from '../routes/queueTicket.routes.js';
 import { formatSseEvent, publishQueueEvent, subscribeQueueEvents } from '../services/queueEvents.service.js';
-import { streamEvents } from '../controllers/queueTicket.controller.js';
+import { streamEvents, getMine } from '../controllers/queueTicket.controller.js';
+import { QueueTicket } from '../models/queueTicket.model.js';
 
 // Middleware phân quyền của route (phần tử đầu, sau `router.use(protect)`)
 const authzOf = (method, path) => {
@@ -98,5 +99,26 @@ describe('Phân quyền route số thứ tự tiếp đón (/api/v1/queue-ticket
     patientStream.req.emit('close');
     publishQueueEvent('hosp-sse-1', { type: 'ticket.taken', number: 8 });
     expect(nurseStream.res.chunks.length).toBe(beforeCloseCount);
+  });
+
+  it('getMine xử lý an toàn khi req.user.hospitalId null và chưa có số trong ngày', async () => {
+    const origFindOne = QueueTicket.findOne;
+    QueueTicket.findOne = () => ({ sort: () => ({ lean: async () => null }) });
+    try {
+      const req = { user: { id: 'u1', role: 'patient', hospitalId: null }, query: {}, body: {} };
+      const res = {
+        statusCode: 0,
+        body: null,
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+      };
+      let nextErr = null;
+      await getMine(req, res, (err) => { nextErr = err; });
+      expect(nextErr).toBeNull();
+      expect(res.statusCode).toBe(200);
+      expect(res.body.data).toEqual({ ticket: null, needHospital: true, assignedHospitalId: null });
+    } finally {
+      QueueTicket.findOne = origFindOne;
+    }
   });
 });

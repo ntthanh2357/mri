@@ -28,9 +28,10 @@ describe('Quyền đọc tệp y tế /api/v1/storage/files (P1-8)', () => {
     expect(canAccessStoredFile(file, user, ['hospital-B'])).toBe(false);
   });
 
-  it('nhân viên không được gán bệnh viện bị từ chối', () => {
+  it('Single-Hospital: nhân viên y tế hợp lệ không cần hospitalId vẫn đọc được tệp có chủ sở hữu; vai trò ngoài lâm sàng bị từ chối', () => {
     const file = { patientId: 'patient-1' };
-    expect(canAccessStoredFile(file, { id: 'doctor-1', role: 'doctor', hospitalId: null }, ['hospital-A'])).toBe(false);
+    expect(canAccessStoredFile(file, { id: 'doctor-1', role: 'doctor', hospitalId: null }, ['hospital-A'])).toBe(true);
+    expect(canAccessStoredFile(file, { id: 'guest-1', role: 'unknown_role', hospitalId: 'hospital-A' }, ['hospital-A'])).toBe(false);
   });
 
   it('tệp do chính nhân viên cùng viện tải lên vẫn đọc được (qua uploadedBy)', () => {

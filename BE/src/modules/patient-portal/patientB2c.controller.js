@@ -8,6 +8,13 @@ import crypto from "crypto";
 import { Hospital } from "../hospital/models/hospital.model.js";
 import { createReportToken, verifyReportToken, loadReportImages, buildImagingReportPdf } from "../../services/reportPdf.service.js";
 import { getPdfSigner } from "../../services/pdfSignature.service.js";
+import { canPatientAccessImaging } from "../../utils/patientScope.util.js";
+
+const ensureStaffSameHospital = (reqUser) => {
+  if (!reqUser || reqUser.role === "patient") return true;
+  // Single-Hospital v3.5: chặn system_admin/admin theo SoD, cho phép nhân viên bệnh viện
+  return !["admin", "system_admin"].includes(reqUser.role);
+};
 
 // ─── H.1 — Xem ảnh kết quả MRI đại diện (cho bệnh nhân) ─────────────────────
 // @route GET /api/v1/patient-b2c/imaging/:imagingResultId
@@ -15,35 +22,34 @@ import { getPdfSigner } from "../../services/pdfSignature.service.js";
 export const getPatientMriResult = async (req, res) => {
   try {
     const { imagingResultId } = req.params;
-    const patientId = req.user.id;
 
-    // Lấy kết quả imaging
-    const imaging = await ImagingResult.findById(imagingResultId).lean();
+    // Lấy kết quả imaging (bypassPatientIsolation vì ImagingResult không có trường patientId trực tiếp)
+    const imaging = await ImagingResult.findById(imagingResultId).setOptions({ bypassPatientIsolation: true }).lean();
     if (!imaging) return errorResponse(res, "Không tìm thấy kết quả MRI.", 404);
 
-    // Kiểm tra quyền — chỉ bệnh nhân sở hữu mới được xem
+    // Kiểm tra quyền — bệnh nhân chỉ xem kết quả của mình; nhân viên chỉ xem kết quả cùng bệnh viện
     if (req.user.role === "patient") {
-      const user = await User.findById(patientId).lean();
-      const isMine = user?.profile?.medicalId && user.profile.medicalId === imaging.medicalId;
+      const isMine = await canPatientAccessImaging(req.user, imaging);
       if (!isMine) return errorResponse(res, "Bạn không có quyền xem kết quả này.", 403);
+    } else if (!ensureStaffSameHospital(req.user, imaging)) {
+      return errorResponse(res, "Tài khoản Quản trị Hệ thống không có quyền truy cập kết quả lâm sàng bệnh nhân.", 403);
     }
 
-    // H.1 — Trả về phiên bản đời thường cho bệnh nhân (không lộ toàn bộ lâm sàng)
+    // H.1 — Trả về phiên bản đời thường cho bệnh nhân (không lộ AI chưa ký duyệt trước khi bác sĩ xác nhận)
+    const canExposeFindings = req.user.role !== "patient" || Boolean(imaging.isSigned);
     const patientView = {
       id: imaging._id,
       orderDate: imaging.orderDate,
       procedure: imaging.procedure,
       reportDate: imaging.reportDate,
       radiologist: imaging.radiologist,
-      // Ảnh đại diện (từ C.7)
-      representativeSliceUrl: imaging.representativeSliceUrl || null,
-      // Báo cáo AI dạng đời thường (nếu có)
-      aiSummary: imaging.aiReport
+      // Ảnh đại diện & báo cáo AI chỉ trả cho bệnh nhân sau khi bác sĩ đã ký duyệt
+      representativeSliceUrl: canExposeFindings ? (imaging.representativeSliceUrl || null) : null,
+      aiSummary: canExposeFindings && imaging.aiReport
         ? {
             tumorVolumeCm3: imaging.aiReport.tumorVolumeCm3 || null,
             midlineShiftMm: imaging.aiReport.midlineShiftMm || null,
             malignancyLevel: imaging.aiReport.malignancyLevel || null,
-            // Mô tả đơn giản cho bệnh nhân
             plainDescription: generatePatientFriendlyDescription(imaging.aiReport),
           }
         : null,
@@ -66,13 +72,14 @@ export const downloadPatientReport = async (req, res) => {
   try {
     const { imagingResultId } = req.params;
 
-    const imaging = await ImagingResult.findById(imagingResultId).lean();
+    const imaging = await ImagingResult.findById(imagingResultId).setOptions({ bypassPatientIsolation: true }).lean();
     if (!imaging) return errorResponse(res, "Không tìm thấy kết quả MRI.", 404);
 
     if (req.user.role === "patient") {
-      const user = await User.findById(req.user.id).lean();
-      const isMine = user?.profile?.medicalId === imaging.medicalId;
+      const isMine = await canPatientAccessImaging(req.user, imaging);
       if (!isMine) return errorResponse(res, "Bạn không có quyền tải báo cáo này.", 403);
+    } else if (!ensureStaffSameHospital(req.user, imaging)) {
+      return errorResponse(res, "Tài khoản Quản trị Hệ thống không có quyền truy cập kết quả lâm sàng bệnh nhân.", 403);
     }
 
     if (!imaging.isSigned) {
@@ -120,7 +127,7 @@ export const streamImagingReportPdf = async (req, res) => {
     return errorResponse(res, "Liên kết tải báo cáo đã hết hạn hoặc không hợp lệ. Vui lòng bấm tải lại.", 401);
   }
   try {
-    const imaging = await ImagingResult.findById(payload.rid).lean();
+    const imaging = await ImagingResult.findById(payload.rid).setOptions({ bypassPatientIsolation: true }).lean();
     if (!imaging) return errorResponse(res, "Không tìm thấy kết quả chụp.", 404);
     if (!imaging.isSigned) return errorResponse(res, "Báo cáo chưa được bác sĩ ký duyệt. Không thể tải PDF.", 400);
 
@@ -151,19 +158,21 @@ export const generateShareQr = async (req, res) => {
     const { imagingResultId } = req.params;
     const { expireDays = 30 } = req.body;
 
-    const imaging = await ImagingResult.findById(imagingResultId).lean();
+    const imaging = await ImagingResult.findById(imagingResultId).setOptions({ bypassPatientIsolation: true }).lean();
     if (!imaging) return errorResponse(res, "Không tìm thấy kết quả MRI.", 404);
+
+    // Kiểm tra quyền bệnh nhân / nhân viên TRƯỚC khi kiểm tra trạng thái ký (chống oracle IDOR)
+    if (req.user.role === "patient") {
+      const isMine = await canPatientAccessImaging(req.user, imaging);
+      if (!isMine) {
+        return errorResponse(res, "Bạn không có quyền chia sẻ kết quả này.", 403);
+      }
+    } else if (!ensureStaffSameHospital(req.user, imaging)) {
+      return errorResponse(res, "Tài khoản Quản trị Hệ thống không có quyền truy cập kết quả lâm sàng bệnh nhân.", 403);
+    }
 
     if (!imaging.isSigned) {
       return errorResponse(res, "Kết quả chưa được bác sĩ ký duyệt. Không thể chia sẻ.", 400);
-    }
-
-    // Kiểm tra quyền bệnh nhân
-    if (req.user.role === "patient") {
-      const user = await User.findById(req.user.id).lean();
-      if (user?.profile?.medicalId !== imaging.medicalId) {
-        return errorResponse(res, "Bạn không có quyền chia sẻ kết quả này.", 403);
-      }
     }
 
     // H.3 — Tạo token chia sẻ ngẫu nhiên (không cần đăng nhập)
@@ -175,7 +184,7 @@ export const generateShareQr = async (req, res) => {
     await ImagingResult.findByIdAndUpdate(imagingResultId, {
       shareToken,
       shareTokenExpiresAt: expiresAt,
-    });
+    }).setOptions({ bypassPatientIsolation: true });
 
     const baseUrl = process.env.FRONTEND_URL || "http://localhost:3000";
     const shareUrl = `${baseUrl}/shared-result/${shareToken}`;
@@ -211,7 +220,7 @@ export const viewSharedResult = async (req, res) => {
   try {
     const { shareToken } = req.params;
 
-    const imaging = await ImagingResult.findOne({ shareToken }).setOptions({ bypassTenancy: true }).lean();
+    const imaging = await ImagingResult.findOne({ shareToken }).setOptions({ bypassPatientIsolation: true }).lean();
     if (!imaging) return errorResponse(res, "Link chia sẻ không hợp lệ hoặc đã hết hạn.", 404);
 
     if (imaging.shareTokenExpiresAt && new Date() > imaging.shareTokenExpiresAt) {
@@ -254,20 +263,17 @@ export const bookFollowUp = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(String(targetHospitalId))) {
       return errorResponse(res, "Cơ sở y tế không hợp lệ.", 400);
     }
-    const { Hospital } = await import("../../models/hospital.model.js");
     const hospitalExists = await Hospital.exists({ _id: targetHospitalId });
     if (!hospitalExists) return errorResponse(res, "Không tìm thấy cơ sở y tế đã chọn.", 400);
     // Bác sĩ chọn phải là bác sĩ của đúng cơ sở đó (trước đây nhận mọi doctorId client gửi)
     if (doctorId) {
-      const { User } = await import("../../models/user.model.js");
       const doctor = mongoose.Types.ObjectId.isValid(String(doctorId))
-        ? await User.findOne({ _id: doctorId, hospitalId: targetHospitalId, role: { $in: ["doctor", "department_head", "radiologist"] }, isDeleted: { $ne: true } }).select("_id").setOptions({ bypassTenancy: true }).lean()
+        ? await User.findOne({ _id: doctorId, hospitalId: targetHospitalId, role: { $in: ["doctor", "department_head", "radiologist"] }, isDeleted: { $ne: true } }).select("_id").setOptions({ bypassPatientIsolation: true }).lean()
         : null;
       if (!doctor) return errorResponse(res, "Bác sĩ đã chọn không thuộc cơ sở y tế này.", 400);
     }
 
     // Tạo Visit mới với trạng thái đặt lịch
-    const { Visit } = await import("../../models/visit.model.js");
     const newVisit = new Visit({
       hospitalId: targetHospitalId,
       patientId,
@@ -298,30 +304,42 @@ export const bookFollowUp = async (req, res) => {
 export const getMyVisits = async (req, res) => {
   try {
     const patientId = req.user.id;
-    const { page = 1, limit = 10 } = req.query;
+    const pageNum = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limitNum = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
 
     const total = await Visit.countDocuments({ patientId });
     const visits = await Visit.find({ patientId })
       .populate("doctorId", "profile.name profile.specialty")
       .populate("mriOrder.imagingResultId", "procedure reportDate isSigned")
       .sort({ createdAt: -1 })
-      .skip((parseInt(page) - 1) * parseInt(limit))
-      .limit(parseInt(limit))
+      .skip((pageNum - 1) * limitNum)
+      .limit(limitNum)
       .lean();
 
-    // Bổ sung thông tin AI job nếu có
-    const enrichedVisits = await Promise.all(visits.map(async (v) => {
-      const aiJob = await AiJob.findOne({ visitId: v._id })
-        .select("status progress currentStep completedAt")
-        .lean();
-      return { ...v, aiJob: aiJob || null };
+    // Batch-fetch AI jobs (khử N+1 query loop)
+    const visitIds = visits.map((v) => v._id);
+    const aiJobs = visitIds.length > 0
+      ? await AiJob.find({ visitId: { $in: visitIds } })
+          .setOptions({ bypassPatientIsolation: true })
+          .select("visitId status progress currentStep completedAt")
+          .sort({ createdAt: -1 })
+          .lean()
+      : [];
+    const aiJobByVisitId = new Map();
+    for (const job of aiJobs) {
+      const key = String(job.visitId);
+      if (!aiJobByVisitId.has(key)) aiJobByVisitId.set(key, job);
+    }
+    const enrichedVisits = visits.map((v) => ({
+      ...v,
+      aiJob: aiJobByVisitId.get(String(v._id)) || null,
     }));
 
     return successResponse(res, {
       visits: enrichedVisits,
       total,
-      page: parseInt(page),
-      totalPages: Math.ceil(total / parseInt(limit)),
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum),
     }, "Lấy lịch sử khám thành công.");
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);

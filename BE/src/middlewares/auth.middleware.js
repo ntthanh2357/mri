@@ -52,29 +52,19 @@ export const protect = async (req, res, next) => {
         return;
       }
 
-      // Check if hospital is deactivated/locked or subscription has expired (với Hospital Cache)
+      // Kiểm tra trạng thái hoạt động của cơ sở y tế (bỏ giới hạn gói thuê bao SaaS trong mô hình 1 bệnh viện)
       if (user.hospitalId) {
         let hospital = authCache.getHospitalAuth(user.hospitalId);
         if (!hospital) {
-          hospital = await Hospital.findById(user.hospitalId).select("isActive subscriptionExpiresAt subscriptionStatus").lean();
+          hospital = await Hospital.findById(user.hospitalId).select("isActive").lean();
           if (hospital) {
             authCache.setHospitalAuth(user.hospitalId, hospital, 120000); // Cache 120s
           }
         }
 
-        if (hospital) {
-          if (hospital.isActive === false) {
-            res.status(403).json({ message: "Bệnh viện của bạn đang bị khóa. Vui lòng liên hệ quản trị viên." });
-            return;
-          }
-          const now = new Date();
-          const hasExpired = hospital.subscriptionExpiresAt && new Date(hospital.subscriptionExpiresAt) < now;
-          const isSuspended = hospital.subscriptionStatus === "suspended" || hospital.subscriptionStatus === "expired";
-          
-          if ((hasExpired || isSuspended) && !["admin", "system_admin"].includes(decoded.role)) {
-            res.status(403).json({ message: "Gói đăng ký dịch vụ của bệnh viện đã hết hạn hoặc bị tạm ngưng. Vui lòng liên hệ quản trị viên để gia hạn." });
-            return;
-          }
+        if (hospital && hospital.isActive === false) {
+          res.status(403).json({ message: "Hệ thống bệnh viện đang tạm ngừng bảo trì. Vui lòng liên hệ Quản trị Hệ thống." });
+          return;
         }
       }
 
@@ -83,6 +73,21 @@ export const protect = async (req, res, next) => {
       if (user.tokenVersion !== tokenVersionInJwt) {
         res.status(401).json({ message: "Phiên đăng nhập đã hết hạn hoặc đã bị đăng xuất trên các thiết bị khác." });
         return;
+      }
+
+      // Scoped activation token: tài khoản nhân viên chưa kích hoạt CHỈ được gọi PUT /auth/password hoặc GET /auth/me
+      if (decoded.purpose === "activate") {
+        const fullPath = `${req.baseUrl || ""}${req.path || ""}`.replace(/\/+$/, "");
+        const allowedForActivation =
+          (req.method === "PUT" && fullPath.endsWith("/auth/password")) ||
+          (req.method === "GET" && fullPath.endsWith("/auth/me"));
+        if (!allowedForActivation) {
+          res.status(403).json({
+            code: "ACTIVATION_REQUIRED",
+            message: "Tài khoản nhân viên chưa kích hoạt. Vui lòng đổi mật khẩu lần đầu trước khi sử dụng hệ thống.",
+          });
+          return;
+        }
       }
 
       // Add user info to request with full clinical profile & emergency duty status
@@ -106,10 +111,8 @@ export const protect = async (req, res, next) => {
         dutyRole: hasActiveEmergencyShift ? "emergency" : null
       };
 
-      const isSuperAdmin = req.user.role === "admin" || req.user.role === "system_admin";
       tenantStorage.run({
         hospitalId: req.user.hospitalId,
-        isSuperAdmin,
         role: req.user.role,
         userId: decoded.id
       }, () => {
@@ -145,7 +148,7 @@ export const optionalProtect = async (req, res, next) => {
         }
       }
 
-      if (user && !user.isLocked && !user.isDeleted) {
+      if (decoded.purpose !== "activate" && user && !user.isLocked && !user.isDeleted) {
         const tokenVersionInJwt = decoded.tokenVersion !== undefined ? decoded.tokenVersion : 0;
         if (user.tokenVersion === tokenVersionInJwt) {
           req.user = decoded;
@@ -160,10 +163,8 @@ export const optionalProtect = async (req, res, next) => {
   }
   
   if (req.user) {
-    const isSuperAdmin = req.user.role === "admin" || req.user.role === "system_admin";
     tenantStorage.run({
       hospitalId: req.user.hospitalId || null,
-      isSuperAdmin,
       role: req.user.role,
       userId: req.user.id
     }, () => {
@@ -174,12 +175,12 @@ export const optionalProtect = async (req, res, next) => {
   }
 };
 
-// Tài khoản quản trị nền tảng (admin, system_admin) không gắn bệnh viện và không truy cập dữ liệu lâm sàng
-// của bệnh nhân (RELEASE_v3.4). Đặt sau protect ở các router lâm sàng.
-export const PLATFORM_ADMIN_ROLES = ["admin", "system_admin"];
+// Tài khoản Quản trị Hệ thống / CNTT (system_admin và bí danh cũ admin) không truy cập dữ liệu lâm sàng
+// của bệnh nhân (Separation of Duties). Đặt sau protect ở các router lâm sàng.
+export const PLATFORM_ADMIN_ROLES = ["system_admin", "admin"];
 export const denyPlatformAdmin = (req, res, next) => {
   if (PLATFORM_ADMIN_ROLES.includes(req.user?.role)) {
-    return res.status(403).json({ success: false, message: "Tài khoản quản trị nền tảng không truy cập dữ liệu lâm sàng của bệnh nhân." });
+    return res.status(403).json({ success: false, message: "Tài khoản Quản trị Hệ thống (CNTT) không được phép truy cập hồ sơ bệnh án lâm sàng." });
   }
   return next();
 };

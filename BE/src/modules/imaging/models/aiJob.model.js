@@ -1,5 +1,5 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 /**
  * AiJob — Theo dõi tiến trình AI pipeline (Module C.8, C.9)
@@ -7,8 +7,8 @@ import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
  */
 const aiJobSchema = new Schema(
   {
-    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: true, index: true },
-    visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true, index: true },
+    hospitalId: { type: Schema.Types.ObjectId, ref: 'Hospital', required: false, default: null },
+    visitId: { type: Schema.Types.ObjectId, ref: 'Visit', required: true },
     imagingResultId: { type: Schema.Types.ObjectId, ref: 'ImagingResult', default: null },
     studyId: { type: Schema.Types.ObjectId, ref: 'DicomStudy', default: null },
     triggeredBy: { type: Schema.Types.ObjectId, ref: 'User', default: null }, // KTV kích hoạt
@@ -52,8 +52,10 @@ const aiJobSchema = new Schema(
   { timestamps: true }
 );
 
-aiJobSchema.index({ hospitalId: 1, status: 1, priority: 1 });
-aiJobSchema.plugin(tenancyPlugin);
+aiJobSchema.index({ status: 1, priority: 1 });
+aiJobSchema.index({ visitId: 1, status: 1 });
+aiJobSchema.index({ imagingResultId: 1, status: 1 });
+aiJobSchema.plugin(patientIsolationPlugin);
 
 export const AiJob = model("AiJob", aiJobSchema);
 export default AiJob;

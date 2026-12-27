@@ -39,16 +39,21 @@ export const submitScreeningChecklist = async (req, res) => {
     let riskLevel = 'low';
     const riskFactors = [];
 
+    const rawGfr = (gfrLevel !== undefined && gfrLevel !== null && String(gfrLevel).trim() !== "")
+      ? Number(gfrLevel)
+      : null;
+    const parsedGfr = Number.isFinite(rawGfr) ? rawGfr : null;
+
     if (contrastAllergy === 'yes') {
       riskLevel = 'high';
       riskFactors.push("Có tiền sử dị ứng thuốc cản quang");
     }
-    if (gfrLevel !== undefined && gfrLevel !== null && gfrLevel < 30) {
+    if (parsedGfr !== null && parsedGfr < 30) {
       riskLevel = 'high';
-      riskFactors.push(`Chức năng thận suy giảm nặng (eGFR = ${gfrLevel} mL/min/1.73m²)`);
-    } else if (gfrLevel !== undefined && gfrLevel !== null && gfrLevel < 60) {
+      riskFactors.push(`Chức năng thận suy giảm nặng (eGFR = ${parsedGfr} mL/min/1.73m²)`);
+    } else if (parsedGfr !== null && parsedGfr < 60) {
       if (riskLevel !== 'high') riskLevel = 'moderate';
-      riskFactors.push(`Chức năng thận suy giảm nhẹ/trung bình (eGFR = ${gfrLevel} mL/min/1.73m²)`);
+      riskFactors.push(`Chức năng thận suy giảm nhẹ/trung bình (eGFR = ${parsedGfr} mL/min/1.73m²)`);
     }
     if (isPregnant) {
       if (riskLevel !== 'high') riskLevel = 'moderate';
@@ -83,7 +88,7 @@ export const submitScreeningChecklist = async (req, res) => {
     const prev = consentForm.toObject().allergyChecklist || {};
     consentForm.allergyChecklist = {
       contrastAllergy,
-      gfrLevel: gfrLevel !== undefined ? Number(gfrLevel) : null,
+      gfrLevel: parsedGfr,
       isPregnant: Boolean(isPregnant),
       isBreastfeeding: Boolean(isBreastfeeding),
       kidneyDisease: Boolean(kidneyDisease),
@@ -153,7 +158,7 @@ export const overrideChecklistRisk = async (req, res) => {
     consentForm.doctorOverrideReason = overrideReason;
     consentForm.doctorOverrideByUserId = req.user.id;
     consentForm.doctorSigned = true;
-    consentForm.doctorSignature = req.user.name || "Bác sĩ chỉ định";
+    consentForm.doctorSignature = req.user.profile?.name || req.user.profile?.fullName || req.user.name || "Bác sĩ chỉ định";
     consentForm.isBlockedByChecklist = false; // Mở chặn
     await consentForm.save();
     await logContrast(AUDIT_ACTIONS.CONTRAST_RISK_OVERRIDDEN, req, consentForm._id,
@@ -171,10 +176,10 @@ export const overrideChecklistRisk = async (req, res) => {
 // @access Private
 export const signPatientConsent = async (req, res) => {
   try {
-    const consentForm = await ConsentForm.findOne({
-      _id: req.params.id,
-      hospitalId: req.user.hospitalId
-    });
+    const lookupFilter = req.user.role === "patient"
+      ? { _id: req.params.id, patientId: req.user.id }
+      : { _id: req.params.id, hospitalId: req.user.hospitalId };
+    const consentForm = await ConsentForm.findOne(lookupFilter);
     if (!consentForm) return errorResponse(res, "Không tìm thấy phiếu đồng thuận.", 404);
     // Tài khoản bệnh nhân chỉ ký phiếu của chính mình (cùng viện không có nghĩa là cùng người)
     if (req.user.role === "patient" && String(consentForm.patientId || "") !== String(req.user.id)) {
@@ -192,10 +197,19 @@ export const signPatientConsent = async (req, res) => {
     const { patientName } = req.body;
     if (!patientName) return errorResponse(res, "Thiếu họ tên người ký xác nhận.", 400);
 
+    const now = new Date();
     // Ghi nguyên tử: hai lần ký đồng thời thì chỉ một lần được ghi
     const signed = await ConsentForm.findOneAndUpdate(
       { _id: consentForm._id, hospitalId: consentForm.hospitalId, patientSigned: { $ne: true } },
-      { $set: { patientSigned: true, patientSignature: patientName, signedAt: new Date() } },
+      {
+        $set: {
+          patientSigned: true,
+          patientSignature: patientName,
+          patientSignatureKind: req.body?.patientSignatureKind || "typed",
+          patientSignedAt: now,
+          signedAt: now,
+        },
+      },
       { new: true }
     );
     if (!signed) return errorResponse(res, "Phiếu đồng thuận này đã được ký.", 409);
@@ -211,11 +225,12 @@ export const signPatientConsent = async (req, res) => {
 // @access Private
 export const getConsentByVisit = async (req, res) => {
   try {
-    const consent = await ConsentForm.findOne({
-      visitId: req.params.visitId,
-      hospitalId: req.user.hospitalId,
-      procedureName: "Tiêm thuốc cản quang Gadolinium"
-    }).populate("doctorOverrideByUserId", "profile.name profile.fullName");
+    const query = req.user.role === "patient"
+      ? { visitId: req.params.visitId, procedureName: "Tiêm thuốc cản quang Gadolinium" }
+      : { visitId: req.params.visitId, hospitalId: req.user.hospitalId, procedureName: "Tiêm thuốc cản quang Gadolinium" };
+    const consent = await ConsentForm.findOne(query)
+      
+      .populate("doctorOverrideByUserId", "profile.name profile.fullName");
 
     // Bệnh nhân chỉ xem được phiếu của chính mình
     if (req.user.role === "patient" && consent && String(consent.patientId) !== String(req.user.id)) {

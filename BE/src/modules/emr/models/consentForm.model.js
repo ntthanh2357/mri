@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const consentFormSchema = new Schema(
   {
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: 'Hospital',
-      required: true,
-      index: true
+      required: false, default: null
     },
     medicalRecordId: {
       type: Schema.Types.ObjectId,
@@ -84,7 +83,9 @@ const consentFormSchema = new Schema(
   }
 );
 
-consentFormSchema.plugin(tenancyPlugin);
+consentFormSchema.index({ medicalRecordId: 1, createdAt: -1 });
+consentFormSchema.index({ patientId: 1, createdAt: -1 });
+consentFormSchema.plugin(patientIsolationPlugin);
 
 export const ConsentForm = model("ConsentForm", consentFormSchema);
 export default ConsentForm;

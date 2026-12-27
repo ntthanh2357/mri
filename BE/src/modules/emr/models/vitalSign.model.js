@@ -1,12 +1,11 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const vitalSignSchema = new Schema({
   hospitalId: {
     type: Schema.Types.ObjectId,
     ref: "Hospital",
-    required: true,
-    index: true
+    required: false, default: null
   },
   patient_id: { 
     type: Schema.Types.ObjectId, 
@@ -45,7 +44,8 @@ const vitalSignSchema = new Schema({
   timestamps: true
 });
 
-vitalSignSchema.plugin(tenancyPlugin);
+vitalSignSchema.index({ patient_id: 1, recorded_at: -1 });
+vitalSignSchema.plugin(patientIsolationPlugin);
 
 export const VitalSign = model("VitalSign", vitalSignSchema, "vital_signs");
 export default VitalSign;

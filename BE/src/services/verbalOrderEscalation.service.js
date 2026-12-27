@@ -28,7 +28,7 @@ const notifyPrescriberAndHeads = async ({ hospitalId, order, recordId, title, me
 // instance không giành được thì bỏ qua, nên cảnh báo chỉ gửi đúng một lần.
 const processStage = async ({ now, elemFilter, isDue, stampField, onClaimed }) => {
   const records = await MedicalRecord.find({ verbalOrders: { $elemMatch: elemFilter } })
-    .setOptions({ bypassTenancy: true })
+    
     .select("hospitalId patientName verbalOrders")
     .lean();
 
@@ -39,7 +39,7 @@ const processStage = async ({ now, elemFilter, isDue, stampField, onClaimed }) =
         { _id: record._id, verbalOrders: { $elemMatch: { _id: order._id, [stampField]: null } } },
         { $set: { [`verbalOrders.$.${stampField}`]: now } }
       )
-        .setOptions({ bypassTenancy: true })
+        
         .select("_id");
       if (!claimed) continue;
       await onClaimed(record, order);

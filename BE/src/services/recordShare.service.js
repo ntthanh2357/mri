@@ -118,7 +118,7 @@ export const revokeShare = async (patientId, shareId, now = new Date()) => {
  * Tên lấy thẳng từ DB: `req.user.profile` có lúc rỗng vì bộ nhớ đệm đăng nhập chỉ giữ bản rút gọn trong 60 giây sau khi đăng nhập.
  */
 export const staffViewerOf = async (reqUser) => {
-  const user = await User.findById(reqUser.id).select("profile.name profile.fullName").setOptions({ bypassTenancy: true }).lean();
+  const user = await User.findById(reqUser.id).select("profile.name profile.fullName").lean();
   return { userId: reqUser.id, name: user?.profile?.name || user?.profile?.fullName || "Nhân viên y tế", role: reqUser.role };
 };
 
@@ -156,7 +156,7 @@ export const signedInUserId = async (authorization) => {
   if (typeof authorization !== "string" || !authorization.startsWith("Bearer ")) return null;
   try {
     const decoded = jwt.verify(authorization.slice(7), getJwtSecret(), { algorithms: ["HS256"] });
-    const user = await User.findById(decoded.id).select("tokenVersion isLocked").setOptions({ bypassTenancy: true }).lean();
+    const user = await User.findById(decoded.id).select("tokenVersion isLocked").lean();
     // tài khoản bị khoá hoặc đã "đăng xuất mọi thiết bị" (tokenVersion đổi) thì coi như chưa đăng nhập
     if (!user || user.isLocked || (user.tokenVersion || 0) !== (decoded.tokenVersion ?? 0)) return null;
     return String(decoded.id);

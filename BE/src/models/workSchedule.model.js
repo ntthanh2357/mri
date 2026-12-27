@@ -5,19 +5,16 @@ const workScheduleSchema = new Schema(
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: "Hospital",
-      required: true,
-      index: true,
+      required: false, default: null,
     },
     staffId: {
       type: Schema.Types.ObjectId,
       ref: "User",
       required: true,
-      index: true,
     },
     date: {
       type: Date,
       required: true,
-      index: true,
     },
     shift: {
       type: String,
@@ -60,8 +57,8 @@ const workScheduleSchema = new Schema(
   }
 );
 
-// Compound index to quickly find schedules for a hospital in a date range
-workScheduleSchema.index({ hospitalId: 1, date: 1 });
+// Single-Hospital ESR index: tra cứu lịch trực theo khoảng ngày
+workScheduleSchema.index({ date: 1 });
 // Avoid duplicate shifts for the same staff member on the same date
 workScheduleSchema.index({ staffId: 1, date: 1, shift: 1 }, { unique: true });
 

@@ -1,13 +1,12 @@
 import { Schema, model } from "mongoose";
-import { tenancyPlugin } from "../../../plugins/tenancy.plugin.js";
+import { patientIsolationPlugin } from "../../../plugins/patientIsolation.plugin.js";
 
 const imagingResultSchema = new Schema(
   {
     hospitalId: {
       type: Schema.Types.ObjectId,
       ref: 'Hospital',
-      required: true,
-      index: true,
+      required: false, default: null,
     },
     medicalId: {
       type: String,
@@ -244,14 +243,25 @@ const imagingResultSchema = new Schema(
         addedAt: { type: Date, default: Date.now },
         signatureHash: { type: String, default: '' }
       }
-    ]
+    ],
+    // Chia sẻ QR ngắn hạn & đường dẫn báo cáo PDF cho bệnh nhân (UC-PAT-08 / H.2 / H.3)
+    shareToken: { type: String, default: null, index: true },
+    shareTokenExpiresAt: { type: Date, default: null },
+    patientReportPdfUrl: { type: String, default: null },
   },
   {
     timestamps: true,
   }
 );
 
-imagingResultSchema.plugin(tenancyPlugin);
+imagingResultSchema.index({ medicalId: 1, reportDate: -1, createdAt: -1 });
+imagingResultSchema.index({ createdAt: -1 });
+imagingResultSchema.index({ isSigned: 1, aiStatus: 1 });
+imagingResultSchema.index({ visitId: 1 });
+imagingResultSchema.index({ studyId: 1 }, { sparse: true });
+imagingResultSchema.index({ reportDate: -1 });
+
+imagingResultSchema.plugin(patientIsolationPlugin);
 
 export const ImagingResult = model("ImagingResult", imagingResultSchema);
 export default ImagingResult;

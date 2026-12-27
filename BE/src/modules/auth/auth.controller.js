@@ -1,3 +1,6 @@
+import { getApps } from "firebase-admin";
+import { getAuth as getFirebaseAdminAuth } from "firebase-admin/auth";
+import "../../config/firebase.js";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { User } from "./models/user.model.js";
@@ -16,11 +19,7 @@ import { issueStepUpOtp, verifyStepUpCode } from "../../services/stepUp.service.
 import { hashAccountOtp, accountOtpMatches, OTP_SECRET_FIELDS } from "../../utils/accountOtp.util.js";
 import { passwordPolicyError } from "../../utils/passwordPolicy.util.js";
 
-const hashPhone = (phone) => {
-  if (!phone) return null;
-  const salt = process.env.PHONE_SALT || "neuroscan_phone_salt";
-  return crypto.createHmac("sha256", salt).update(phone).digest("hex");
-};
+import { hashPhone } from "../../utils/piiHash.util.js";
 
 // Cửa sau cho môi trường phát triển (mã 123456, trả OTP trong response): chỉ bật khi đặt rõ
 // ENABLE_DEBUG_OTP=true. Không dựa vào NODE_ENV!==production: staging cấu hình sai sẽ bị chiếm tài khoản.
@@ -77,10 +76,27 @@ const generateAccessToken = (userId, role, tokenVersion, hospitalId) => {
   return jwt.sign({ id: userId, role, tokenVersion, hospitalId }, secret, { expiresIn: "1h", algorithm: "HS256" });
 };
 
+// Scoped short-lived token ONLY for first-time staff password activation (cannot access clinical/admin APIs)
+const generateActivationToken = (userId, role, tokenVersion, hospitalId) => {
+  const secret = getJwtSecret();
+  return jwt.sign({ id: userId, role, tokenVersion, hospitalId, purpose: "activate" }, secret, { expiresIn: "15m", algorithm: "HS256" });
+};
+
 // Helper function to generate JWT Refresh Token
 const generateRefreshToken = (userId, role, tokenVersion, hospitalId) => {
   const secret = getRefreshSecret();
   return jwt.sign({ id: userId, role, tokenVersion, hospitalId }, secret, { expiresIn: "7d", algorithm: "HS256" });
+};
+
+const generatePending2FAToken = (userId, roleType = null) =>
+  jwt.sign({ uid: String(userId), roleType: roleType || null, purpose: "2fa" }, getJwtSecret(), { expiresIn: "10m", algorithm: "HS256" });
+
+const verifyPending2FAToken = (token) => {
+  const decoded = jwt.verify(String(token), getJwtSecret(), { algorithms: ["HS256"] });
+  if (decoded?.purpose !== "2fa" || !decoded?.uid) {
+    throw new Error("INVALID_2FA_TOKEN");
+  }
+  return decoded;
 };
 
 // QA-27 Phase 1: refresh token cho web chỉ đi qua cookie HttpOnly (JS trên trang không đọc được).
@@ -105,7 +121,7 @@ export const deliverRefreshToken = (req, res, refreshToken) => {
 // @access  Public (nhưng có guard cho hospital_admin)
 export const register = async (req, res) => {
   try {
-    const { email, password, role, name, phone, bhytNumber, licenseUrl, departmentId, specialty } = req.body;
+    const { email, password, role, name, phone, bhytNumber, licenseUrl, departmentId, specialty, privacyConsentAccepted, privacyPolicyVersion } = req.body;
     let { hospitalId } = req.body;
 
     // Validate inputs
@@ -119,13 +135,14 @@ export const register = async (req, res) => {
       return;
     }
 
-    // [P0-Pharmacist + Mini-PACS] Thêm "pharmacist", "radiologist", "department_head" vào danh sách role hợp lệ
-    const rolesAvailable = ["patient", "doctor", "radiologist", "department_head", "admin", "hospital_admin", "technician", "lab_technician", "nurse", "receptionist", "pharmacist"];
-    if (!rolesAvailable.includes(role)) {
+    // Không sinh mới vai trò kế thừa "admin" — chuẩn hóa sang "system_admin"
+    const normalizedRegisterRole = role === "admin" ? "system_admin" : role;
+    const rolesAvailable = ["patient", "doctor", "radiologist", "department_head", "system_admin", "hospital_admin", "technician", "lab_technician", "nurse", "receptionist", "pharmacist"];
+    if (!rolesAvailable.includes(normalizedRegisterRole)) {
       res.status(400).json({ message: "Vai trò (role) không hợp lệ." });
       return;
     }
-    if (!isRoleInScope(role)) {
+    if (!isRoleInScope(normalizedRegisterRole)) {
       res.status(400).json({ message: OUT_OF_SCOPE_ROLE_MESSAGE });
       return;
     }
@@ -137,31 +154,38 @@ export const register = async (req, res) => {
     if (req.user && req.user.role === "hospital_admin") {
       // [P0-Pharmacist + Mini-PACS] hospital_admin được cấp thêm tài khoản Dược sĩ, BS CĐHA, Trưởng khoa
       const staffOnlyRoles = ["doctor", "radiologist", "department_head", "nurse", "technician", "lab_technician", "receptionist", "pharmacist"];
-      if (!staffOnlyRoles.includes(role)) {
+      if (!staffOnlyRoles.includes(normalizedRegisterRole)) {
         res.status(403).json({ message: "Quản trị bệnh viện chỉ được tạo tài khoản bác sĩ, điều dưỡng, kỹ thuật viên, lễ tân, dược sĩ." });
         return;
       }
-      // Override hospitalId từ JWT, không tin dữ liệu client
-      hospitalId = req.user.hospitalId;
+      // Override hospitalId từ JWT hoặc bệnh viện duy nhất của hệ thống, không tin dữ liệu client
+      const { getPrimaryHospitalId } = await import("../hospital/hospitalConfig.service.js");
+      hospitalId = req.user.hospitalId || (await getPrimaryHospitalId()) || null;
     }
 
-    // Nếu caller là user thường (không phải admin hoặc hospital_admin) mà cố tạo role nhân viên hoặc admin
-    if (req.user && !["admin", "hospital_admin"].includes(req.user.role)) {
-      if (role !== "patient") {
+    // Nếu caller là user thường (không phải admin, system_admin hoặc hospital_admin) mà cố tạo role nhân viên hoặc admin
+    if (req.user && !["admin", "system_admin", "hospital_admin"].includes(req.user.role)) {
+      if (normalizedRegisterRole !== "patient") {
         res.status(403).json({ message: "Bạn không có quyền tạo tài khoản với vai trò này. Chỉ quản trị viên mới được tạo tài khoản nhân viên y tế." });
         return;
       }
     }
 
     // Nếu không có token (người dùng tự đăng ký), CHỈ CHO PHÉP TẠO ROLE PATIENT
-    if (!req.user && role !== "patient") {
+    if (!req.user && normalizedRegisterRole !== "patient") {
       res.status(403).json({ message: "Bạn không có quyền tạo tài khoản với vai trò này. Chỉ có thể tạo tài khoản bệnh nhân (patient)." });
+      return;
+    }
+    // Khoản 3 Điều 6 NĐ 356/2025/NĐ-CP: bắt buộc bệnh nhân tự đăng ký phải chủ động đồng ý chính sách bảo vệ DLCN (chặn cả khi bỏ trống trường)
+    if (!req.user && normalizedRegisterRole === "patient" && privacyConsentAccepted !== true) {
+      res.status(400).json({ message: "Vui lòng đồng ý với Chính sách bảo vệ dữ liệu cá nhân trước khi đăng ký tài khoản." });
       return;
     }
     // ────────────────────────────────────────────────────────────────────────
 
-    // Check if user already exists
-    const userExists = await User.findOne({ email });
+    // Check if user already exists (chuẩn hóa email thường + trim)
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const userExists = await User.findOne({ email: normalizedEmail });
     if (userExists) {
       res.status(400).json({ message: "Email này đã được đăng ký sử dụng." });
       return;
@@ -189,21 +213,31 @@ export const register = async (req, res) => {
 
     // Create new user
     const newUser = new User({
-      email,
+      email: normalizedEmail,
       phone: phone ? hashPhone(phone) : undefined,
       passwordHash,
-      role,
-      hospitalId: role !== "patient" ? hospitalId : undefined,
-      departmentId: departmentId || (role === "patient" ? undefined : "KUTN"),
+      role: normalizedRegisterRole,
+      hospitalId: normalizedRegisterRole !== "patient" && normalizedRegisterRole !== "system_admin" ? hospitalId : undefined,
+      departmentId: departmentId || (normalizedRegisterRole === "patient" || normalizedRegisterRole === "system_admin" ? undefined : "KUTN"),
       isVerified: isAutoVerified, // Bệnh nhân tự kích hoạt trong dev/demo
       otpCode: undefined,
       otpExpires: (isPatient && !isAutoVerified) ? otpExpires : undefined,
+      ...(privacyConsentAccepted === true
+        ? {
+            privacyConsent: {
+              accepted: true,
+              version: String(privacyPolicyVersion || "1.0").trim().slice(0, 32),
+              acceptedAt: new Date(),
+              ipAddress: req.ip || "",
+            },
+          }
+        : {}),
       profile: {
         name,
         photoUrl: "",
         specialty: specialty || "",
-        bhytNumber: role === "patient" ? bhytNumber || "" : "",
-        licenseUrl: ["doctor", "radiologist", "department_head"].includes(role) ? licenseUrl || "" : "",
+        bhytNumber: normalizedRegisterRole === "patient" ? bhytNumber || "" : "",
+        licenseUrl: ["doctor", "radiologist", "department_head"].includes(normalizedRegisterRole) ? licenseUrl || "" : "",
       },
     });
 
@@ -218,7 +252,7 @@ export const register = async (req, res) => {
         entityId: newUser._id,
         performedBy: req.user ? req.user.id : newUser._id,
         hospitalId: hospitalId || null,
-        details: `Tài khoản mới ${email} với vai trò ${role} đã được tạo cho bệnh viện ID ${hospitalId || "N/A"}`,
+        details: `Tài khoản mới ${normalizedEmail} với vai trò ${role} đã được tạo cho bệnh viện ID ${hospitalId || "N/A"}`,
       });
     } catch (logErr) {
       console.error("Lỗi ghi log đăng ký tài khoản:", logErr);
@@ -228,7 +262,7 @@ export const register = async (req, res) => {
     let emailSent = false;
     if (role === "patient" && !isAutoVerified) {
       try {
-        emailSent = await sendOtpEmail(email, otpCode);
+        emailSent = await sendOtpEmail(normalizedEmail, otpCode);
       } catch (emailErr) {
         console.error("Lỗi gửi email xác thực đăng ký:", emailErr);
       }
@@ -269,31 +303,20 @@ export const login = async (req, res) => {
       return;
     }
 
-    // Nếu nhập mã BV (VD: BV_003, BVBM) → tìm user qua hospital.code
-    let user;
-    const hospital = await Hospital.findOne({ code: email.trim().toUpperCase() }).lean();
-    if (hospital) {
-      if (hospital.status === "active") {
-        res.status(400).json({ message: "Tài khoản tạm thời đã hết hạn sử dụng. Vui lòng đăng nhập bằng Email đăng nhập chính thức của bệnh viện." });
-        return;
-      }
-      user = await User.findOne({ hospitalId: hospital._id, role: 'hospital_admin' }).select(OTP_SECRET_FIELDS);
-    } else {
-      user = await User.findOne({
-        $or: [
-          { email: email.toLowerCase() },
-          { phone: hashPhone(email) }
-        ]
-      }).select(OTP_SECRET_FIELDS);
-    }
+    // Single-Hospital v3.5: đăng nhập trực tiếp bằng email hoặc số điện thoại (tránh hashPhone khi đầu vào là email)
+    const cleanIdentifier = String(email).trim().toLowerCase();
+    const loginFilter = !cleanIdentifier.includes("@")
+      ? { $or: [{ email: cleanIdentifier }, { phone: hashPhone(email) }] }
+      : { email: cleanIdentifier };
+    const user = await User.findOne(loginFilter).select(OTP_SECRET_FIELDS);
     if (!user) {
       res.status(400).json({ message: "Email hoặc mật khẩu không chính xác." });
       return;
     }
 
-    // Reject login if account is locked permanently
-    if (user.isLocked) {
-      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa. Vui lòng liên hệ quản trị viên." });
+    // Reject login if account is locked permanently or deleted
+    if (user.isLocked || user.isDeleted) {
+      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
       return;
     }
 
@@ -306,23 +329,12 @@ export const login = async (req, res) => {
       return;
     }
 
-    // Reject login if user's hospital is deactivated, locked, or subscription has expired
+    // Kiểm tra trạng thái bảo trì của bệnh viện (Single-Hospital v3.5)
     if (user.hospitalId) {
-      const hospitalObj = await Hospital.findById(user.hospitalId).select("isActive subscriptionExpiresAt subscriptionStatus");
-      if (hospitalObj) {
-        if (hospitalObj.isActive === false) {
-          res.status(403).json({ message: "Bệnh viện của bạn đang bị khóa. Vui lòng liên hệ quản trị viên." });
-          return;
-        }
-        const now = new Date();
-        const hasExpired = hospitalObj.subscriptionExpiresAt && new Date(hospitalObj.subscriptionExpiresAt) < now;
-        const isSuspended = hospitalObj.subscriptionStatus === "suspended" || hospitalObj.subscriptionStatus === "expired";
-        if ((hasExpired || isSuspended) && !["admin", "system_admin"].includes(user.role)) {
-          res.status(403).json({
-            message: "Gói đăng ký dịch vụ của bệnh viện đã hết hạn hoặc bị tạm ngưng. Vui lòng liên hệ quản trị viên để gia hạn."
-          });
-          return;
-        }
+      const hospitalObj = await Hospital.findById(user.hospitalId).select("isActive").lean();
+      if (hospitalObj && hospitalObj.isActive === false) {
+        res.status(403).json({ message: "Hệ thống bệnh viện đang tạm ngừng bảo trì. Vui lòng liên hệ Quản trị Hệ thống." });
+        return;
       }
     }
 
@@ -369,14 +381,16 @@ export const login = async (req, res) => {
     // Phân tách nghiêm ngặt phân hệ đăng nhập (Strict Role Checking)
     if (roleType === 'patient' && user.role !== 'patient') {
       res.status(403).json({
-        message: "Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng chuyển sang tab 'Bác sĩ / Nhân viên' để đăng nhập.",
+        code: "WRONG_PORTAL_STAFF",
+        message: "Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng đăng nhập tại Cổng Nội bộ (/staff).",
       });
       return;
     }
 
     if (roleType === 'staff' && user.role === 'patient') {
       res.status(403).json({
-        message: "Tài khoản của bạn thuộc phân hệ Bệnh nhân. Vui lòng chuyển sang tab 'Dành cho Bệnh nhân' để đăng nhập.",
+        code: "WRONG_PORTAL_PATIENT",
+        message: "Tài khoản của bạn thuộc phân hệ Bệnh nhân. Vui lòng đăng nhập tại Cổng Bệnh nhân (/dang-nhap).",
       });
       return;
     }
@@ -387,8 +401,8 @@ export const login = async (req, res) => {
 
     // If patient requires verification and has provided the OTP code, verify it right here!
     if (requiresVerification && req.body.otp) {
-      const isMasterOtp = isDevOtpEnabled() && req.body.otp === "123456";
-      if (isMasterOtp || (accountOtpMatches(user.otpCode, user._id, req.body.otp) && user.otpExpires >= new Date())) {
+      const otpCheck = await verifyAccountOtp(user, String(req.body.otp));
+      if (otpCheck.ok) {
         user.isVerified = true;
         user.otpCode = undefined;
         user.otpExpires = undefined;
@@ -402,13 +416,13 @@ export const login = async (req, res) => {
             entity: "User",
             entityId: user._id,
             performedBy: user._id,
-            details: `Tài khoản bệnh nhân ${email} đã được kích hoạt thành công qua OTP tại bước đăng nhập.`,
+            details: `Tài khoản bệnh nhân ${user.email} đã được kích hoạt thành công qua OTP tại bước đăng nhập.`,
           });
         } catch (logErr) {
           console.error("Lỗi ghi log kích hoạt tài khoản:", logErr);
         }
       } else {
-        res.status(400).json({ message: "Mã OTP kích hoạt không chính xác hoặc đã hết hạn." });
+        res.status(otpCheck.status).json({ message: otpCheck.message });
         return;
       }
     }
@@ -451,34 +465,38 @@ export const login = async (req, res) => {
     }
 
     // [SINGLE DEVICE ENFORCEMENT & IP GEOLOCATION AUDIT]:
-    // Chỉ cấp token và ghi nhận phiên khi đã hoàn tất xác thực (không vướng verify hoặc 2FA)
-    if (!requiresVerification && !requires2FA) {
+    // Chỉ cấp token toàn quyền khi đã hoàn tất xác thực (không vướng verify, 2FA, hoặc activation).
+    // Nếu requiresActivation = true, chỉ cấp token giới hạn purpose="activate" (15 phút, KHÔNG cấp refreshToken).
+    if (!requiresVerification && !requires2FA && !requiresActivation) {
       await recordUserLoginSession(user, req);
     }
 
-    const accessToken = requiresVerification || requires2FA ? undefined : generateAccessToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
-    const refreshToken = requiresVerification || requires2FA ? undefined : generateRefreshToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
+    const accessToken = requiresVerification || requires2FA
+      ? undefined
+      : requiresActivation
+        ? generateActivationToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId)
+        : generateAccessToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
+    const refreshToken = requiresVerification || requires2FA || requiresActivation
+      ? undefined
+      : generateRefreshToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
 
     // Cookie HttpOnly cho web; body chỉ mang refreshToken cho mobile/client cũ (QA-27)
     const bodyRefreshToken = deliverRefreshToken(req, res, refreshToken);
 
-    if (!requiresVerification && !requires2FA) {
-      authCache.setUserAuth(user._id.toString(), {
-        tokenVersion: user.tokenVersion || 0,
-        isLocked: user.isLocked,
-        hospitalId: user.hospitalId,
-        role: user.role,
-      });
+    if (!requiresVerification && !requires2FA && !requiresActivation) {
+      authCache.invalidateUser(user._id.toString());
     }
 
     const debugOtpEnabled = process.env.NODE_ENV !== "production" && process.env.ENABLE_DEBUG_OTP === "true";
 
     if (requires2FA) {
-      // Chưa hoàn tất 2FA — KHÔNG trả về token lẫn thông tin người dùng
+      // Chưa hoàn tất 2FA — KHÔNG trả về token lẫn thông tin người dùng, cấp token thử thách có chữ ký
+      const challengeRoleType = roleType || (user.role === "patient" ? "patient" : "staff");
       res.status(200).json({
         message: "Mật khẩu chính xác. Mã OTP xác thực 2 lớp đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất đăng nhập.",
         requires2FA: true,
         twoFactorEmail: user.email,
+        pending2FAToken: generatePending2FAToken(user._id, challengeRoleType),
         otp2FA: debugOtpEnabled ? otp2FaCode : undefined,
       });
       return;
@@ -518,30 +536,90 @@ export const login = async (req, res) => {
 // @access  Public
 export const verify2FA = async (req, res) => {
   try {
-    const { email, otp } = req.body;
+    const { email, otp, roleType, pending2FAToken } = req.body;
 
     if (!email || !otp) {
       res.status(400).json({ message: "Vui lòng cung cấp email và mã OTP xác thực." });
       return;
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() }).select(OTP_SECRET_FIELDS);
+    if (!pending2FAToken) {
+      res.status(401).json({ message: "Phiên xác thực 2FA không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại." });
+      return;
+    }
+    let decoded2fa;
+    try {
+      decoded2fa = verifyPending2FAToken(pending2FAToken);
+    } catch {
+      res.status(401).json({ message: "Phiên xác thực 2FA không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại." });
+      return;
+    }
+
+    const user = await User.findOne({ email: String(email).toLowerCase().trim() }).select(OTP_SECRET_FIELDS);
     if (!user) {
       res.status(404).json({ message: "Không tìm thấy yêu cầu đăng nhập cho email này. Vui lòng đăng nhập lại." });
       return;
     }
-
-    if (user.isLocked) {
-      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa. Vui lòng liên hệ quản trị viên." });
+    if (String(decoded2fa.uid) !== String(user._id)) {
+      res.status(401).json({ message: "Phiên xác thực 2FA không khớp với tài khoản. Vui lòng đăng nhập lại." });
       return;
     }
 
-    // Chống dò mã (brute-force): quá 5 lần sai → vô hiệu hoá mã, buộc yêu cầu mã mới
-    if (user.otp2FAAttempts >= 5) {
-      user.otp2FACode = undefined;
-      user.otp2FAExpires = undefined;
-      await user.save({ validateBeforeSave: false });
-      res.status(400).json({
+    if (user.isLocked || user.isDeleted) {
+      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
+      return;
+    }
+
+    if (!user.isVerified && user.role === "patient") {
+      res.status(403).json({
+        message: "Tài khoản của bạn chưa được kích hoạt. Vui lòng xác thực mã OTP đã gửi qua email.",
+        requiresVerification: true,
+        email: user.email,
+      });
+      return;
+    }
+
+    const effectiveRoleType = decoded2fa.roleType || roleType;
+    if (effectiveRoleType === "patient" && user.role !== "patient") {
+      res.status(403).json({
+        code: "WRONG_PORTAL_STAFF",
+        message: "Tài khoản của bạn thuộc phân hệ Bác sĩ / Nhân viên y tế. Vui lòng đăng nhập tại Cổng Nội bộ (/staff).",
+      });
+      return;
+    }
+
+    if (effectiveRoleType === "staff" && user.role === "patient") {
+      res.status(403).json({
+        code: "WRONG_PORTAL_PATIENT",
+        message: "Tài khoản của bạn thuộc phân hệ Bệnh nhân. Vui lòng đăng nhập tại Cổng Bệnh nhân (/dang-nhap).",
+      });
+      return;
+    }
+
+    let hospitalStatus = null;
+    if (user.hospitalId) {
+      const hospitalObj = await Hospital.findById(user.hospitalId)
+        .select("isActive status")
+        .lean();
+      if (hospitalObj) {
+        hospitalStatus = hospitalObj.status || "active";
+        if (hospitalObj.isActive === false) {
+          res.status(403).json({ message: "Hệ thống bệnh viện đang tạm ngừng bảo trì. Vui lòng liên hệ Quản trị Hệ thống." });
+          return;
+        }
+      }
+    }
+
+    // Bắt buộc phải có phiên thử thách 2FA đang hoạt động (khởi tạo từ /auth/login hoặc SSO)
+    if (!user.otp2FACode || !user.otp2FAExpires || new Date(user.otp2FAExpires) < new Date()) {
+      res.status(400).json({ message: "Mã OTP xác thực 2FA đã hết hạn hoặc chưa được khởi tạo. Vui lòng đăng nhập lại." });
+      return;
+    }
+
+    // Chống dò mã (brute-force): quá 5 lần sai → vô hiệu hóa mã hiện tại, buộc yêu cầu gửi lại mã mới
+    if ((user.otp2FAAttempts || 0) >= 5) {
+      await User.updateOne({ _id: user._id }, { $set: { otp2FACode: null } });
+      res.status(429).json({
         message: "Bạn đã nhập sai mã OTP quá 5 lần. Mã hiện tại đã bị vô hiệu — vui lòng yêu cầu gửi lại mã mới.",
       });
       return;
@@ -549,52 +627,59 @@ export const verify2FA = async (req, res) => {
 
     const isMasterOtp = isDevOtpEnabled() && otp === "123456";
     if (!isMasterOtp && !accountOtpMatches(user.otp2FACode, user._id, otp, "2fa")) {
-      user.otp2FAAttempts = (user.otp2FAAttempts || 0) + 1;
-      await user.save({ validateBeforeSave: false });
-      const remaining = 5 - user.otp2FAAttempts;
+      const counted = await User.findOneAndUpdate(
+        { _id: user._id, otp2FAAttempts: { $not: { $gte: 5 } } },
+        { $inc: { otp2FAAttempts: 1 } },
+        { new: true }
+      ).select("otp2FAAttempts").lean();
+      if (!counted || counted.otp2FAAttempts >= 5) {
+        await User.updateOne({ _id: user._id }, { $set: { otp2FACode: null } });
+        res.status(429).json({
+          message: "Bạn đã nhập sai mã OTP quá 5 lần. Mã hiện tại đã bị vô hiệu — vui lòng yêu cầu gửi lại mã mới.",
+        });
+        return;
+      }
+      const remaining = Math.max(0, 5 - counted.otp2FAAttempts);
       res.status(400).json({
         message: `Mã OTP không chính xác.${remaining > 0 ? ` Bạn còn ${remaining} lần thử trước khi mã bị vô hiệu.` : ""}`,
       });
       return;
     }
 
-    if (!isMasterOtp && (!user.otp2FAExpires || user.otp2FAExpires < new Date())) {
-      res.status(400).json({ message: "Mã OTP đã hết hạn (hiệu lực 5 phút). Vui lòng yêu cầu gửi lại mã mới." });
+    // OTP đúng → xác nhận nguyên tử để chặn replay song song cùng một mã OTP
+    const claimed = await User.findOneAndUpdate(
+      { _id: user._id, otp2FACode: user.otp2FACode, otp2FAAttempts: { $not: { $gte: 5 } } },
+      { $set: { otp2FACode: null, otp2FAExpires: null, otp2FAAttempts: 0 } },
+      { new: true }
+    );
+    if (!claimed) {
+      res.status(400).json({ message: "Mã OTP đã được sử dụng hoặc không còn hiệu lực. Vui lòng đăng nhập lại." });
       return;
     }
 
-    // OTP đúng → xoá mã
-    user.otp2FACode = undefined;
-    user.otp2FAExpires = undefined;
-    user.otp2FAAttempts = 0;
-
     // [SINGLE DEVICE ENFORCEMENT & IP GEOLOCATION AUDIT]:
     // Tăng tokenVersion để hủy phiên cũ của tất cả máy khác, lưu IP và tọa độ/vị trí địa lý
-    await recordUserLoginSession(user, req);
+    await recordUserLoginSession(claimed, req);
 
-    const accessToken = generateAccessToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
-    const refreshToken = generateRefreshToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
+    const accessToken = generateAccessToken(claimed._id.toString(), claimed.role, claimed.tokenVersion || 0, claimed.hospitalId);
+    const refreshToken = generateRefreshToken(claimed._id.toString(), claimed.role, claimed.tokenVersion || 0, claimed.hospitalId);
 
     const bodyRefreshToken = deliverRefreshToken(req, res, refreshToken);
 
-    authCache.setUserAuth(user._id.toString(), {
-      tokenVersion: user.tokenVersion || 0,
-      isLocked: user.isLocked,
-      hospitalId: user.hospitalId,
-      role: user.role,
-    });
+    authCache.invalidateUser(claimed._id.toString());
 
     res.status(200).json({
       message: "Xác thực 2 lớp thành công! Đăng nhập hoàn tất.",
       accessToken,
       refreshToken: bodyRefreshToken,
       user: {
-        id: user._id,
-        email: user.email,
-        role: user.role,
-        hospitalId: user.hospitalId,
-        isVerified: user.isVerified,
-        profile: user.profile,
+        id: claimed._id,
+        email: claimed.email,
+        role: claimed.role,
+        hospitalId: claimed.hospitalId,
+        hospitalStatus,
+        isVerified: claimed.isVerified,
+        profile: claimed.profile,
       },
     });
   } catch (error) {
@@ -611,16 +696,38 @@ export const verify2FA = async (req, res) => {
 // @access  Public
 export const resend2FA = async (req, res) => {
   try {
-    const { email } = req.body;
+    const { email, pending2FAToken } = req.body;
 
     if (!email) {
       res.status(400).json({ message: "Vui lòng cung cấp email." });
       return;
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
-    if (!user || user.isLocked) {
+    if (!pending2FAToken) {
+      res.status(401).json({ message: "Phiên xác thực 2FA không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại." });
+      return;
+    }
+    let decoded2fa;
+    try {
+      decoded2fa = verifyPending2FAToken(pending2FAToken);
+    } catch {
+      res.status(401).json({ message: "Phiên xác thực 2FA không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại." });
+      return;
+    }
+
+    const user = await User.findOne({ email: String(email).toLowerCase().trim() }).select(OTP_SECRET_FIELDS);
+    if (!user || user.isLocked || user.isDeleted) {
       res.status(404).json({ message: "Không tìm thấy yêu cầu đăng nhập cho email này. Vui lòng đăng nhập lại." });
+      return;
+    }
+    if (String(decoded2fa.uid) !== String(user._id)) {
+      res.status(401).json({ message: "Phiên xác thực 2FA không khớp với tài khoản. Vui lòng đăng nhập lại." });
+      return;
+    }
+
+    // Chỉ cho phép gửi lại OTP khi người dùng đã vượt qua bước mật khẩu/SSO (đang có phiên thử thách 2FA còn hạn)
+    if (!user.otp2FAExpires || new Date(user.otp2FAExpires) < new Date()) {
+      res.status(400).json({ message: "Phiên xác thực 2FA chưa được khởi tạo hoặc đã hết hạn. Vui lòng đăng nhập lại bằng mật khẩu." });
       return;
     }
 
@@ -644,6 +751,7 @@ export const resend2FA = async (req, res) => {
 
     res.status(200).json({
       message: "Mã OTP mới đã được gửi tới email của bạn.",
+      pending2FAToken: generatePending2FAToken(user._id, decoded2fa.roleType || null),
       otp2FA: (process.env.NODE_ENV !== "production" && process.env.ENABLE_DEBUG_OTP === "true") ? otp2FaCode : undefined,
     });
   } catch (error) {
@@ -660,10 +768,18 @@ export const resend2FA = async (req, res) => {
 // @access  Private
 export const getMe = async (req, res) => {
   try {
-    const userObj = await User.findById(req.user.id);
+    const userObj = await User.findById(req.user.id)
+      .select("-passwordHash -loginHistory -otpCode -otpExpires")
+      .lean();
     if (!userObj) {
       res.status(404).json({ message: "Không tìm thấy thông tin người dùng." });
       return;
+    }
+
+    let hospitalStatus = null;
+    if (userObj.hospitalId) {
+      const hosp = await Hospital.findById(userObj.hospitalId).select("status").lean();
+      hospitalStatus = hosp?.status || null;
     }
 
     // Return both id and _id to maintain compatibility across FE screens (Bug #16)
@@ -674,6 +790,7 @@ export const getMe = async (req, res) => {
       phone: userObj.phone,
       role: userObj.role,
       hospitalId: userObj.hospitalId,
+      hospitalStatus,
       isVerified: userObj.isVerified,
       profile: userObj.profile,
       wardId: userObj.wardId,
@@ -719,6 +836,16 @@ export const refresh = async (req, res) => {
       return;
     }
 
+    if (user.hospitalId) {
+      const hospitalObj = await Hospital.findById(user.hospitalId)
+        .select("isActive")
+        .lean();
+      if (hospitalObj && hospitalObj.isActive === false) {
+        res.status(403).json({ message: "Hệ thống bệnh viện đang tạm ngừng bảo trì. Vui lòng liên hệ Quản trị Hệ thống." });
+        return;
+      }
+    }
+
     const tokenVersionInJwt = decoded.tokenVersion !== undefined ? decoded.tokenVersion : 0;
     if (user.tokenVersion !== tokenVersionInJwt) {
       res.status(401).json({ message: "Refresh Token đã hết hạn hoặc phiên đăng nhập đã bị đăng xuất." });
@@ -738,7 +865,7 @@ export const refresh = async (req, res) => {
 
 // Sinh mã OTP 2 lớp cho user và trả phản hồi yêu cầu xác thực (KHÔNG cấp token)
 // — dùng chung cho login mật khẩu và SSO Google để mọi luồng đều qua đúng chính sách 2FA.
-const issue2FAChallenge = async (user, res, message) => {
+const issue2FAChallenge = async (user, res, message, roleType = "patient") => {
   const otp2FaCode = generateSecureOtp();
   user.otp2FACode = hashAccountOtp(user._id, otp2FaCode, "2fa");
   user.otp2FAExpires = new Date(Date.now() + 5 * 60 * 1000); // 5 phút
@@ -753,6 +880,7 @@ const issue2FAChallenge = async (user, res, message) => {
     message,
     requires2FA: true,
     twoFactorEmail: user.email,
+    pending2FAToken: generatePending2FAToken(user._id, roleType),
     otp2FA: (process.env.NODE_ENV !== "production" && process.env.ENABLE_DEBUG_OTP === "true") ? otp2FaCode : undefined,
   });
 };
@@ -763,6 +891,65 @@ const rejectStaffSso = (res) => {
   res.status(403).json({
     message: "Tài khoản Google này thuộc phân hệ Bác sĩ / Nhân viên y tế. Tài khoản nhân viên không thể đăng nhập qua Cổng bệnh nhân — vui lòng sử dụng Cổng nội bộ của bệnh viện.",
   });
+};
+
+/**
+ * Xác thực Firebase ID Token bằng Firebase Admin SDK (verifyIdToken có checkRevoked=true).
+ * Chỉ chấp nhận email đã xác minh (email_verified === true) và nhà cung cấp Google.
+ * Không dùng khóa API cứng (hardcoded fallback key) trong mã nguồn.
+ */
+const verifyFirebaseGoogleToken = async (idToken) => {
+  if (getApps().length > 0) {
+    let decoded;
+    try {
+      decoded = await getFirebaseAdminAuth().verifyIdToken(String(idToken), true);
+    } catch {
+      return { ok: false, status: 400, message: "Token xác thực Google không hợp lệ hoặc đã hết hạn." };
+    }
+    if (!decoded?.email) {
+      return { ok: false, status: 400, message: "Không thể lấy email từ Google Token." };
+    }
+    if (decoded.email_verified !== true) {
+      return { ok: false, status: 403, message: "Email tài khoản Google chưa được xác minh." };
+    }
+    const provider = decoded.firebase?.sign_in_provider;
+    if (provider && provider !== "google.com") {
+      return { ok: false, status: 403, message: "Chỉ hỗ trợ đăng nhập bằng tài khoản Google đã xác minh." };
+    }
+    return {
+      ok: true,
+      email: decoded.email,
+      displayName: decoded.name || "",
+      photoUrl: decoded.picture || "",
+    };
+  }
+
+  const apiKey = process.env.FIREBASE_API_KEY;
+  if (!apiKey) {
+    return { ok: false, status: 503, message: "Dịch vụ xác thực Google chưa được cấu hình trên máy chủ." };
+  }
+  const firebaseResponse = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ idToken }),
+  });
+  if (!firebaseResponse.ok) {
+    return { ok: false, status: 400, message: "Token xác thực Google không hợp lệ hoặc đã hết hạn." };
+  }
+  const data = await firebaseResponse.json();
+  const googleUser = data?.users?.[0];
+  if (!googleUser?.email) {
+    return { ok: false, status: 400, message: "Không tìm thấy thông tin người dùng từ Token." };
+  }
+  if (googleUser.emailVerified !== true) {
+    return { ok: false, status: 403, message: "Email tài khoản Google chưa được xác minh." };
+  }
+  return {
+    ok: true,
+    email: googleUser.email,
+    displayName: googleUser.displayName || "",
+    photoUrl: googleUser.photoUrl || "",
+  };
 };
 
 // @desc    Firebase/Google SSO Login
@@ -776,64 +963,48 @@ export const firebaseLogin = async (req, res) => {
       return;
     }
 
-    const apiKey = process.env.FIREBASE_API_KEY || "AIzaSyAaKP0Q5HpkLlVGfMo9Bz2TmIU2wOVSyoM";
-
-    // Verify token using Firebase Auth REST API (requires Firebase Web API Key)
-    const firebaseResponse = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idToken }),
-    });
-
-    if (!firebaseResponse.ok) {
-      res.status(400).json({ message: "Token xác thực Google không hợp lệ hoặc đã hết hạn." });
+    const verified = await verifyFirebaseGoogleToken(idToken);
+    if (!verified.ok) {
+      res.status(verified.status).json({ message: verified.message });
       return;
     }
 
-    const data = await firebaseResponse.json();
-    if (!data.users || data.users.length === 0) {
-      res.status(400).json({ message: "Không tìm thấy thông tin người dùng từ Token." });
-      return;
-    }
-
-    const googleUser = data.users[0];
-    const { email, displayName, photoUrl } = googleUser;
-
-    if (!email) {
-      res.status(400).json({ message: "Không thể lấy email từ Google Token." });
-      return;
-    }
-
+    const { email, displayName, photoUrl } = verified;
+    const normalizedEmail = String(email).trim().toLowerCase();
     // Check if user exists
-    let user = await User.findOne({ email });
+    let user = await User.findOne({ email: normalizedEmail });
     if (!user) {
       // Auto register as a patient if not exists
       const salt = await bcrypt.genSalt(10);
-      const passwordHash = await bcrypt.hash(Math.random().toString(36), salt); // Random pass for SSO user
+      const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), salt);
 
       user = new User({
-        email,
+        email: normalizedEmail,
         passwordHash,
         role: "patient",
         isVerified: true,
         profile: {
-          name: displayName || email.split("@")[0],
+          name: displayName || normalizedEmail.split("@")[0],
           photoUrl: photoUrl || "",
         },
       });
       await user.save();
     }
 
-    // [Tách luồng + 2FA] Nhân viên bị chặn khỏi Cổng bệnh nhân; bệnh nhân phải
-    // hoàn tất OTP email qua /auth/verify-2fa trước khi được cấp token.
+    // [Tách luồng + 2FA] Nhân viên bị chặn khỏi Cổng bệnh nhân; chặn tài khoản bị khóa/xóa trước khi phát OTP 2FA.
     if (user.role !== "patient") {
       return rejectStaffSso(res);
+    }
+    if (user.isLocked || user.isDeleted) {
+      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
+      return;
     }
 
     return await issue2FAChallenge(
       user,
       res,
-      "Đăng nhập Google thành công. Mã OTP xác thực 2 lớp đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất đăng nhập."
+      "Đăng nhập Google thành công. Mã OTP xác thực 2 lớp đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất đăng nhập.",
+      "patient"
     );
   } catch (error) {
     console.error("Lỗi đăng nhập Google:", error);
@@ -873,65 +1044,63 @@ export const ssoLogin = async (req, res) => {
           });
           await user.save();
         }
-        // [2FA] Mock cũng tuân thủ chính sách 2FA — không cấp token trực tiếp
+        // [2FA] Mock cũng tuân thủ chính sách 2FA — chặn khóa/xóa trước khi phát OTP
         if (user.role !== "patient") {
           return rejectStaffSso(res);
+        }
+        if (user.isLocked || user.isDeleted) {
+          res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
+          return;
         }
         return await issue2FAChallenge(
           user,
           res,
-          "Đăng nhập Google thành công! (MOCK) Mã OTP xác thực 2 lớp đã được gửi tới email của bạn."
+          "Đăng nhập Google thành công! (MOCK) Mã OTP xác thực 2 lớp đã được gửi tới email của bạn.",
+          "patient"
         );
       }
 
-      const apiKey = process.env.FIREBASE_API_KEY || "AIzaSyAaKP0Q5HpkLlVGfMo9Bz2TmIU2wOVSyoM";
-
-      // Verify token using Firebase Auth REST API (requires Firebase Web API Key)
-      const firebaseResponse = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idToken }),
-      });
-
-      if (!firebaseResponse.ok) {
-        res.status(400).json({ message: "Token xác thực Google không hợp lệ hoặc đã hết hạn." });
+      const verified = await verifyFirebaseGoogleToken(idToken);
+      if (!verified.ok) {
+        res.status(verified.status).json({ message: verified.message });
         return;
       }
 
-      const data = await firebaseResponse.json();
-      if (!data.users || data.users.length === 0) {
-        res.status(400).json({ message: "Không tìm thấy thông tin người dùng từ Token." });
-        return;
-      }
-
-      const googleUser = data.users[0];
-      const { email, displayName, photoUrl } = googleUser;
-
-      if (!email) {
-        res.status(400).json({ message: "Không thể lấy email từ Google Token." });
-        return;
-      }
-
+      const { email, displayName, photoUrl } = verified;
+      const normalizedEmail = String(email).trim().toLowerCase();
       // Check if user exists
-      let user = await User.findOne({ email });
+      let user = await User.findOne({ email: normalizedEmail });
+      let isNewUser = false;
       if (!user) {
         // Auto register as a patient if not exists
         const salt = await bcrypt.genSalt(10);
-        const passwordHash = await bcrypt.hash(Math.random().toString(36), salt);
+        const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), salt);
 
         user = new User({
-          email,
+          email: normalizedEmail,
           passwordHash,
           role: "patient",
           isVerified: true,
           profile: {
-            name: displayName || email.split("@")[0],
+            name: displayName || normalizedEmail.split("@")[0],
             photoUrl: photoUrl || "",
           },
         });
         await user.save();
-      } else {
-        // Auto update profile name/photo if it has generic placeholder name
+        isNewUser = true;
+      }
+
+      // [Tách luồng + 2FA] Kiểm tra role và trạng thái khóa/xóa TRƯỚC khi sửa hồ sơ hoặc phát OTP.
+      if (user.role !== "patient") {
+        return rejectStaffSso(res);
+      }
+      if (user.isLocked || user.isDeleted) {
+        res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
+        return;
+      }
+
+      if (!isNewUser) {
+        // Chỉ tự cập nhật tên/ảnh đại diện cho tài khoản bệnh nhân hợp lệ sau khi đã qua kiểm tra phân quyền & khóa
         const genericNames = ["Điều dưỡng", "Bác sĩ", "Kỹ thuật viên", "Lễ tân", "Hospital", "Nhân viên"];
         if (displayName && (!user.profile?.name || genericNames.includes(user.profile.name))) {
           user.profile = user.profile || {};
@@ -941,16 +1110,11 @@ export const ssoLogin = async (req, res) => {
         }
       }
 
-      // [Tách luồng + 2FA] Nhân viên bị chặn khỏi Cổng bệnh nhân; bệnh nhân phải
-      // hoàn tất OTP email qua /auth/verify-2fa trước khi được cấp token.
-      if (user.role !== "patient") {
-        return rejectStaffSso(res);
-      }
-
       return await issue2FAChallenge(
         user,
         res,
-        "Đăng nhập Google thành công. Mã OTP xác thực 2 lớp đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất đăng nhập."
+        "Đăng nhập Google thành công. Mã OTP xác thực 2 lớp đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất đăng nhập.",
+        "patient"
       );
     } catch (error) {
       console.error("Lỗi đăng nhập Google:", error);
@@ -999,8 +1163,14 @@ export const logout = async (req, res) => {
     // Clear ở cả 2 biến thể path để chắc chắn khớp với mọi cách BE từng set
     // (path "/auth" theo login; "/" cho các triển khai sau reverse-proxy).
     if (typeof res.clearCookie === "function") {
-      res.clearCookie("refreshToken", { path: "/auth" });
-      res.clearCookie("refreshToken", { path: "/" });
+      const clearCookieOpts = {
+        path: "/auth",
+        httpOnly: true,
+        secure: REFRESH_COOKIE_OPTIONS.secure,
+        sameSite: REFRESH_COOKIE_OPTIONS.sameSite,
+      };
+      res.clearCookie("refreshToken", clearCookieOpts);
+      res.clearCookie("refreshToken", { ...clearCookieOpts, path: "/" });
     }
 
     res.status(200).json({ message: "Đăng xuất thành công. Phiên làm việc đã được hủy." });
@@ -1029,7 +1199,14 @@ export const logoutAll = async (req, res) => {
     authCache.invalidateUser(req.user.id);
 
     if (typeof res.clearCookie === "function") {
-      res.clearCookie("refreshToken", { path: "/auth" });
+      const clearCookieOpts = {
+        path: "/auth",
+        httpOnly: true,
+        secure: REFRESH_COOKIE_OPTIONS.secure,
+        sameSite: REFRESH_COOKIE_OPTIONS.sameSite,
+      };
+      res.clearCookie("refreshToken", clearCookieOpts);
+      res.clearCookie("refreshToken", { ...clearCookieOpts, path: "/" });
     }
 
     res.status(200).json({ message: "Đã đăng xuất khỏi tất cả các thiết bị thành công." });
@@ -1096,9 +1273,6 @@ export const changePassword = async (req, res) => {
           if (hospital.itContact?.email && emailLower === hospital.itContact.email.toLowerCase()) {
             return res.status(400).json({ message: "Email đăng nhập mới không được trùng với Email IT phụ trách." });
           }
-          // Sync to hospital loginEmail
-          hospital.loginEmail = emailLower;
-          await hospital.save();
         }
       }
 
@@ -1157,7 +1331,8 @@ export const forgotPassword = async (req, res) => {
       return;
     }
 
-    const user = await User.findOne({ email });
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail });
     if (!user) {
       // Trả cùng phản hồi như email có thật để không dò được email đã đăng ký
       res.status(200).json({ message: FORGOT_PASSWORD_SENT_MESSAGE });
@@ -1175,7 +1350,7 @@ export const forgotPassword = async (req, res) => {
     await user.save();
 
     // Send OTP via email (falls back to console log if SMTP is not configured)
-    const emailSent = await sendOtpEmail(email, otpCode);
+    const emailSent = await sendOtpEmail(user.email, otpCode);
 
     if (!emailSent) console.warn("[Quên mật khẩu] Chưa cấu hình SMTP: mã OTP chỉ ghi ở log máy chủ.");
     res.status(200).json({
@@ -1250,7 +1425,8 @@ export const verifyOtp = async (req, res) => {
       return;
     }
 
-    const user = await User.findOne({ email }).select(OTP_SECRET_FIELDS);
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail }).select(OTP_SECRET_FIELDS);
     if (!user) {
       res.status(404).json({ message: "Email này không tồn tại trong hệ thống." });
       return;
@@ -1318,9 +1494,9 @@ export const phoneLoginRequest = async (req, res) => {
       return res.status(403).json({ message: "Chức năng đăng nhập OTP qua số điện thoại chỉ áp dụng cho tài khoản Bệnh nhân." });
     }
 
-    // Check if account is locked
-    if (user.isLocked) {
-      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa. Vui lòng liên hệ quản trị viên." });
+    // Check if account is locked or deleted
+    if (user.isLocked || user.isDeleted) {
+      res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
       return;
     }
 
@@ -1384,9 +1560,9 @@ export const phoneLoginVerify = async (req, res) => {
       return res.status(403).json({ message: "Chức năng đăng nhập OTP qua số điện thoại chỉ áp dụng cho tài khoản Bệnh nhân." });
     }
 
-    // Check if account is locked
-    if (user.isLocked) {
-      return res.status(403).json({ message: "Tài khoản của bạn đã bị khóa. Vui lòng liên hệ quản trị viên." });
+    // Check if account is locked or deleted
+    if (user.isLocked || user.isDeleted) {
+      return res.status(403).json({ message: "Tài khoản của bạn đã bị khóa hoặc vô hiệu hóa. Vui lòng liên hệ quản trị viên." });
     }
 
     // Verify OTP code and expiration
@@ -1402,6 +1578,7 @@ export const phoneLoginVerify = async (req, res) => {
 
     // [SINGLE DEVICE ENFORCEMENT & IP GEOLOCATION AUDIT]:
     await recordUserLoginSession(user, req);
+    authCache.invalidateUser(user._id.toString());
 
     // Generate tokens
     const accessToken = generateAccessToken(user._id.toString(), user.role, user.tokenVersion || 0, user.hospitalId);
@@ -1483,13 +1660,32 @@ const ageFromDob = (dobDate) => {
 // @access  Private
 export const updateProfile = async (req, res) => {
   try {
-    const { name, fullName, phone, address, gender, dob, dateOfBirth, birthYear, specialty } = req.body;
+    const { name, fullName, phone, address, gender, dob, dateOfBirth, birthYear, specialty, photoUrl } = req.body;
     const user = await User.findById(req.user.id);
     if (!user) {
       return res.status(404).json({ success: false, message: "Không tìm thấy người dùng." });
     }
 
     user.profile = user.profile || {};
+
+    if (photoUrl !== undefined) {
+      if (photoUrl === null || String(photoUrl).trim() === "") {
+        user.profile.photoUrl = "";
+      } else {
+        const cleanUrl = String(photoUrl).trim();
+        const isSafePhotoUrl =
+          cleanUrl.length <= 500_000 &&
+          (cleanUrl.startsWith("https://") ||
+            cleanUrl.startsWith("http://") ||
+            cleanUrl.startsWith("/uploads/") ||
+            cleanUrl.startsWith("/api/v1/storage/") ||
+            /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(cleanUrl));
+        if (!isSafePhotoUrl) {
+          return res.status(400).json({ success: false, message: "URL ảnh đại diện không hợp lệ." });
+        }
+        user.profile.photoUrl = cleanUrl;
+      }
+    }
 
     if (name !== undefined) {
       const cleanName = String(name || "").trim();
