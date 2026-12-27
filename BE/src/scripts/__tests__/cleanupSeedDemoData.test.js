@@ -276,7 +276,7 @@ test("apply confirmation rejects a wrong database, changed plan, or missing veri
   const confirmed = {
     SEED_CLEANUP_CONFIRM_DB: "expected",
     SEED_CLEANUP_CONFIRMATION: `DELETE_SEED_DEMO_DATA:${planDigest}`,
-    SEED_CLEANUP_BACKUP_FILE: "C:\\backup\\verified.enc.json",
+    SEED_CLEANUP_BACKUP_FILE: path.resolve(os.tmpdir(), "backup", "verified.enc.json"),
     SEED_CLEANUP_BACKUP_SHA256: "b".repeat(64),
     SEED_CLEANUP_RESTORE_TEST_CONFIRMED: "true",
   };
@@ -609,7 +609,7 @@ test("restore command requires explicit confirmation of the isolated target", as
   await assert.rejects(
     restoreDatabaseToIsolatedTarget({
       targetUri: "mongodb://127.0.0.1:27017/restore_target_test",
-      backupFile: "C:\\backup\\verified.enc.json",
+      backupFile: path.resolve(os.tmpdir(), "backup", "verified.enc.json"),
       expectedSha256: "a".repeat(64),
       encryptionKey: demoEncryptionKey,
       isolatedTargetConfirmed: "false",
