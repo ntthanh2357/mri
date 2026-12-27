@@ -241,6 +241,31 @@ export const computeOrientationLabel = ({
   return verifiedByIop ? base : `${base} (Ước lượng)`;
 };
 
+/**
+ * Tạo biến đổi nghịch đảo cho nhãn chữ (tag) nằm trong khung ảnh đã xoay/lật
+ * để chữ "AI: GLIOMA (94%)" luôn đứng thẳng và đọc rõ ở mọi góc xoay (0/90/180/270) và trạng thái flipH.
+ * Ma trận cha (CSS/RN phải-sang-trái): M_parent = ScaleX(flipH) · Rotate(θ)
+ * Ma trận nghịch đảo: M_child = Rotate(-θ) · ScaleX(flipH) => M_parent · M_child = I.
+ */
+export const buildRoiTagCounterTransform = ({ rotationDeg = 0, flipH = false } = {}) => {
+  const normRot = ((Number(rotationDeg) || 0) % 360 + 360) % 360;
+  const list = [];
+  if (normRot !== 0) list.push({ rotate: `${-normRot}deg` });
+  if (flipH) list.push({ scaleX: -1 });
+  return list;
+};
+
+/** Chuẩn hóa FHIR R4 Resource ID hợp lệ ([A-Za-z0-9-.]{1,64}, không chứa dấu '/') */
+const sanitizeFhirId = (raw, fallback = 'unknown') => {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^A-Za-z0-9\-.]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+  return cleaned || fallback;
+};
+
 export const buildFhirDiagnosticBundle = ({
   studyId = '',
   studyUID = '',
@@ -261,15 +286,17 @@ export const buildFhirDiagnosticBundle = ({
 } = {}) => {
   const exportedPatientName = deidentify ? '[ANONYMIZED]' : String(patientName || 'Bệnh nhân');
   const exportedMedicalId = deidentify ? 'ANON' : String(medicalId || 'N/A');
-  const patRef = `Patient/${deidentify ? 'ANON' : (medicalId || 'unknown')}`;
-  const studyRef = `ImagingStudy/${studyId || 'local'}`;
+  const safePatientId = deidentify ? 'ANON' : sanitizeFhirId(medicalId === 'N/A' ? '' : medicalId, 'unknown');
+  const safeStudyId = sanitizeFhirId(studyId, 'local');
+  const patRef = `Patient/${safePatientId}`;
+  const studyRef = `ImagingStudy/${safeStudyId}`;
   const obsEntries = [];
 
   const addQtyObs = (id, code, display, value, unit) => {
     const num = Number(value);
     if (!Number.isFinite(num) || num <= 0) return;
     obsEntries.push({
-      fullUrl: `urn:uuid:${id}`,
+      fullUrl: `https://neuroscan.ai/fhir/Observation/${id}`,
       resource: {
         resourceType: 'Observation',
         id,
@@ -290,7 +317,7 @@ export const buildFhirDiagnosticBundle = ({
 
   if (rano?.category && rano.category !== 'N/A') {
     obsEntries.push({
-      fullUrl: 'urn:uuid:obs-rano-category',
+      fullUrl: 'https://neuroscan.ai/fhir/Observation/obs-rano-category',
       resource: {
         resourceType: 'Observation',
         id: 'obs-rano-category',
@@ -316,25 +343,25 @@ export const buildFhirDiagnosticBundle = ({
 
   return {
     resourceType: 'Bundle',
-    id: `neuroscan-fhir-${studyId || 'study'}`,
-    type: 'document',
+    id: `neuroscan-fhir-${safeStudyId}`,
+    type: 'collection',
     timestamp: issuedAt,
     meta: { profile: ['http://hl7.org/fhir/StructureDefinition/Bundle'] },
     entry: [
       {
-        fullUrl: `urn:uuid:patient-${exportedMedicalId}`,
+        fullUrl: `https://neuroscan.ai/fhir/Patient/${safePatientId}`,
         resource: {
           resourceType: 'Patient',
-          id: exportedMedicalId,
+          id: safePatientId,
           identifier: [{ system: 'https://neuroscan.ai/medical-id', value: exportedMedicalId }],
           name: [{ text: exportedPatientName }],
         },
       },
       {
-        fullUrl: `urn:uuid:study-${studyId || 'local'}`,
+        fullUrl: `https://neuroscan.ai/fhir/ImagingStudy/${safeStudyId}`,
         resource: {
           resourceType: 'ImagingStudy',
-          id: studyId || 'local',
+          id: safeStudyId,
           status: 'available',
           subject: { reference: patRef },
           started: issuedAt,
@@ -346,17 +373,17 @@ export const buildFhirDiagnosticBundle = ({
       },
       ...obsEntries,
       {
-        fullUrl: `urn:uuid:report-${studyId || 'local'}`,
+        fullUrl: `https://neuroscan.ai/fhir/DiagnosticReport/report-${safeStudyId}`,
         resource: {
           resourceType: 'DiagnosticReport',
-          id: `report-${studyId || 'local'}`,
+          id: `report-${safeStudyId}`,
           status: 'preliminary',
           category: [{ coding: [{ system: 'http://terminology.hl7.org/CodeSystem/v2-0074', code: 'RAD', display: 'Radiology' }] }],
           code: { coding: [{ system: 'http://loinc.org', code: '24590-2', display: 'MR Brain' }], text: 'Brain MRI Diagnostic Report (NeuroScan AI)' },
           subject: { reference: patRef },
           issued: issuedAt,
           imagingStudy: [{ reference: studyRef }],
-          result: obsEntries.map((e) => ({ reference: e.fullUrl })),
+          result: obsEntries.map((e) => ({ reference: `Observation/${e.resource.id}` })),
           conclusion: [
             conclusion,
             aiClassName ? `AI Decision Support: ${String(aiClassName).toUpperCase()}${confPct != null ? ` (${confPct}%)` : ''}.` : '',

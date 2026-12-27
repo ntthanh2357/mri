@@ -332,18 +332,30 @@ model = None
 efficientnet_model = None
 densenet_model = None
 
+def _get_model_registry_path() -> str:
+    env_path = os.getenv("MODEL_REGISTRY_PATH")
+    if env_path and env_path.strip():
+        return env_path.strip()
+    if os.getenv("DOCKER_CONTAINER"):
+        return os.path.join(os.path.dirname(__file__) or ".", "data", "model_registry.json")
+    return os.path.join(os.path.dirname(__file__) or ".", "models", "model_registry.json")
+
+MODEL_REGISTRY_PATH = _get_model_registry_path()
+_LEGACY_MODEL_REGISTRY_PATH = os.path.join(os.path.dirname(__file__) or ".", "models", "model_registry.json")
+
+
 def _resolve_startup_resnet_path() -> str:
     default_path = "models/resnet_risk_calibrated.keras"
-    reg_path = "models/model_registry.json"
-    if os.path.isfile(reg_path):
-        try:
-            with open(reg_path, "r", encoding="utf-8") as rf:
-                reg = json.load(rf)
-            candidate = str(reg.get("active_model") or "").strip()
-            if candidate and candidate.endswith(".keras") and os.path.isfile(candidate):
-                return candidate
-        except Exception as reg_err:
-            print(f"[Startup] Không thể đọc model_registry.json, dùng mặc định: {reg_err}")
+    for reg_path in (MODEL_REGISTRY_PATH, _LEGACY_MODEL_REGISTRY_PATH):
+        if os.path.isfile(reg_path):
+            try:
+                with open(reg_path, "r", encoding="utf-8") as rf:
+                    reg = json.load(rf)
+                candidate = str(reg.get("active_model") or "").strip()
+                if candidate and candidate.endswith(".keras") and os.path.isfile(candidate):
+                    return candidate
+            except Exception as reg_err:
+                print(f"[Startup] Không thể đọc {reg_path}, thử đường dẫn kế tiếp: {reg_err}")
     return default_path
 
 try:
@@ -1170,11 +1182,8 @@ async def get_training_stats():
 # =====================================================================
 # MLOps ACTIVE LEARNING RETRAINING & HOT-RELOAD PIPELINE
 # =====================================================================
-MODEL_REGISTRY_PATH = os.path.join(os.path.dirname(__file__) or ".", "models", "model_registry.json")
-
-
 def load_model_registry() -> Dict[str, Any]:
-    """Đọc cấu hình Model Registry bền vững từ đĩa (BUG-MLOPS-003)."""
+    """Đọc cấu hình Model Registry bền vững từ đĩa (ưu tiên MODEL_REGISTRY_PATH trong Docker volume, fallback models/model_registry.json)."""
     default_reg: Dict[str, Any] = {
         "active_model": "models/resnet_risk_calibrated.keras",
         "baseline_model": "models/resnet_risk_calibrated.keras",
@@ -1182,14 +1191,16 @@ def load_model_registry() -> Dict[str, Any]:
         "last_deployed_at": None,
         "versions": [],
     }
-    if os.path.exists(MODEL_REGISTRY_PATH):
-        try:
-            with open(MODEL_REGISTRY_PATH, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                    default_reg.update(loaded)
-        except Exception:
-            pass
+    for candidate_reg in (MODEL_REGISTRY_PATH, _LEGACY_MODEL_REGISTRY_PATH):
+        if os.path.exists(candidate_reg):
+            try:
+                with open(candidate_reg, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        default_reg.update(loaded)
+                        return default_reg
+            except Exception:
+                pass
     return default_reg
 
 

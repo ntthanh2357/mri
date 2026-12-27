@@ -7,6 +7,7 @@ import {
   ScrollView,
   TextInput,
   Platform,
+  Share,
   StyleSheet,
 } from 'react-native';
 import {
@@ -44,6 +45,7 @@ import {
   applyWindowLevelDrag,
   buildFhirDiagnosticBundle,
   computeOrientationLabel,
+  buildRoiTagCounterTransform,
 } from '../utils/pacsViewerMath';
 
 const DEFAULT_PRESETS = [
@@ -527,38 +529,75 @@ const DicomWebViewer = ({
     setCaliperMode(true);
   };
 
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [deidentifyExport, setDeidentifyExport] = useState(false);
+
+  useEffect(() => {
+    if (zoomLevel <= 1 && (panOffset.x !== 0 || panOffset.y !== 0)) {
+      setPanOffset({ x: 0, y: 0 });
+    }
+  }, [zoomLevel, panOffset.x, panOffset.y]);
+
   const canvasTransforms = useMemo(() => {
-    // CSS/RN transform áp dụng từ phải sang trái: đặt scaleX trước rotate để xoay trước rồi lật ngang màn hình,
-    // khớp tuyệt đối 100% với nhãn định hướng giải phẫu trong computeOrientationLabel (tránh ngược R/L & A/P).
-    const list = [{ scale: zoomLevel }];
+    // CSS/RN transform áp dụng từ phải sang trái: translate → scale → scaleX → rotate
+    // (xoay trước → lật ngang màn hình → phóng to → dịch chuyển Pan, khớp 100% computeOrientationLabel).
+    const list = [];
+    if (panOffset.x || panOffset.y) {
+      list.push({ translateX: panOffset.x }, { translateY: panOffset.y });
+    }
+    list.push({ scale: zoomLevel });
     if (flipH) list.push({ scaleX: -1 });
     if (rotationDeg) list.push({ rotate: `${rotationDeg}deg` });
     return list;
-  }, [zoomLevel, rotationDeg, flipH]);
+  }, [zoomLevel, rotationDeg, flipH, panOffset.x, panOffset.y]);
 
-  // Kéo chuột phải trực tiếp trên ảnh để chỉnh Window Width / Window Level (chuẩn trạm đọc PACS)
+  const roiTagCounterTransform = useMemo(
+    () => buildRoiTagCounterTransform({ rotationDeg, flipH }),
+    [rotationDeg, flipH]
+  );
+
+  // Kéo chuột phải để chỉnh Window Width / Window Level; kéo chuột trái khi Zoom > 100% để Pan X/Y
   const wlDragRef = useRef(null);
+  const panDragRef = useRef(null);
   const handleWlMouseDown = (e) => {
     if (Platform.OS !== 'web') return;
     const btn = e?.nativeEvent?.button ?? e?.button;
-    if (btn !== 2) return;
-    e.preventDefault?.();
-    wlDragRef.current = {
-      startX: e?.nativeEvent?.clientX ?? e?.clientX ?? 0,
-      startY: e?.nativeEvent?.clientY ?? e?.clientY ?? 0,
-      basePreset: selectedPreset,
-    };
+    const clientX = e?.nativeEvent?.clientX ?? e?.clientX ?? 0;
+    const clientY = e?.nativeEvent?.clientY ?? e?.clientY ?? 0;
+    if (btn === 2) {
+      e.preventDefault?.();
+      wlDragRef.current = {
+        startX: clientX,
+        startY: clientY,
+        basePreset: selectedPreset,
+      };
+    } else if (btn === 0 && zoomLevel > 1) {
+      e.preventDefault?.();
+      panDragRef.current = {
+        startX: clientX,
+        startY: clientY,
+        baseX: panOffset.x,
+        baseY: panOffset.y,
+      };
+    }
   };
   const handleWlMouseMove = (e) => {
-    if (!wlDragRef.current) return;
     const curX = e?.nativeEvent?.clientX ?? e?.clientX ?? 0;
     const curY = e?.nativeEvent?.clientY ?? e?.clientY ?? 0;
-    const dx = curX - wlDragRef.current.startX;
-    const dy = curY - wlDragRef.current.startY;
-    setSelectedPreset(applyWindowLevelDrag(wlDragRef.current.basePreset, dx, dy));
+    if (wlDragRef.current) {
+      const dx = curX - wlDragRef.current.startX;
+      const dy = curY - wlDragRef.current.startY;
+      setSelectedPreset(applyWindowLevelDrag(wlDragRef.current.basePreset, dx, dy));
+    } else if (panDragRef.current) {
+      const maxShift = Math.round(Math.max(0, zoomLevel - 1) * 260);
+      const nextX = Math.max(-maxShift, Math.min(maxShift, panDragRef.current.baseX + (curX - panDragRef.current.startX)));
+      const nextY = Math.max(-maxShift, Math.min(maxShift, panDragRef.current.baseY + (curY - panDragRef.current.startY)));
+      setPanOffset({ x: nextX, y: nextY });
+    }
   };
   const handleWlMouseUp = () => {
     wlDragRef.current = null;
+    panDragRef.current = null;
   };
 
   // Phím tắt trạm đọc PACS trên Web (bỏ qua khi đang nhập trong input/textarea)
@@ -590,6 +629,7 @@ const DicomWebViewer = ({
         if (effectiveHeatmapUrl) setShowHeatmap((v) => !v);
       } else if (e.key === 'r' || e.key === 'R') {
         setZoomLevel(1.0);
+        setPanOffset({ x: 0, y: 0 });
         setRotationDeg(0);
         setFlipH(false);
         setInvertColors(false);
@@ -601,7 +641,7 @@ const DicomWebViewer = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [slices.length, effectiveHeatmapUrl]);
 
-  const handleExportFhirR4 = () => {
+  const handleExportFhirR4 = async () => {
     const firstSliceMeta = activeSeries?.slices?.[0]?.metadata || currentSlice?.metadata || {};
     const bundle = buildFhirDiagnosticBundle({
       studyId: studyId || imagingResultId || 'local',
@@ -624,17 +664,31 @@ const DicomWebViewer = ({
       },
       rano: ranoEval,
       conclusion: manifest?.structuredReport?.impression || '',
+      deidentify: deidentifyExport,
     });
+    const payloadStr = JSON.stringify(bundle, null, 2);
+    const exportTag = deidentifyExport ? 'ANON' : (manifest?.medicalId || 'study').replace(/[^A-Za-z0-9_-]/g, '_');
+    const fileName = `neuroscan_${exportTag}_fhir_r4.json`;
+
     if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof Blob !== 'undefined') {
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/fhir+json;charset=utf-8' });
+      const blob = new Blob([payloadStr], { type: 'application/fhir+json;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `neuroscan_${manifest?.medicalId || 'study'}_fhir_r4.json`;
+      a.download = fileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } else if (typeof Share?.share === 'function') {
+      try {
+        await Share.share({
+          title: fileName,
+          message: payloadStr,
+        });
+      } catch {
+        // User cancelled share sheet
+      }
     }
   };
 
@@ -831,6 +885,15 @@ const DicomWebViewer = ({
             <FlipHorizontal2 size={14} color="#E2E8F0" />
           </TouchableOpacity>
           <TouchableOpacity
+            style={[styles.toolBtn, deidentifyExport && styles.toolBtnActive]}
+            accessibilityLabel="Bật hoặc tắt ẩn danh PHI khi xuất FHIR R4"
+            onPress={() => setDeidentifyExport((v) => !v)}
+          >
+            <Text style={[styles.toolBtnText, deidentifyExport && { color: '#FDE68A' }]}>
+              {deidentifyExport ? 'Ẩn danh PHI: BẬT' : 'Ẩn danh PHI'}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
             style={styles.toolBtn}
             accessibilityLabel="Xuất báo cáo chuẩn HL7 FHIR R4"
             onPress={handleExportFhirR4}
@@ -844,6 +907,7 @@ const DicomWebViewer = ({
             accessibilityLabel="Đặt lại góc nhìn"
             onPress={() => {
               setZoomLevel(1.0);
+              setPanOffset({ x: 0, y: 0 });
               setRotationDeg(0);
               setFlipH(false);
               setInvertColors(false);
@@ -975,7 +1039,7 @@ const DicomWebViewer = ({
                         },
                       ]}
                     >
-                      <View style={styles.aiGhostTag}>
+                      <View style={[styles.aiGhostTag, roiTagCounterTransform.length > 0 && { transform: roiTagCounterTransform }]}>
                         <Text style={styles.aiGhostTagText}>
                           AI gốc: {(aiRawClassName || 'TUMOR').toUpperCase()}
                         </Text>
@@ -997,7 +1061,7 @@ const DicomWebViewer = ({
                         },
                       ]}
                     >
-                      <View style={isDoctorEdited ? styles.doctorBoxTag : styles.aiBoxTag}>
+                      <View style={[isDoctorEdited ? styles.doctorBoxTag : styles.aiBoxTag, roiTagCounterTransform.length > 0 && { transform: roiTagCounterTransform }]}>
                         {isDoctorEdited ? (
                           <Edit3 size={10} color="#FFFFFF" />
                         ) : (

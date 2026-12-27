@@ -20,13 +20,26 @@ const AI_SERVER_UNREACHABLE = (server) =>
   `Không kết nối được máy chủ AI (${server}). Vui lòng kiểm tra AI Server đang hoạt động rồi thử lại.`;
 
 
-// [BUG-MLOPS-004] Giải quyết đường dẫn tương đối tới thư mục MRIteam_team5/MRIteam (ưu tiên cấu trúc repo thực tế)
+// [BUG-MLOPS-004] Giải quyết đường dẫn tương đối tới thư mục MLOps (hỗ trợ shared Docker volume AI_MLOPS_DIR & repo cục bộ)
 export const resolveMriTeamFile = (relativePath) => {
-  const candidatePrimary = path.resolve(__dirname, "../../../../MRIteam_team5/MRIteam", relativePath);
-  const candidateLegacy = path.resolve(__dirname, "../../../MRIteam", relativePath);
+  const normalizedRel = String(relativePath || "").replace(/\\/g, "/");
+  if (process.env.AI_MLOPS_DIR) {
+    const sharedRoot = path.resolve(process.env.AI_MLOPS_DIR);
+    // Trong Docker, model_registry.json nằm bền vững trong volume data/model_registry.json
+    const sharedCandidates =
+      normalizedRel === "models/model_registry.json"
+        ? [path.resolve(sharedRoot, "data/model_registry.json"), path.resolve(sharedRoot, normalizedRel)]
+        : [path.resolve(sharedRoot, normalizedRel)];
+    for (const c of sharedCandidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    if (fs.existsSync(sharedRoot)) return sharedCandidates[0];
+  }
+
+  const candidatePrimary = path.resolve(__dirname, "../../../../MRIteam_team5/MRIteam", normalizedRel);
+  const candidateLegacy = path.resolve(__dirname, "../../../MRIteam", normalizedRel);
   if (fs.existsSync(candidatePrimary)) return candidatePrimary;
   if (fs.existsSync(candidateLegacy)) return candidateLegacy;
-  const primaryDir = path.dirname(candidatePrimary);
   if (fs.existsSync(path.resolve(__dirname, "../../../../MRIteam_team5/MRIteam"))) {
     return candidatePrimary;
   }

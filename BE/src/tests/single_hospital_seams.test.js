@@ -595,4 +595,23 @@ test("Storage Reconciliation & Self-Healing routes enforce system_admin SoD and 
   assert(schedulerSrc.includes("runAutomatedDatabaseBackup"), "scheduler.js must schedule daily encrypted DB backup");
 });
 
+test("MLOps Docker volume parity: resolveMriTeamFile honors AI_MLOPS_DIR for persistent model_registry.json", async () => {
+  const os = await import("node:os");
+  const { resolveMriTeamFile } = await import("../modules/hospital/aiMlops.controller.js");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mlops_shared_"));
+  const dataDir = path.join(tmpDir, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const regFile = path.join(dataDir, "model_registry.json");
+  fs.writeFileSync(regFile, JSON.stringify({ active_model: "models/resnet_risk_calibrated.keras" }));
+  const prevDir = process.env.AI_MLOPS_DIR;
+  try {
+    process.env.AI_MLOPS_DIR = tmpDir;
+    assert(resolveMriTeamFile("models/model_registry.json") === regFile, "Expected AI_MLOPS_DIR/data/model_registry.json");
+  } finally {
+    if (prevDir === undefined) delete process.env.AI_MLOPS_DIR;
+    else process.env.AI_MLOPS_DIR = prevDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 await runAll();

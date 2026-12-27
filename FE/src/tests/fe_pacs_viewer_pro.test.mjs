@@ -11,6 +11,7 @@ import {
   applyWindowLevelDrag,
   buildFhirDiagnosticBundle,
   computeOrientationLabel,
+  buildRoiTagCounterTransform,
 } from '../utils/pacsViewerMath.js';
 import { resolveDicomHighBit } from '../utils/dicomParser.js';
 
@@ -127,7 +128,7 @@ test('buildFhirDiagnosticBundle xuất đúng chuẩn HL7 FHIR R4 Bundle (Imagin
     conclusion: 'Nghi ngờ u thần kinh đệm thùy trán phải.',
   });
   assert.strictEqual(bundle.resourceType, 'Bundle');
-  assert.strictEqual(bundle.type, 'document');
+  assert.strictEqual(bundle.type, 'collection');
   const types = bundle.entry.map((e) => e.resource.resourceType);
   assert.ok(types.includes('Patient'));
   assert.ok(types.includes('ImagingStudy'));
@@ -136,6 +137,11 @@ test('buildFhirDiagnosticBundle xuất đúng chuẩn HL7 FHIR R4 Bundle (Imagin
   const volObs = bundle.entry.find((e) => e.resource?.code?.coding?.[0]?.code === 'ABC2-VOLUME');
   assert.strictEqual(volObs.resource.valueQuantity.value, 3.94);
   assert.strictEqual(volObs.resource.valueQuantity.unit, 'cm3');
+  // Không bao giờ sinh ID chứa dấu '/' khi thiếu medicalId ('N/A')
+  const naBundle = buildFhirDiagnosticBundle({ studyId: 'STUDY/01', medicalId: 'N/A' });
+  const naStudy = naBundle.entry.find((e) => e.resource.resourceType === 'ImagingStudy').resource;
+  assert.strictEqual(naStudy.subject.reference, 'Patient/unknown');
+  assert.ok(!naStudy.id.includes('/'));
 
   // Kiểm chứng chuẩn DICOM UID hợp lệ (chỉ số và dấu chấm), modality CT và chế độ ẩn danh PHI
   const ctBundle = buildFhirDiagnosticBundle({
@@ -175,6 +181,46 @@ test('DicomWebViewer đặt scaleX trước rotate trong canvasTransforms để 
   const idxFlip = src.indexOf('if (flipH) list.push({ scaleX: -1 });');
   const idxRot = src.indexOf('if (rotationDeg) list.push({ rotate: `${rotationDeg}deg` });');
   assert.ok(idxFlip > 0 && idxRot > 0 && idxFlip < idxRot, 'Trong CSS/RN transform (phải-sang-trái), scaleX phải đặt trước rotate để xoay trước rồi lật ngang màn hình');
+  assert.ok(src.includes('roiTagCounterTransform'), 'Thiếu counter-transform giữ thẳng chữ nhãn AI ROI');
+  assert.ok(src.includes('panOffset') && src.includes('panDragRef'), 'Thiếu kéo Pan X/Y khi phóng to Zoom > 100%');
+  assert.ok(src.includes('deidentifyExport') && src.includes('Share.share'), 'Thiếu công tắc Ẩn danh PHI và xuất FHIR R4 trên Mobile');
+});
+
+test('buildRoiTagCounterTransform triệt tiêu chính xác ma trận xoay + lật về ma trận đơn vị I trên mọi góc 0/90/180/270 × flipH', () => {
+  const applyTransforms = (vec, list) => {
+    // CSS/RN áp dụng từ phải sang trái
+    let [x, y] = vec;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const t = list[i];
+      if (t.scaleX === -1) {
+        x = -x;
+      } else if (typeof t.rotate === 'string') {
+        const deg = Number(t.rotate.replace('deg', ''));
+        const rad = (deg * Math.PI) / 180;
+        const c = Math.round(Math.cos(rad));
+        const s = Math.round(Math.sin(rad));
+        const nx = c * x - s * y;
+        const ny = s * x + c * y;
+        x = nx;
+        y = ny;
+      }
+    }
+    return [x === 0 ? 0 : x, y === 0 ? 0 : y];
+  };
+
+  for (const rotationDeg of [0, 90, 180, 270]) {
+    for (const flipH of [false, true]) {
+      const parent = [];
+      if (flipH) parent.push({ scaleX: -1 });
+      if (rotationDeg) parent.push({ rotate: `${rotationDeg}deg` });
+      const child = buildRoiTagCounterTransform({ rotationDeg, flipH });
+      // M_parent * (M_child * v) phải bằng chính v
+      const e1 = applyTransforms(applyTransforms([1, 0], child), parent);
+      const e2 = applyTransforms(applyTransforms([0, 1], child), parent);
+      assert.deepStrictEqual(e1, [1, 0], `e1 failed for rot=${rotationDeg}, flipH=${flipH}`);
+      assert.deepStrictEqual(e2, [0, 1], `e2 failed for rot=${rotationDeg}, flipH=${flipH}`);
+    }
+  }
 });
 
 test('DicomWebViewer tích hợp đầy đủ Cine Loop, Xoay/Lật, Heatmap Opacity, Tumor Timeline, Auto-Measure ABC/2, Sync Scroll, Hotkeys, W/L Drag & FHIR R4', () => {
