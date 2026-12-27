@@ -7,9 +7,9 @@
 > **Tên đề tài (VN):** NeuroScan AI – Nền tảng hỗ trợ sàng lọc u não trên ảnh MRI và quản lý hồ sơ bệnh án điện tử  
 > **Tên đề tài (EN):** NeuroScan AI – A Brain MRI Tumor Screening Support and Electronic Medical Record Platform  
 > **Chuyên ngành:** Kỹ thuật Phần mềm / Hệ thống Thông tin Y tế (Healthcare Information Systems)  
-> **Tên hệ thống:** NeuroScan AI (mã nguồn phiên bản v3.4)  
-> **Thời điểm cập nhật:** Tháng 09/2026  
-> **Tình trạng:** Đã nghiệm thu 100% các bài kiểm thử cú pháp, bảo mật đa viện, luồng AI tự động và các chuẩn hóa nghiệp vụ lâm sàng thực tế.
+> **Tên hệ thống:** NeuroScan AI (mã nguồn phiên bản v3.5 — Kiến trúc 1 Bệnh viện Chuyên khoa Thần kinh)  
+> **Từ điển miền & Quyết định kiến trúc:** [GLOSSARY.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/GLOSSARY.md) · [ADR-0001 Single-Hospital Architecture](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/adr/0001-single-hospital-architecture.md)  
+> **Tình trạng:** Đã nghiệm thu 100% các bài kiểm thử cú pháp, phân tách trách nhiệm (`system_admin` vs `hospital_admin`), cô lập bệnh nhân Anti-IDOR, luồng AI tự động và các chuẩn hóa nghiệp vụ lâm sàng thực tế.
 
 ---
 
@@ -37,7 +37,7 @@ Dự án cung cấp trọn bộ tài liệu học thuật chuyên sâu 10 chươ
 | **Chương 1** | Tổng quan đề tài & Mục tiêu | [docs/01_de_tai_va_muc_tieu.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/01_de_tai_va_muc_tieu.md) · Tính cấp thiết, mục tiêu, phạm vi u não. |
 | **Chương 2** | Nghiệp vụ & Quy trình Bệnh viện | [docs/02_nghiep_vu_va_quy_trinh_benh_vien.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/02_nghiep_vu_va_quy_trinh_benh_vien.md) · Luồng 8 bước lâm sàng, viện phí, an toàn MRI. |
 | **Chương 3** | Thiết kế Kiến trúc Hệ thống | [docs/03_kien_truc_he_thong.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/03_kien_truc_he_thong.md) · Microservices, Nginx Gateway, Hybrid Mini-PACS. |
-| **Chương 4** | Thiết kế Cơ sở Dữ liệu | [docs/04_thiet_ke_csdl.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/04_thiet_ke_csdl.md) · Mô hình thực thể ERD, Multi-tenancy, Mongoose Schema. |
+| **Chương 4** | Thiết kế Cơ sở Dữ liệu | [docs/04_thiet_ke_csdl.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/04_thiet_ke_csdl.md) · Mô hình thực thể ERD, Single-Hospital Patient Isolation, Mongoose Schema. |
 | **Chương 5** | Đặc tả Kỹ thuật API RESTful | [docs/05_thiet_ke_api.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/05_thiet_ke_api.md) · Swagger/OpenAPI, mã phản hồi HTTP, JWT RBAC. |
 | **Chương 6** | Mô hình AI & Thị giác Máy tính | [docs/06_mo_hinh_ai_va_thi_giac_may_tinh.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/06_mo_hinh_ai_va_thi_giac_may_tinh.md) · YOLOv8, Preprocessing, Grad-CAM, Gemini Report. |
 | **Chương 7** | Thiết kế Giao diện UX/UI | [docs/07_thiet_ke_giao_dien_ux_ui.md](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/07_thiet_ke_giao_dien_ux_ui.md) · 45 màn hình Expo Web/Mobile, chuẩn công thái học y tế. |
@@ -69,14 +69,14 @@ $$\text{HIS (Tiếp đón, Viện phí)} \longrightarrow \text{RIS (Hàng đợi
 ┌─────────────────────────────────────────▼─────────────────────────────────────────┐
 │                           API GATEWAY / BACKEND CORE                              │
 │                      Node.js Express  ·  Cổng HTTP 3000                           │
-│  JWT Authentication · RBAC · Multi-Tenancy Plugin · Mongoose ODM · Audit Trail    │
+│  JWT Authentication · RBAC (SoD) · Patient Isolation Plugin · Mongoose · Audit    │
 └────────────┬────────────────────────────┬─────────────────────────────┬───────────┘
-             │ Stream nhị phân            │ HTTP REST / JSON            │ CSDL Đa viện
+             │ Stream nhị phân            │ HTTP REST / JSON            │ CSDL 1 Bệnh viện
 ┌────────────▼──────────────┐ ┌───────────▼───────────┐ ┌───────────────▼───────────┐
 │     HỆ LƯU TRỮ CLOUD      │ │   AI DIAGNOSTIC ENGINE│ │     DATABASE CỤC BỘ / CLOUD   │
-│ Google Drive / Firebase   │ │  FastAPI  ·  Cổng 8000│ │  MongoDB Atlas (Multi-Tenant)     │
-│ 01_Original_Scans (.zip)  │ │  Ensemble DeepLearning│ │  Visit, Patient, ImagingResult,   │
-│ 04_Patient_Reports (JSON) │ │  YOLOv8 + Grad-CAM    │ │  Visit, Invoice, Task             │
+│ Google Drive / Local PACS │ │  FastAPI  ·  Cổng 8000│ │  MongoDB (Single-Hospital)      │
+│ 01_Original_Scans (.zip)  │ │  Ensemble DeepLearning│ │  Hospital Profile, Visit, User,   │
+│ 04_Patient_Reports (JSON) │ │  YOLOv8 + Grad-CAM    │ │  ImagingResult, Invoice, Task     │
 └───────────────────────────┘ └───────────────────────┘ └───────────────────────────┘
 ```
 
@@ -89,7 +89,8 @@ $$\text{HIS (Tiếp đón, Viện phí)} \longrightarrow \text{RIS (Hàng đợi
 | **Bác sĩ Khám Lâm Sàng** | `doctor` | [DoctorWorkQueueScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/DoctorWorkQueueScreen.js) | Khám ngoại trú, ra y lệnh chụp MRI (`mriOrder`), chỉ định đơn thuốc, hội chẩn chuyên khoa. |
 | **Kỹ thuật viên CĐHA** | `technician` | [DoctorWorkQueueScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/DoctorWorkQueueScreen.js) | Bảng kiểm an toàn MRI, vận hành phòng chụp, nộp lát cắt tiêu biểu & file nén DICOM gốc. |
 | **Bác sĩ Đọc Phim (Radiologist)** | `doctor` | [ImagingResultScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/ImagingResultScreen.js) | Thẩm định hình ảnh y khoa, đối chiếu gợi ý AI, kết luận chẩn đoán và đóng dấu ký số điện tử. |
-| **Quản trị viên Bệnh viện** | `hospital_admin` / `admin` | [AdminDashboardScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/AdminDashboardScreen.js) | Quản lý giá khám, chỉ tiêu tiếp nhận/ngày, quản trị phòng máy MRI và phân quyền nhân sự. |
+| **Quản trị viên Bệnh viện (Ban Giám đốc)** | `hospital_admin` | [ClinicDashboardScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/ClinicDashboardScreen.js) | Quản lý hồ sơ bệnh viện, giá khám, phòng máy MRI, nhân sự, doanh thu/SLA, duyệt hoàn tiền 2 cấp & quyền ký CĐHA. |
+| **Quản trị Hệ thống (Phòng CNTT)** | `system_admin` | [AdminBackofficeScreen.jsx](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/AdminBackofficeScreen.jsx) | Vận hành hạ tầng, sao lưu/khôi phục mã hóa, phiên bản mô hình AI, Dataset, Audit Log & tài khoản (không truy cập bệnh án hay duyệt tài chính). |
 | **Bệnh nhân / Thân nhân** | `patient` | [PatientPortalScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/PatientPortalScreen.js) | Sổ sức khỏe đám mây cá nhân, xem kết quả MRI, quét mã VietQR PayOS, tra cứu diễn giải AI. |
 
 ---
@@ -107,7 +108,7 @@ team5/
 │   │   ├── controllers/                 # Bộ điều khiển xử lý nghiệp vụ (Visit, Imaging, Bed, Invoice...)
 │   │   ├── models/                      # Mô hình CSDL MongoDB Mongoose (Visit, User, ImagingResult...)
 │   │   ├── middlewares/                 # Auth JWT, RBAC, Tenancy, Multer Stream
-│   │   ├── plugins/tenancy.plugin.js    # Plugin cô lập dữ liệu đa viện (Multi-Tenancy)
+│   │   ├── plugins/patientIsolation.plugin.js # Plugin cô lập dữ liệu bệnh nhân (Anti-IDOR, Single-Hospital)
 │   │   └── config/googleDrive.js        # Cấu hình lưu trữ đám mây & stream backup
 │   ├── uploads/                         # Thư mục lưu trữ tệp tin nhị phân & file nén DICOM
 │   └── package.json
@@ -134,7 +135,7 @@ team5/
 | Phân hệ | Công nghệ chính | Phiên bản | Mục đích sử dụng |
 |---|---|---|---|
 | **Backend API** | Node.js, Express.js | Node v20+, Express ^4.19 | API Gateway, điều phối phiên, phân quyền RBAC, kiểm toán Audit Log. |
-| **Cơ sở dữ liệu** | MongoDB, Mongoose ODM | Mongoose ^8.3 | Lưu trữ dữ liệu NoSQL, hỗ trợ plugin Multi-Tenancy và thao tác nguyên tử. |
+| **Cơ sở dữ liệu** | MongoDB, Mongoose ODM | Mongoose ^8.3 | Lưu trữ dữ liệu NoSQL cho 1 bệnh viện, hỗ trợ `patientIsolationPlugin` (Anti-IDOR) và thao tác nguyên tử. |
 | **Frontend Web** | React Native, Expo Web, Tailwind v4 | Expo ~54.0, React 19 | Giao diện Web EMR đáp ứng (Responsive), chạy mượt trên cả PC và Tablet buồng bệnh. |
 | **AI Microservice** | Python, FastAPI, PyTorch, YOLOv8 | Python 3.10+, FastAPI | Phân loại 4 nhóm u não (Glioma, Meningioma, Pituitary, No tumor), Heatmap Grad-CAM. |
 | **PACS Cloud** | Google Drive API v3, Multer Stream | googleapis ^144, Multer | Lưu trữ luồng nhị phân file nén DICOM (.zip tối đa 200MB) và sao lưu báo cáo. |
@@ -291,7 +292,7 @@ Toàn bộ các điểm đứt gãy và nguy cơ logic y tế trước đây đ�
 
 | STT | Vị trí Mã Nguồn | Hạng Mục Nghiệp Vụ Chuẩn Hóa | Hiện Trạng Thực Tế Sau Khi Hoàn Thiện |
 | :---: | :--- | :--- | :--- |
-| **1** | [patient.controller.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/BE/src/controllers/patient.controller.js#L78-L101) | **Cô lập Dữ liệu Đa Viện (Cross-Tenant Isolation) & Chống ReDoS** | Áp dụng mệnh đề `$and` kết hợp bộ lọc `{ hospitalId }` cùng danh sách trường search. Thoát ký tự đặc biệt Regex chống tấn công ReDoS. Dữ liệu giữa các bệnh viện được cô lập theo từng bệnh viện. |
+| **1** | [patient.controller.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/BE/src/controllers/patient.controller.js) & [patientIsolation.plugin.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/BE/src/plugins/patientIsolation.plugin.js) | **Cô lập Bệnh nhân (Patient Isolation / Anti-IDOR) & Chống ReDoS** | Áp dụng `patientIsolationPlugin` tự động khóa chặt mọi truy vấn của bệnh nhân vào đúng `userId` (dùng `$and` tránh ghi đè `$or`, fail-closed `{ _id: null }` nếu thiếu định danh), kết hợp thoát ký tự đặc biệt Regex chống ReDoS. |
 | **2** | [invoice.controller.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/BE/src/controllers/invoice.controller.js#L34-L37) & [visit.controller.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/BE/src/controllers/visit.controller.js#L273-L275) | **Bảo vệ Phòng Ngừa Null Pointer cho Giá Viện Phí** | Sử dụng Optional Chaining & Nullish Coalescing: `hospital?.pricing?.examFee ?? 50000`, `mriFee ?? 1500000`, `aiFee ?? 200000`. Hệ thống hoạt động an toàn ngay cả khi BV chưa cấu hình bảng giá. |
 | **3** | [imaging.controller.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/BE/src/controllers/imaging.controller.js#L864-L895) | **Luồng AI Hỗ Trợ Sàng Lọc Chạy Ngầm Không Bị Nghẽn Trạng Thái** | KTV nộp ảnh có cờ `requestAiAnalysis`, backend tự động gọi tác vụ ngầm `executeAiPredictionInternal`. Tích hợp khối `catch` và nhánh fallback `else` tự động đưa ca bệnh về `chờ bác sĩ đọc` nếu AI server gặp sự cố. |
 | **4** | [HomeScreen.js](file:///c:/Users/Administrator/OneDrive/Desktop/team5/FE/src/screens/HomeScreen.js#L271-L280) | **Định Danh Đúng Vai Trò Kỹ Thuật Viên CĐHA** | Khai báo biến `isTechnician = user.role === 'technician'`. Hiển thị chuẩn xác nhãn `'Kỹ thuật viên Chẩn đoán Hình ảnh'` và mở khóa widget điều phối phòng chụp MRI trên trang chủ. |
@@ -406,10 +407,12 @@ Nhóm API `/api/v1/hospital-beds` còn trong mã nguồn nhưng không thuộc p
 > *"Dạ thưa Thầy/Cô, AI trong hệ thống được định vị chính xác là Hệ thống hỗ trợ quyết định lâm sàng (CDSS - Clinical Decision Support System), đóng vai trò như một người trợ lý đưa ra ý kiến tham khảo độc lập (Second Opinion), hoàn toàn KHÔNG THAY THẾ BÁC SĨ.  
 > Về mặt pháp lý y tế (Theo Luật Khám bệnh, chữa bệnh 2023 và Thông tư 46/2018/TT-BYT), người chịu trách nhiệm pháp lý duy nhất là Bác sĩ chuyên khoa CĐHA ký tên trên bản ghi. Hệ thống thiết kế tính năng 'Hiệu chỉnh kết quả AI' cho phép bác sĩ bác bỏ dự đoán của AI, sửa đổi kết luận và dữ liệu hiệu chỉnh này được lưu lại để tái huấn luyện mô hình."*
 
-### ❓ Câu 3: "Hệ thống làm thế nào để đảm bảo dữ liệu của Bệnh viện A không bị rò rỉ sang Bệnh viện B?"
+### ❓ Câu 3: "Tại sao hệ thống chuyển sang mô hình 1 Bệnh viện nhưng vẫn tách riêng `system_admin` và `hospital_admin`, và chống IDOR giữa các bệnh nhân như thế nào?"
 > **Trả lời chiến lược:**  
-> *"Dạ thưa Thầy/Cô, nhóm áp dụng kiến trúc Multi-Tenancy cấp độ ứng dụng thông qua Mongoose Plugin `tenancy.plugin.js`. Mọi Document trong cơ sở dữ liệu đều bắt buộc chứa trường `hospitalId`.  
-> Khi bất kỳ truy vấn nào được thực thi, Middleware xác thực JWT sẽ trích xuất `req.user.hospitalId` và plugin tự động chèn điều kiện lọc `{ hospitalId }` vào mọi câu lệnh Query ở tầng Database. Nhờ đó, người dùng ở viện này không thể đọc hoặc sửa dữ liệu của viện khác, tuân thủ nghiêm ngặt Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân."*
+> *"Dạ thưa Thầy/Cô, vì bài toán thực tế tập trung vận hành chuyên sâu cho 1 Bệnh viện chuyên khoa Thần kinh, nhóm loại bỏ lớp SaaS đa viện thừa (thuê bao, cấp phát nhiều viện) để tối ưu hiệu năng truy vấn & bộ chỉ mục MongoDB, nhưng **giữ nguyên nguyên tắc Phân tách Trách nhiệm (Separation of Duties — HIPAA §164.312 & TT 13/2025)** trong [ADR-0001](file:///c:/Users/Administrator/OneDrive/Desktop/team5/docs/adr/0001-single-hospital-architecture.md):  
+> 1. **Phòng CNTT (`system_admin`)** chỉ quản lý hạ tầng, sao lưu mã hóa, AI Model, Dataset và Audit Log — bị chặn 100% khỏi bệnh án lâm sàng (`denyPlatformAdmin`) và bảng giá/tài chính (`requireHospitalAdmin`).  
+> 2. **Ban Giám đốc (`hospital_admin`)** quản lý hồ sơ bệnh viện, nhân sự, bảng giá, doanh thu và duyệt hoàn tiền — không can thiệp backup hạ tầng hay AI Model Registry.  
+> 3. **Cô lập Bệnh nhân (`patientIsolationPlugin`)** tự động khóa chặt mọi câu lệnh truy vấn từ phiên bệnh nhân vào đúng `userId` cá nhân và fail-closed `{ _id: null }` với các collection nội bộ, đảm bảo bệnh nhân A không bao giờ đọc được hồ sơ bệnh nhân B."*
 
 ### ❓ Câu 4: "Bảng kiểm An toàn MRI giải quyết rủi ro gì trong thực tế bệnh viện?"
 > **Trả lời chiến lược:**  

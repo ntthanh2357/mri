@@ -7,7 +7,7 @@
 
 ## 4.1. SƠ ĐỒ MỐI QUAN HỆ THỰC THỂ (ENTITY RELATIONSHIP DIAGRAM - ERD)
 
-Cơ sở dữ liệu của hệ thống **NeuroScan AI** được thiết kế trên nền tảng MongoDB 7.0, kết hợp linh hoạt giữa mô hình Document NoSQL hiệu năng cao và các ràng buộc toàn vẹn quan hệ (Referential Integrity) phục vụ môi trường y tế đa cơ sở, đáp ứng các tiêu chuẩn khắt khe của Thông tư 46/2018/TT-BYT và HIPAA:
+Cơ sở dữ liệu của hệ thống **NeuroScan AI** được thiết kế trên nền tảng MongoDB 7.0 cho **mô hình 1 Bệnh viện Chuyên khoa Thần kinh duy nhất (Single-Hospital)**, kết hợp mô hình Document NoSQL hiệu năng cao, bộ chỉ mục ESR gọn sạch không còn tiền tố `hospitalId` thừa, plugin cô lập bệnh nhân `patientIsolationPlugin` (Anti-IDOR), đáp ứng các tiêu chuẩn khắt khe của Thông tư 13/2025/TT-BYT và HIPAA:
 
 ```mermaid
 erDiagram
@@ -26,7 +26,7 @@ erDiagram
 
     ImagingResult ||--o| User : "bác sĩ CĐHA ký duyệt"
 
-    Hospital ||--o{ TransferForm : "chuyển viện đi/đến"
+    Hospital ||--o{ TransferForm : "phiếu chuyển tuyến ngoại viện"
     Patient ||--o{ TransferForm : "được chuyển viện"
 
     Hospital {
@@ -39,10 +39,10 @@ erDiagram
 
     User {
         ObjectId _id PK
-        ObjectId hospitalId FK "Cơ sở trực thuộc"
+        ObjectId hospitalId FK "Tùy chọn (gắn hồ sơ bệnh viện duy nhất)"
         string email UK
         string passwordHash
-        string role "admin/doctor/technician/nurse/patient"
+        string role "system_admin/hospital_admin/department_head/doctor/radiologist/technician/nurse/patient"
         object profile "Họ tên, CCHN, Chuyên khoa"
     }
 
@@ -59,7 +59,7 @@ erDiagram
 
     Visit {
         ObjectId _id PK
-        ObjectId hospitalId FK "Cô lập đa cơ sở"
+        ObjectId hospitalId FK "Tùy chọn (tương thích ngược DB cũ)"
         ObjectId patientId FK
         ObjectId doctorId FK "Bác sĩ khám lâm sàng"
         string status "đang chờ/đang khám/chờ chụp/dang_chup/cho_bac_si_doc/hoan_tat/..."
@@ -114,14 +114,13 @@ erDiagram
 
     TransferForm {
         ObjectId _id PK
-        ObjectId hospitalId FK "Bệnh viện chuyển đi"
-        ObjectId targetHospitalId FK "Bệnh viện tiếp nhận (nếu có trong hệ thống)"
+        ObjectId hospitalId FK "Tùy chọn (hồ sơ bệnh viện gửi)"
         ObjectId patient_id FK
-        string transferTo "Nơi chuyển đến"
+        string transferTo "Cơ sở y tế tuyến ngoài tiếp nhận"
         string reason "Lý do chuyển tuyến (1 hoặc 2)"
         string recipientEmail "Email người nhận hồ sơ"
         date sentAt "Thời điểm gửi hồ sơ"
-        string status "draft/sent/failed/pending/accepted/rejected/completed/cancelled"
+        string status "draft/sent/failed/cancelled"
     }
 
     HashChainAuditLog {
@@ -148,7 +147,7 @@ Thực thể trung tâm điều phối luồng quy trình khám chữa bệnh, c
 | Tên trường (Field) | Kiểu dữ liệu | Bắt buộc | Mô tả & Ràng buộc nghiệp vụ |
 | :--- | :--- | :---: | :--- |
 | `_id` | ObjectId | Có | Khóa chính duy nhất của ca khám. |
-| `hospitalId` | ObjectId | Có | Mã định danh cơ sở y tế (Tenant Isolation). |
+| `hospitalId` | ObjectId | Không | Tham chiếu hồ sơ bệnh viện duy nhất (tùy chọn, giữ tương thích ngược DB cũ). |
 | `patientId` | ObjectId | Có | Tham chiếu thực thể `Patient`. |
 | `doctorId` | ObjectId | Có | Tham chiếu `User` (Bác sĩ chỉ định khám ban đầu). |
 | `status` | String (Enum) | Có | Quản lý bởi FSM: `'đang chờ'`, `'đang khám'`, `'chờ chụp'`, `'dang_chup'`, `'cho_ket_qua_ai'`, `'cho_bac_si_doc'`, `'hoan_tat'`, `'da_dong'`, `'cho_chup_lai'`, `'da_huy'`, `'loi_ai'`. |
@@ -177,7 +176,7 @@ Thực thể quản trị kết quả đọc phim, gợi ý của trí tuệ nh�
 | Tên trường (Field) | Kiểu dữ liệu | Bắt buộc | Mô tả & Ràng buộc nghiệp vụ |
 | :--- | :--- | :---: | :--- |
 | `_id` | ObjectId | Có | Khóa chính của phiếu kết quả chẩn đoán hình ảnh. |
-| `hospitalId` | ObjectId | Có | Mã cơ sở y tế thực hiện kỹ thuật. |
+| `hospitalId` | ObjectId | Không | Tham chiếu hồ sơ bệnh viện duy nhất (tùy chọn). |
 | `visitId` | ObjectId | Có | Tham chiếu ca khám tương ứng (`Visit`). |
 | `orderingDoctor` | String | Có | Họ tên Bác sĩ lâm sàng chỉ định chụp. |
 | `radiologist` | String | Có | Họ tên Bác sĩ CĐHA đọc và thẩm định kết quả. |
@@ -220,21 +219,25 @@ Thực thể bảo vệ tính toàn vẹn và chống giả mạo hồ sơ y t�
 
 ---
 
-## 4.3. CHIẾN LƯỢC ĐÁNH CHỈ MỤC HIỆU NĂNG CAO (COMPOUND INDEXING STRATEGY)
+## 4.3. CHIẾN LƯỢC ĐÁNH CHỈ MỤC HIỆU NĂNG CAO (SINGLE-HOSPITAL ESR INDEXING STRATEGY)
 
-Để tối ưu hóa thời gian phản hồi truy vấn dưới $15\text{ms}$ trên tập dữ liệu hàng triệu lượt khám, đồng thời bảo đảm an toàn dữ liệu đa cơ sở:
+Trong mô hình **1 Bệnh viện duy nhất**, toàn bộ tiền tố `hospitalId: 1` dư thừa đã được loại bỏ khỏi các compound index nóng (đồng bộ qua `BE/scripts/syncSingleHospitalIndexes.js`), giúp thu gọn bộ nhớ RAM chỉ mục và tối ưu chuẩn ESR (Equality → Sort → Range):
 
 ```javascript
-// 1. Chỉ mục Hàng đợi Lâm sàng & Hàng đợi KTV (Tenant Queue Index)
+// 1. Chỉ mục Hàng đợi Lâm sàng & Hàng đợi KTV (Single-Hospital ESR)
 db.visits.createIndex(
-  { hospitalId: 1, status: 1, priority: 1, createdAt: 1 },
-  { name: "idx_tenant_clinical_queue" }
+  { isDeleted: 1, status: 1, createdAt: -1 },
+  { name: "idx_clinical_queue_active" }
+);
+db.visits.createIndex(
+  { doctorId: 1, status: 1 },
+  { name: "idx_doctor_active_queue" }
 );
 
-// 2. Chỉ mục định danh duy nhất Bệnh nhân theo CCCD trong từng Cơ sở
-db.patients.createIndex(
-  { hospitalId: 1, identityCard: 1 },
-  { unique: true, sparse: true, name: "idx_unique_patient_cccd" }
+// 2. Chỉ mục Nghiên cứu DICOM duy nhất theo StudyInstanceUID (Partial Unique)
+db.dicomstudies.createIndex(
+  { studyUID: 1 },
+  { unique: true, partialFilterExpression: { studyUID: { $type: "string", $gt: "" } }, name: "idx_unique_dicom_study_uid" }
 );
 
 // 3. Chỉ mục Chuỗi băm Mật mã học (Bảo đảm tuần tự không phân nhánh)
@@ -243,16 +246,24 @@ db.hashchainauditlogs.createIndex(
   { unique: true, name: "idx_unique_hash_chain_seq" }
 );
 
-// 4. Chỉ mục truy vấn Lịch sử Chẩn đoán Hình ảnh Mini-PACS
+// 4. Chỉ mục Lịch sử Chẩn đoán Hình ảnh & Xét nghiệm (dùng chung cho cả nhân viên và Cổng Bệnh nhân)
 db.imagingresults.createIndex(
-  { hospitalId: 1, visitId: 1, isSigned: 1, createdAt: -1 },
-  { name: "idx_tenant_pacs_history" }
+  { medicalId: 1, reportDate: -1, createdAt: -1 },
+  { name: "idx_pacs_history_by_medical_id" }
+);
+db.lab_orders.createIndex(
+  { patient_id: 1, ordered_at: -1 },
+  { name: "idx_lab_orders_by_patient" }
 );
 
-// 5. Chỉ mục Đối soát Hóa đơn Viện phí PayOS
+// 5. Chỉ mục Hóa đơn & Đối soát PayOS
 db.invoices.createIndex(
-  { hospitalId: 1, payosOrderCode: 1, status: 1 },
-  { name: "idx_tenant_payos_reconcile" }
+  { status: 1, createdAt: -1 },
+  { name: "idx_invoices_by_status_created" }
+);
+db.invoices.createIndex(
+  { "payosLinks.orderCode": 1 },
+  { sparse: true, name: "idx_invoices_payos_order_code" }
 );
 ```
-Các chỉ mục phức hợp trên tránh quét toàn bảng (Table Scan), giúp toàn bộ các thao tác nghiệp vụ lâm sàng đạt hiệu năng tối ưu ngay cả khi hệ thống chịu tải cao điểm.
+Các chỉ mục ESR gọn sạch trên loại bỏ hoàn toàn các cặp index trùng lặp từng phải duy trì cho `bypassTenancy`, tránh COLLSCAN trên cả luồng nhân viên lẫn Cổng Bệnh nhân.

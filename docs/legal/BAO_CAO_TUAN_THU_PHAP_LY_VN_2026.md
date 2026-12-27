@@ -23,13 +23,13 @@ Dựa trên kết quả quét mã nguồn tự động (`scan.sh`), hệ thống
 - **Tích hợp Trí tuệ nhân tạo (AI):** Pipeline phân vùng u não tự động (Brain Tumor Segmentation) và gợi ý báo cáo có cấu trúc (RANO Criteria).
 - **Hệ thống xác thực đa vai trò:** Phân quyền kiểm soát truy cập (RBAC) 8 vai trò bệnh viện: Bác sĩ điều trị, Bác sĩ CĐHA, Kỹ thuật viên, Điều dưỡng, Dược sĩ, Thu ngân/Lễ tân, Quản trị bệnh viện, Quản trị hệ thống.
 
-### Văn bản quy phạm pháp luật áp dụng đối chiếu:
-1. **Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15** (Hiệu lực 01/01/2026) & **Nghị định 356/2025/NĐ-CP** (Thay thế Nghị định 13/2023/NĐ-CP).
-2. **Luật Khám bệnh, chữa bệnh số 15/2023/QH15** & **Thông tư 46/2018/TT-BYT** của Bộ Y tế quy định về Hồ sơ bệnh án điện tử.
+### Văn bản quy phạm pháp luật áp dụng đối chiếu (đã cập nhật 12/2026):
+1. **Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15** (Hiệu lực 01/01/2026) & **Nghị định 356/2025/NĐ-CP** (thay thế Nghị định 13/2023/NĐ-CP).
+2. **Luật Khám bệnh, chữa bệnh số 15/2023/QH15** & **Thông tư 13/2025/TT-BYT** của Bộ Y tế quy định về Hồ sơ bệnh án điện tử (thay thế Thông tư 46/2018/TT-BYT).
 3. **Luật Trí tuệ nhân tạo số 134/2025/QH15** (Hiệu lực 01/03/2026) & **Nghị định 142/2026/NĐ-CP** về minh bạch AI và hệ thống AI rủi ro cao trong y tế.
-4. **Luật An ninh mạng số 24/2018/QH15** & **Nghị định 53/2022/NĐ-CP** quy định chi tiết về lưu trữ dữ liệu tại Việt Nam.
-5. **Luật Giao dịch điện tử số 20/2023/QH15** quy định về chữ ký số, chứng từ điện tử y tế.
-6. **Luật Thương mại điện tử 2025** & Quy định về cổng thanh toán trung gian.
+4. **Luật An ninh mạng số 116/2025/QH15** (Hiệu lực 01/07/2026, thay thế Luật 24/2018/QH14 & Luật 86/2015/QH13) & **Nghị định 333/2026/NĐ-CP** (thay thế Nghị định 53/2022/NĐ-CP).
+5. **Luật Giao dịch điện tử số 20/2023/QH15** & **Nghị định 23/2025/NĐ-CP** quy định về chữ ký số, chứng từ điện tử y tế.
+6. **Luật Thương mại điện tử số 122/2025/QH15** & **Nghị định 248/2026/NĐ-CP**; **Luật Bảo vệ quyền lợi người tiêu dùng số 19/2023/QH15**.
 
 ---
 
@@ -37,13 +37,13 @@ Dựa trên kết quả quét mã nguồn tự động (`scan.sh`), hệ thống
 
 *Quy ước đánh giá: 🔴 Cần xử lý ngay · 🟡 Nên cải thiện · 🟢 Đạt yêu cầu · ⚪ Không áp dụng*
 
-| Lĩnh vực kiểm tra | 🔴 | 🟡 | 🟢 | Đánh giá chung |
+| Lĩnh vực kiểm tra | 🔴 | 🟡 | 🟢 | Đánh giá chung (đã đối chiếu mã nguồn tháng 12/2026) |
 | :--- | :---: | :---: | :---: | :--- |
-| **1. Bảo vệ dữ liệu cá nhân (PDPL 2025 / NĐ 356)** | 0 | 1 | 6 | Hệ thống đã có mã hóa AES-256-GCM cho CCCD/BHYT, có bảng kiểm đồng ý (Consent Form). Cần bổ sung trang điều khoản rút lại đồng ý (DSAR) ở Cổng bệnh nhân. |
-| **2. Bệnh án điện tử & Khám chữa bệnh (TT 46/2018)** | 0 | 0 | 5 | Đạt xuất sắc: Có Audit Log Hash-chain chống chối bỏ, khóa EMR sau khi xuất viện, chữ ký số PAdES chuẩn y khoa, phân quyền SoD chặt chẽ. |
-| **3. Minh bạch Trí tuệ nhân tạo (AI Law 2025)** | 0 | 0 | 4 | Đạt chuẩn: Có nhãn "Phân tích hỗ trợ bởi NeuroScan AI", miễn trừ trách nhiệm y khoa rõ ràng, bắt buộc bác sĩ CĐHA xác nhận lại trước khi ký. |
-| **4. An ninh mạng & Lưu trữ dữ liệu (NĐ 53/2022)** | 0 | 1 | 3 | Kiến trúc Hybrid PACS lưu trữ tệp gốc tại máy chủ cục bộ (On-premise / Local Hospital Server). Cần rà soát các dịch vụ cloud ngoại vi (nếu có). |
-| **5. Giao dịch điện tử & Viện phí (E-Transactions)** | 0 | 0 | 4 | Tích hợp PayOS Webhook xác thực chữ ký HMAC-SHA256, tự động gạch nợ viện phí, chống thu trùng, hoàn tiền minh bạch theo đúng số thực trả. |
+| **1. Bảo vệ dữ liệu cá nhân (Luật 91/2025/QH15 & NĐ 356/2025/NĐ-CP)** | 4 | 4 | 4 | Đã tắt hoàn toàn ô tích sẵn (`default: false`) ở `PrivacyConsentsScreen` & `DataPrivacyConsent`, mã hóa AES-256-GCM CCCD/BHYT. Còn cần bổ sung: trang Chính sách bảo vệ DLCN công khai, ô đồng ý tại form đăng ký, cưỡng chế thu hồi consent trong pipeline AI/Drive và hồ sơ TIA Mẫu 09. |
+| **2. Bệnh án điện tử & Khám chữa bệnh (Luật 15/2023 & TT 13/2025/TT-BYT)** | 0 | 2 | 5 | Audit Log Hash-chain chống chối bỏ, khóa EMR bất biến + Addendum, phân quyền SoD chặt chẽ. Báo cáo CĐHA lưu `internal_hash` nội bộ; PDF xuất cho bệnh nhân hỗ trợ ký số PAdES (`pdfSignature.service.js`) khi nạp chứng thư CA. |
+| **3. Minh bạch Trí tuệ nhân tạo (Luật 134/2025/QH15 & NĐ 142/2026/NĐ-CP)** | 1 | 2 | 3 | Có nhãn hỗ trợ lâm sàng (CDSS) và đồng ý minh bạch trước khi dùng Chatbot Gemini (`HealthChatScreen`). Cần lập hồ sơ đánh giá sự phù hợp AI rủi ro cao theo lộ trình Điều 35 Luật 134/2025. |
+| **4. An ninh mạng & Lưu trữ dữ liệu (Luật 116/2025/QH15 & NĐ 333/2026/NĐ-CP)** | 1 | 2 | 2 | Kiến trúc Hybrid PACS lưu trữ tệp gốc tại chỗ (Local Storage First) và mã hóa AES-256-GCM. Cần thiết lập chính sách bảo toàn log ≥ 12 tháng tách biệt tác vụ ẩn danh và quy trình báo cáo sự cố 72 giờ (Mẫu 08). |
+| **5. Giao dịch điện tử & Mobile App (Luật 20/2023, NĐ 23/2025, Checklist 09)** | 1 | 2 | 3 | PayOS Webhook xác thực HMAC-SHA256, đã gỡ quyền thừa `RECORD_AUDIO`/`SYSTEM_ALERT_WINDOW`, tắt `usesCleartextTraffic`/`allowBackup` và bổ sung `ios.infoPlist` tiếng Việt. Còn cần bổ sung mục yêu cầu xóa tài khoản / DSAR trong app. |
 
 ---
 
@@ -59,7 +59,7 @@ Dựa trên kết quả quét mã nguồn tự động (`scan.sh`), hệ thống
 - **🟡 Đề xuất cải thiện (Quyền của chủ thể dữ liệu - Điều 4 Luật 91/2025):**
   - Cần hiển thị rõ ràng hơn chức năng "Yêu cầu trích xuất dữ liệu cá nhân" (Data Portability) và "Rút lại sự đồng ý chia sẻ" trên Cổng thông tin bệnh nhân (Patient Portal) với thời hạn phản hồi tuân thủ Điều 5 Nghị định 356/2025 (2 ngày làm việc cho phản hồi, tối đa 15-20 ngày cho xử lý rút đồng ý).
 
-### 3.2. Tính Toàn Vẹn Hồ Sơ Bệnh Án Điện Tử (TT 46/2018/TT-BYT)
+### 3.2. Tính Toàn Vẹn Hồ Sơ Bệnh Án Điện Tử (TT 13/2025/TT-BYT)
 - **🟢 Toàn vẹn & Chống sửa đổi sau khi chốt bệnh án:**
   - Lượt khám sau khi hoàn tất hoặc xuất viện được chuyển sang trạng thái đóng/khóa.
   - Mọi thao tác nghiệp vụ đều được ghi nhận vào `AuditLog` có liên kết mã băm cryptographic (Hash-chain) ghi nhận danh tính nhân viên, địa chỉ IP, hành động và thời gian thực hiện.
@@ -73,7 +73,7 @@ Dựa trên kết quả quét mã nguồn tự động (`scan.sh`), hệ thống
   - Trên giao diện `ImagingResultScreen.js` và bản in PDF luôn có nhãn rõ ràng:  
     *“Kết quả phân tích hình ảnh được hỗ trợ bởi hệ thống Trí tuệ nhân tạo NeuroScan AI. Kết quả chỉ mang tính chất tham khảo chuyên môn và bắt buộc phải được Bác sĩ Chẩn đoán hình ảnh thẩm định, kết luận và ký duyệt số.”*
 
-### 3.4. Lưu Trữ Dữ Liệu An Ninh Mạng (Nghị định 53/2022/NĐ-CP)
+### 3.4. Lưu Trữ Dữ Liệu An Ninh Mạng (Luật 116/2025/QH15 & NĐ 333/2026/NĐ-CP)
 - **🟢 Lưu trữ dữ liệu y tế tại chỗ (On-Premise / Local Storage First):**
   - Hệ thống sử dụng kiến trúc `localAdapter.js` và `pacsQueue.service.js`: tệp DICOM và ảnh chụp được lưu trữ vật lý tại ổ đĩa máy chủ nội bộ bệnh viện (Local Storage), áp dụng cơ chế băm chống trùng lặp SHA-256.
 - **🟡 Dịch vụ Cloud đồng bộ phụ trợ (Google Drive Mirror):**

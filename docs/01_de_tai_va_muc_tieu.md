@@ -41,7 +41,7 @@ Việc nghiên cứu, thiết kế và xây dựng hệ thống **NeuroScan AI**
 ## 1.3. MỤC TIÊU CỦA ĐỀ TÀI
 
 ### 1.3.1. Mục tiêu tổng quát
-Thiết kế, xây dựng và đánh giá thực nghiệm hệ thống phần mềm hoàn chỉnh **NeuroScan AI** phục vụ quy trình chẩn đoán hình ảnh và bệnh án điện tử đa cơ sở (Multi-Tenant RIS/EMR/Mini-PACS, kèm phần HIS tối thiểu gồm tiếp đón và thu viện phí) tích hợp Hệ thống Trọng tài Đồng thuận Đa mô hình (**MAICS**: Bayesian CNN Ensemble + YOLOv8 Spatial Localization + Gemini 3.1 Flash-Lite VLM Arbitration) hỗ trợ sàng lọc u não trên ảnh chụp cộng hưởng từ MRI sọ não, đáp ứng toàn diện các tiêu chuẩn pháp lý y tế Việt Nam và quốc tế.
+Thiết kế, xây dựng và đánh giá thực nghiệm hệ thống phần mềm hoàn chỉnh **NeuroScan AI** phục vụ quy trình chẩn đoán hình ảnh và bệnh án điện tử cho **1 bệnh viện chuyên khoa Thần kinh duy nhất** (Single-Hospital RIS/EMR/Mini-PACS, kèm phần HIS tối thiểu gồm tiếp đón và thu viện phí; phân tách chặt chẽ vai trò Quản trị Hệ thống CNTT `system_admin` và Quản trị Bệnh viện `hospital_admin`) tích hợp Hệ thống Trọng tài Đồng thuận Đa mô hình (**MAICS**: Bayesian CNN Ensemble + YOLOv8 Spatial Localization + Gemini 3.1 Flash-Lite VLM Arbitration) hỗ trợ sàng lọc u não trên ảnh chụp cộng hưởng từ MRI sọ não, đáp ứng toàn diện các tiêu chuẩn pháp lý y tế Việt Nam và quốc tế.
 
 ### 1.3.2. Mục tiêu cụ thể
 1. **Về mặt nghiệp vụ y tế & quy trình khám chữa bệnh lâm sàng:**
@@ -51,7 +51,7 @@ Thiết kế, xây dựng và đánh giá thực nghiệm hệ thống phần m�
    - Thu viện phí tự chi trả (tiền mặt, VietQR / PayOS) và chính sách Cấp cứu ngoại lệ ("Chụp trước, thu sau"). Thanh toán qua BHYT nằm ngoài phạm vi đồ án (xem mục 1.4.3).
 2. **Về mặt công nghệ, kiến trúc phần mềm & bảo mật dữ liệu:**
    - Xây dựng kiến trúc phân tầng sạch (**Layered Clean Architecture**: Route $\rightarrow$ Controller $\rightarrow$ Service $\rightarrow$ Model) đảm bảo tính độc lập, dễ bảo trì và khả năng kiểm thử tự động toàn diện.
-   - Hiện thực hóa mô hình **Đa cơ sở thuê bao (Multi-Tenancy)** với cơ chế cô lập dữ liệu theo từng bệnh viện (`hospitalId`), hàm thẩm định `checkPatientTenancy` và ranh giới bảo mật riêng cho bệnh nhân tự do B2C.
+   - Hiện thực hóa mô hình **1 Bệnh viện duy nhất với Phân tách Trách nhiệm (Separation of Duties)** và **Cô lập Bệnh nhân (`patientIsolationPlugin` / Anti-IDOR)**: tách biệt hoàn toàn quyền hạ tầng CNTT (`system_admin`) khỏi vận hành & tài chính bệnh viện (`hospital_admin`), đồng thời cô lập tuyệt đối dữ liệu giữa các bệnh nhân trên cổng sức khỏe cá nhân (chi tiết tại `docs/adr/0001-single-hospital-architecture.md`).
    - Tối ưu hóa hiệu năng truyền tải ảnh y tế bằng kỹ thuật **Multer Streaming nhị phân ghi trực tiếp xuống đĩa**, giảm nguy cơ tràn RAM (Out-Of-Memory) khi tải các tập ảnh dung lượng lớn.
    - Triển khai cơ chế kiểm soát tranh chấp tài nguyên đồng thời (**Concurrency Control**) bằng thao tác khóa nguyên tử trên MongoDB (`findOneAndUpdate`), ngăn hai người cùng ký một báo cáo CĐHA hoặc cùng duyệt một khoản hoàn tiền.
    - Thiết lập chuỗi băm mật mã **Cryptographic Tamper-Evident Hash Chain** (SHA-256) bảo vệ tính toàn vẹn hồ sơ bệnh án EMR, phát hiện can thiệp CSDL trái phép và kết nối cảnh báo SIEM.
@@ -75,17 +75,18 @@ Thiết kế, xây dựng và đánh giá thực nghiệm hệ thống phần m�
 - Quy trình chuyên môn, quy chế chẩn đoán hình ảnh và quy chuẩn hồ sơ bệnh án tại các bệnh viện Việt Nam.
 - Dữ liệu hình ảnh y tế cộng hưởng từ sọ não (MRI các chuỗi xung T1, T2, FLAIR, T1-contrast).
 - Mô hình thị giác máy tính phát hiện tổn thương (YOLOv8) kết hợp mạng nơ-ron tích chập (CNN) và mô hình ngôn ngữ - thị giác lớn (VLM).
-- Kiến trúc phần mềm phân tán, RESTful API bảo mật, Single Page Application (SPA) đa nền tảng và cơ chế an toàn CSDL Multi-Tenant.
+- Kiến trúc phần mềm phân tán, RESTful API bảo mật, Single Page Application (SPA) đa nền tảng và cơ chế an toàn CSDL 1 Bệnh viện (`patientIsolationPlugin`, Separation of Duties).
 - Các tiêu chuẩn pháp lý y tế: Thông tư 46/2018/TT-BYT, Thông tư 54/2017/TT-BYT, Luật Khám bệnh, chữa bệnh 15/2023/QH15, HIPAA và Hướng dẫn phân loại u hệ thần kinh trung ương WHO CNS5 (2021).
 
 ### 1.4.2. Phạm vi nghiên cứu
-- **Phạm vi chức năng:** Hệ thống tập trung vào 6 phân hệ người dùng chính:
+- **Phạm vi chức năng:** Hệ thống tập trung vào 7 phân hệ người dùng chính (tách bạch Quản trị Bệnh viện và Quản trị Hệ thống CNTT):
   1. *Phân hệ Bác sĩ Khám lâm sàng (Doctor Workstation)*
   2. *Phân hệ Kỹ thuật viên Hình ảnh (Technician Imaging Console)*
   3. *Phân hệ Bác sĩ Chẩn đoán hình ảnh (Radiologist Workstation)*
   4. *Phân hệ Điều dưỡng & Tiếp đón (Nurse Reception Console)*: tiếp đón, sinh hiệu, phiếu chăm sóc, thu viện phí
   5. *Phân hệ Người bệnh (Patient Portal)*
-  6. *Phân hệ Quản trị Bệnh viện (Hospital Admin Dashboard)*
+  6. *Phân hệ Quản trị Bệnh viện (Hospital Admin Dashboard — Ban Giám đốc)*
+  7. *Phân hệ Quản trị Hệ thống (System Admin Console — Phòng CNTT)*: hạ tầng, sao lưu mã hóa, AI Models, Dataset, Audit Log (không truy cập bệnh án hay tài chính)
 - **Phạm vi hỗ trợ sàng lọc của AI:** Tập trung phát hiện và phân loại 3 nhóm u não phổ biến nhất: U thần kinh đệm (Glioma), U màng não (Meningioma), U tuyến yên (Pituitary Adenoma) và trường hợp nhu mô não bình thường (No Tumor).
 - **Phạm vi pháp lý & bảo mật:** Áp dụng nghiêm ngặt các quy định về lưu trữ bệnh án tối thiểu 10 - 30 năm (cấm xóa cứng vật lý), bảo mật định danh PII/CCCD và kiểm soát phiên làm việc liên tục cho nhân viên y tế.
 

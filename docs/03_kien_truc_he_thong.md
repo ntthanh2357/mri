@@ -7,7 +7,7 @@
 
 ## 3.1. TỔNG QUAN KIẾN TRÚC VÀ MÔ HÌNH C4
 
-Hệ thống **NeuroScan AI** được thiết kế theo kiến trúc hướng dịch vụ hiện đại kết hợp mô hình phân tầng sạch (Clean Layered Architecture), đảm bảo tính sẵn sàng cao, bảo vệ bí mật y tế cấp độ cao và khả năng mở rộng đa cơ sở khám chữa bệnh linh hoạt.
+Hệ thống **NeuroScan AI** được thiết kế theo kiến trúc hướng dịch vụ hiện đại kết hợp mô hình phân tầng sạch (Clean Layered Architecture), tối ưu hóa vận hành cho **1 bệnh viện chuyên khoa Thần kinh duy nhất (Single-Hospital)**, đảm bảo tính sẵn sàng cao, phân tách trách nhiệm (Separation of Duties) giữa Quản trị Hệ thống CNTT (`system_admin`) và Quản trị Bệnh viện (`hospital_admin`), cùng cơ chế cô lập dữ liệu bệnh nhân chống IDOR.
 
 ### 3.1.1. Sơ đồ C4 Cấp độ 1: Bối Cảnh Hệ Thống (System Context Diagram)
 
@@ -65,7 +65,7 @@ graph TB
     end
 
     subgraph DataLayer ["Lớp Lưu Trữ & Toàn Vẹn Dữ Liệu (Storage & Integrity Layer)"]
-        MONGO[("🍃 MongoDB 7.0 Multi-Tenant Cluster<br/>(Collections: Tenants, Users, Visits, EMR, HashChain)"):]::db
+        MONGO[("🍃 MongoDB 7.0 Single-Hospital Database<br/>(Collections: Hospital Profile, Users, Visits, EMR, HashChain)")]:::db
         STORAGE[("📁 Multi-Tier Storage (Local SSD / Google Cloud / S3)<br/>(Fast Access Key-Slices & Long-term DICOM Archives)"):]::db
         SQLITE[("📜 SQLite Audit DB<br/>(Cục bộ AI Engine: audit_logs.db)"):]::db
     end
@@ -84,57 +84,37 @@ graph TB
 
 ---
 
-## 3.2. KIẾN TRÚC ĐA CƠ SỞ (MULTI-TENANCY ARCHITECTURE) VÀ CÔ LẬP DỮ LIỆU B2C
+## 3.2. KIẾN TRÚC 1 BỆNH VIỆN (SINGLE-HOSPITAL), PHÂN TÁCH TRÁCH NHIỆM & CÔ LẬP BỆNH NHÂN
 
-Để đáp ứng mô hình triển khai cho chuỗi bệnh viện đa cơ sở hoặc mạng lưới bệnh viện vệ tinh, hệ thống áp dụng mô hình **Shared Database, Shared Schema with Strict Logical Isolation**:
+Thay vì gánh chi phí phức tạp của lớp SaaS đa bệnh viện (thuê bao, cấp phát nhiều viện, duyệt liên viện nội bộ), NeuroScan AI áp dụng **Kiến trúc 1 Bệnh viện thuần nhất** kết hợp **Phân tách Trách nhiệm (Separation of Duties — ADR-0001)** và **Cô lập Bệnh nhân (`patientIsolationPlugin`)**:
 
 ```
 +-----------------------------------------------------------------------------+
-|                     NEUROSCAN MULTI-TENANT DATABASE                         |
+|                    NEUROSCAN SINGLE-HOSPITAL ARCHITECTURE                   |
 +-----------------------------------------------------------------------------+
-| [Hospital Tenants Collection]                                               |
-|  - Hospital A: Bệnh viện Bạch Mai - Hà Nội (hospitalId: HOSP_A)             |
-|  - Hospital B: Bệnh viện Chợ Rẫy - TP.HCM (hospitalId: HOSP_B)              |
+| [Single Primary Hospital Profile]                                           |
+|  - 1 bản ghi cấu hình duy nhất: Thông tin pháp lý, GPKD, Bảng giá, Chính sách|
 +-----------------------------------------------------------------------------+
-| [Tenancy-Isolated Collections: Visits, Patients, EMRs, Invoices]            |
-|  - Document 1: { hospitalId: ObjectId("HOSP_A"), patientId: P01, ... }      |
-|  - Document 2: { hospitalId: ObjectId("HOSP_B"), patientId: P02, ... }      |
+| [Strict Separation of Duties (RBAC)]                                        |
+|  - system_admin (Phòng CNTT): SLA, Backup mã hóa, AI Model, Dataset, Audit  |
+|    → Bị chặn 100% khỏi bệnh án lâm sàng (denyPlatformAdmin) & bảng giá/thu  |
+|  - hospital_admin (Ban Giám đốc): Hồ sơ viện, nhân sự, MRI, giá, doanh thu  |
+|    → Bị chặn 100% khỏi backup hệ thống, AI Model Registry, cấu hình hạ tầng |
 +-----------------------------------------------------------------------------+
-| [B2C Independent Patient Boundary (Bệnh nhân tự do)]                        |
-|  - Patient Document: { hospitalId: null, isB2C: true, phone: "0901234567" } |
-|  - Bác sĩ bệnh viện KHÔNG được xem trích lục nếu chưa có ca khám liên kết.  |
+| [Patient Isolation Boundary (patientIsolationPlugin — Anti-IDOR)]           |
+|  - Bệnh nhân chỉ truy vấn được đúng bản ghi của chính mình (patientId/userId)|
+|  - Bệnh nhân tự đăng ký chưa có Visit không lộ ra danh sách tiếp đón nội bộ |
 +-----------------------------------------------------------------------------+
 ```
 
-### Các Nguyên Tắc Bảo Mật Đa Cơ Sở Cốt Lõi:
-1. **Tenant Context Binding (Gắn ngữ cảnh cơ sở):**
-   - Khi người dùng đăng nhập thành công, thông tin `hospitalId` và vai trò `role` được ký mã hóa trong JWT token.
-   - Middleware `protect` giải mã token và gắn vào `req.user`.
-2. **Thẩm định Sở hữu Đa cơ sở (`checkPatientTenancy`):**
-   - Mọi thao tác truy cập hồ sơ bệnh án, lịch sử khám và tài liệu y khoa đều phải thông qua hàm thẩm định trung tâm `checkPatientTenancy(patientId, req.user)`:
-     ```javascript
-     export async function checkPatientTenancy(patientId, user) {
-       const patient = await Patient.findById(patientId);
-       if (!patient) return { allowed: false, status: 404, message: "Không tìm thấy bệnh nhân" };
-       
-       // Bệnh nhân tự do B2C: Chỉ chính bệnh nhân hoặc bác sĩ có ca khám trực tiếp mới được xem
-       if (!patient.hospitalId) {
-         if (user.role === 'patient' && user.id.toString() === patient._id.toString()) {
-           return { allowed: true };
-         }
-         const hasActiveVisit = await Visit.exists({ patientId: patient._id, hospitalId: user.hospitalId });
-         if (!hasActiveVisit) {
-           return { allowed: false, status: 403, message: "Từ chối truy cập: Bệnh nhân tự do không thuộc cơ sở của bạn" };
-         }
-       }
-       
-       // Bệnh nhân thuộc cơ sở: Bắt buộc hospitalId phải trùng khớp
-       if (patient.hospitalId && patient.hospitalId.toString() !== user.hospitalId?.toString()) {
-         return { allowed: false, status: 403, message: "Từ chối truy cập: Bệnh nhân thuộc cơ sở y tế khác" };
-       }
-       return { allowed: true };
-     }
-     ```
+### Các Nguyên Tắc Bảo Mật Cốt Lõi:
+1. **Separation of Duties Middleware (`requireSystemAdmin`, `requireHospitalAdmin`, `denyPlatformAdmin`):**
+   - `requireSystemAdmin` chỉ chấp nhận `system_admin` (và bí danh kế thừa `admin` cho tài khoản cũ).
+   - `requireHospitalAdmin` chỉ chấp nhận duy nhất `hospital_admin`, chặn `system_admin` can thiệp bảng giá và tài chính bệnh viện.
+   - `denyPlatformAdmin` chặn `system_admin`/`admin` tại toàn bộ router lâm sàng (`visits`, `patients`, `emr`, `imaging`, `transfers`, `invoices`).
+2. **Thẩm định Quyền Truy cập Hồ sơ Bệnh nhân (`checkPatientTenancy` & `patientIsolationPlugin`):**
+   - Mọi truy vấn từ phiên bệnh nhân (`role === "patient"`) tự động bị khóa chặt vào chính `userId` của người gọi qua `patientIsolationPlugin` (fail-closed `{ _id: null }` với collection nội bộ không có trường định danh bệnh nhân).
+   - Tài khoản tự đăng ký trên cổng sức khỏe cá nhân (`hospitalId: null`) chưa có lượt khám (`Visit`) tại bệnh viện sẽ không lộ ra danh sách bệnh nhân nội bộ của nhân viên y tế.
 3. **Phòng chống Tấn công ReDoS (Regular Expression Denial of Service):**
    - Mọi chuỗi tìm kiếm từ người dùng (`req.query.search`) đều được chuẩn hóa bằng hàm escape meta-characters trước khi đưa vào toán tử `$regex`:
      ```javascript

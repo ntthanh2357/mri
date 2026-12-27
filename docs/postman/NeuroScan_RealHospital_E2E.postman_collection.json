@@ -1,0 +1,325 @@
+{
+  "info": {
+    "name": "NeuroScan AI — Real Hospital End-to-End Clinical Flows (Single-Hospital v3.5)",
+    "description": "Bộ kiểm thử Postman Collection v2.1 kiểm tra toàn trình 8 bước lâm sàng bệnh viện + cô lập bệnh nhân (anti-IDOR) + Separation of Duties (system_admin vs hospital_admin) + IT Ops Single-Hospital v3.5.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:3000" },
+    { "key": "receptionistToken", "value": "" },
+    { "key": "nurseToken", "value": "" },
+    { "key": "doctorToken", "value": "" },
+    { "key": "technicianToken", "value": "" },
+    { "key": "radiologistToken", "value": "" },
+    { "key": "patientToken", "value": "" },
+    { "key": "patientOtherToken", "value": "" },
+    { "key": "systemAdminToken", "value": "" },
+    { "key": "patientId", "value": "" },
+    { "key": "doctorId", "value": "" },
+    { "key": "nurseId", "value": "" },
+    { "key": "visitId", "value": "" },
+    { "key": "invoiceId", "value": "" },
+    { "key": "imagingId", "value": "" },
+    { "key": "labOrderId", "value": "" },
+    { "key": "recordId", "value": "" },
+    { "key": "signedSliceUrl", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "01. Health Check (/ping)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/ping"
+      },
+      "x-expect": { "status": 200, "hasKey": "message" }
+    },
+    {
+      "name": "02. Auth — Verify Receptionist Profile (/auth/me)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{receptionistToken}}" }],
+        "url": "{{baseUrl}}/auth/me"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["user.role", "receptionist"] }
+    },
+    {
+      "name": "03. Step 1 — Reception Create Visit (đang chờ)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{receptionistToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"patientId\":\"{{patientId}}\",\"doctorId\":\"{{doctorId}}\",\"nurseId\":\"{{nurseId}}\",\"reason\":\"Đau đầu vùng trán kéo dài 2 tuần\",\"priority\":\"trung bình\",\"visitType\":\"Ngoại trú\"}"
+        },
+        "url": "{{baseUrl}}/api/v1/visits"
+      },
+      "x-expect": { "status": 201, "saveVar": { "visitId": "visit._id" } }
+    },
+    {
+      "name": "04. Step 2 — Nurse Record Vitals (đang chờ → đang khám)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{nurseToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"vitals\":{\"pulse\":78,\"bloodPressure\":\"120/80\",\"temperature\":36.8,\"spo2\":98,\"respiratoryRate\":16,\"height\":168,\"weight\":62}}"
+        },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/vitals"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["visit.status", "đang khám"] }
+    },
+    {
+      "name": "05. Step 3 — Doctor Order Brain MRI (đang khám → chờ chụp + Draft Invoice)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{doctorToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"region\":\"Sọ não (Brain)\",\"withContrast\":false,\"requestAiAnalysis\":false,\"clinicalScenario\":\"initial_diagnosis\",\"instructions\":\"Nghi ngờ tổn thương thùy trán\"}"
+        },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/mri-order"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["visit.status", "chờ chụp"], "saveVar": { "invoiceId": "visit.invoiceId" } }
+    },
+    {
+      "name": "06. Negative Gate — Unpaid Outpatient Blocked at MRI Safety Check (402)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{technicianToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"hasPacemakerOrMetal\":false,\"hasClaustrophobia\":false,\"hasKidneyDisease\":false,\"isPregnant\":false,\"passed\":true}"
+        },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/mri-safety-check"
+      },
+      "x-expect": { "status": 402 }
+    },
+    {
+      "name": "07. Negative Safety — Direct PUT /status 'đang chụp' Without Safety Check Blocked (409)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{technicianToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"status\":\"đang chụp\"}"
+        },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/status"
+      },
+      "x-expect": { "status": 409 }
+    },
+    {
+      "name": "08. Step 3b — Receptionist Pay MRI Invoice (đã thanh toán)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{receptionistToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"paymentMethod\":\"tiền mặt\"}"
+        },
+        "url": "{{baseUrl}}/api/v1/invoices/{{invoiceId}}/pay"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["invoice.status", "đã thanh toán"] }
+    },
+    {
+      "name": "09. Step 4 — KTV Pass MRI Safety Check & Auto-Enter Scanner (đang chụp)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{technicianToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"hasPacemakerOrMetal\":false,\"hasClaustrophobia\":false,\"hasKidneyDisease\":false,\"isPregnant\":false,\"passed\":true}"
+        },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/mri-safety-check"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["visit.status", "đang chụp"] }
+    },
+    {
+      "name": "10. Step 5 — KTV Upload Key Slice (đang chụp → chờ bác sĩ đọc)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{technicianToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"visitId\":\"{{visitId}}\",\"patientId\":\"{{patientId}}\",\"images\":[\"{{signedSliceUrl}}\"],\"region\":\"Sọ não (Brain)\",\"requestAiAnalysis\":false,\"techNotes\":\"Chuỗi xung T1C+, T2-FLAIR rõ nét\"}"
+        },
+        "url": "{{baseUrl}}/api/v1/imaging-results"
+      },
+      "x-expect": { "status": 201, "saveVar": { "imagingId": "data._id" } }
+    },
+    {
+      "name": "10b. Negative Clinical Gate — Complete Visit Before Radiologist Signs MRI Blocked (409)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{doctorToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{\"status\":\"hoàn tất\"}" },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/status"
+      },
+      "x-expect": { "status": 409, "pathEquals": ["code", "ERR_IMAGING_UNSIGNED"] }
+    },
+    {
+      "name": "11. Step 6 — Radiologist Sign Structured Report + RANO (SHA-256 Lock)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{radiologistToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"findings\":\"Khối choán chỗ thùy trán phải ngấm thuốc viền, không lệch đường giữa.\",\"conclusion\":\"Theo dõi u màng não vùng trán phải, khuyến nghị hội chẩn chuyên khoa.\",\"structuredReport\":{\"hemisphere\":\"right\",\"lobe\":\"frontal\",\"measurements\":{\"d1Mm\":22,\"d2Mm\":18,\"d3Mm\":16},\"midlineShiftMm\":0,\"herniation\":\"none\"}}"
+        },
+        "url": "{{baseUrl}}/api/v1/imaging/{{imagingId}}"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["data.isSigned", true] }
+    },
+    {
+      "name": "12. Step 6b — LIS Order Create & Specimen Collect",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{doctorToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"visitId\":\"{{visitId}}\",\"category\":\"HOA_SINH\",\"barcode\":\"LIS-PM-E2E-001\",\"patient_gender\":\"Nam\"}"
+        },
+        "url": "{{baseUrl}}/api/patients/{{patientId}}/lab-orders"
+      },
+      "x-expect": { "status": 201, "saveVar": { "labOrderId": "data._id" } }
+    },
+    {
+      "name": "13. Step 6c — Nurse Collect LIS Specimen (PENDING → COLLECTED)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{nurseToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{}" },
+        "url": "{{baseUrl}}/api/lis/orders/{{labOrderId}}/collect"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["data.status", "COLLECTED"] }
+    },
+    {
+      "name": "14. Step 7 — Doctor Create EMR & Sign Immutable Record",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{doctorToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"patientId\":\"{{patientId}}\",\"patientName\":\"Bệnh nhân Postman E2E\",\"diagnosis\":\"Theo dõi u màng não thùy trán phải\",\"treatmentPlan\":\"Theo dõi ngoại trú, hẹn tái khám sau 4 tuần\",\"department\":\"Khoa Ung Thư Não\"}"
+        },
+        "url": "{{baseUrl}}/emr/records"
+      },
+      "x-expect": { "status": 201, "saveVar": { "recordId": "data._id" } }
+    },
+    {
+      "name": "15. Step 7b — Doctor Sign EMR Record (Đã ký số)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{doctorToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{}" },
+        "url": "{{baseUrl}}/emr/records/{{recordId}}/sign"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["data.signStatus", "Đã ký số"] }
+    },
+    {
+      "name": "16. Step 8 — Doctor Complete Visit (hoàn tất)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{doctorToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{\"status\":\"hoàn tất\",\"visitType\":\"Ngoại trú\"}" },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/status"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["visit.status", "hoàn tất"] }
+    },
+    {
+      "name": "17. Step 8b — Receptionist Close Visit After Full Payment (đã đóng)",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{receptionistToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": { "mode": "raw", "raw": "{\"status\":\"đã đóng\"}" },
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}/status"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["visit.status", "đã đóng"] }
+    },
+    {
+      "name": "18. Security — Separation of Duties: system_admin Blocked from Clinical Visit (403)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{systemAdminToken}}" }],
+        "url": "{{baseUrl}}/api/v1/visits/{{visitId}}"
+      },
+      "x-expect": { "status": 403 }
+    },
+    {
+      "name": "19. Security — Patient-to-Patient Anti-IDOR Blocked (403)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{patientOtherToken}}" }],
+        "url": "{{baseUrl}}/api/v1/patient-b2c/imaging/{{imagingId}}"
+      },
+      "x-expect": { "status": 403 }
+    },
+    {
+      "name": "20. IT Ops — Single-Hospital SLA Health Check (/admin/monitoring/sla)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{systemAdminToken}}" }],
+        "url": "{{baseUrl}}/admin/monitoring/sla"
+      },
+      "x-expect": { "status": 200, "pathEquals": ["success", true] }
+    },
+    {
+      "name": "21. IT Ops — Audit Hash-Chain Integrity (/admin/compliance/audit-integrity)",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{systemAdminToken}}" }],
+        "url": "{{baseUrl}}/admin/compliance/audit-integrity"
+      },
+      "x-expect": { "status": 200 }
+    }
+  ]
+}
+
