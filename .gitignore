@@ -194,7 +194,10 @@ BE/test_upload.js
 BE/storage/
 neuroscan_storage/
 neuroscan_backup/
+secure_backups/
+**/secure_backups/
 *.enc
+*.enc.json
 *.key
 credentials.json
 .env

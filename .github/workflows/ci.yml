@@ -1,0 +1,93 @@
+name: NeuroScan AI CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-security-and-safety:
+    name: Backend Security, Seams & Seed Safety
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: BE
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: BE/package-lock.json
+      - run: npm ci
+      - name: Syntax check operational scripts
+        run: node --check scripts/backupDatabase.js scripts/syncSingleHospitalIndexes.js scripts/restoreDatabaseBackup.js
+      - name: Run OWASP security & Single-Hospital seam tests
+        run: npm run test:security
+      - name: Run seed safety tests
+        run: npm run test:seed-safety
+
+  frontend-build-and-tests:
+    name: Frontend CSS Build & Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: FE
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: FE/package-lock.json
+      - run: npm ci
+      - name: Build Tailwind CSS
+        run: npm run build:css
+      - name: Run 18 FE test suites
+        run: npm test
+
+  ai-service-tests:
+    name: FastAPI AI Syntax & Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: MRIteam_team5/MRIteam
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: MRIteam_team5/MRIteam/requirements.txt
+      - name: Install pinned runtime dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+      - name: Bytecode syntax check
+        run: python -m py_compile api_schemas.py main.py localization.py fine_tune_active_learning.py study_triage.py preprocess.py
+      - name: Run AI unittest suite
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  docker-compose-validate:
+    name: Validate Docker Compose & Nginx Config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml with dummy CI secrets
+        env:
+          MONGO_INITDB_ROOT_USERNAME: ci_root
+          MONGO_INITDB_ROOT_PASSWORD: ci_root_password
+          MONGO_APP_USERNAME: ci_app
+          MONGO_APP_PASSWORD: ci_app_password
+          INTERNAL_AI_API_KEY: ci_internal_ai_key
+          MONGO_URI: mongodb://ci_app:ci_app_password@mongodb:27017/neuroscan?authSource=neuroscan
+        run: |
+          touch BE/.env MRIteam_team5/MRIteam/.env
+          docker compose config -q
+

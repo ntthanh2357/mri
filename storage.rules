@@ -1,0 +1,14 @@
+rules_version = '2';
+
+// NeuroScan AI (neuroscanai-fabad) — Production Hardened Cloud Storage Rules
+// All medical file uploads/downloads are mediated by the Express backend (AES-256-GCM + RBAC).
+// Direct client-side Firebase Storage SDK access is strictly prohibited (fail-closed).
+// Note: Firebase Admin SDK on the backend bypasses these rules automatically.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
+

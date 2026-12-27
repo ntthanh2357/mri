@@ -5,8 +5,12 @@
  */
 db = db.getSiblingDB("neuroscan");
 
-const appUser = process.env.MONGO_APP_USERNAME || "neuroscan_app";
-const appPassword = process.env.MONGO_APP_PASSWORD || "ChangeThisSecretInProduction_123!";
+const appUser = process.env.MONGO_APP_USERNAME;
+const appPassword = process.env.MONGO_APP_PASSWORD;
+
+if (!appUser || !appPassword) {
+  throw new Error("[SECURITY] MONGO_APP_USERNAME và MONGO_APP_PASSWORD là bắt buộc — từ chối tạo tài khoản DB với mật khẩu mặc định.");
+}
 
 if (!db.getUser(appUser)) {
   db.createUser({
