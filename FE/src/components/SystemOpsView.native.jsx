@@ -36,6 +36,8 @@ export default function SystemOpsView() {
   const [backupUrl, setBackupUrl] = useState('');
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [reconcileStatus, setReconcileStatus] = useState(null);
+  const [reconciling, setReconciling] = useState(false);
 
   const [aiVersions, setAiVersions] = useState([]);
   const [currentAiVersion, setCurrentAiVersion] = useState('');
@@ -88,12 +90,41 @@ export default function SystemOpsView() {
     }
   };
 
+  const loadStorageReconcileStatus = async () => {
+    try {
+      const data = await apiRequest('/admin/storage/reconcile/status');
+      setReconcileStatus(data);
+    } catch {
+      // Optional panel when offline
+    }
+  };
+
+  const handleRunStorageReconcile = async () => {
+    if (reconciling) return;
+    setReconciling(true);
+    try {
+      const data = await apiRequest('/admin/storage/reconcile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ heal: true, checkDrive: true, scanOrphans: true }),
+      });
+      if (data?.status) setReconcileStatus(data.status);
+      else await loadStorageReconcileStatus();
+      showToast(data?.message || 'Đã đối chiếu & tự phục hồi kho dữ liệu.', data?.report?.healthy === false);
+    } catch (err) {
+      showToast(err?.message || 'Đối chiếu kho lưu trữ thất bại', true);
+    } finally {
+      setReconciling(false);
+    }
+  };
+
   useEffect(() => {
     loadHospitalProfile();
   }, []);
 
   useEffect(() => {
     if (subTab === 'sla') loadSlaMetrics();
+    if (subTab === 'backup') loadStorageReconcileStatus();
     if (subTab === 'ai-models') loadAiVersions();
   }, [subTab]);
 
@@ -296,6 +327,24 @@ export default function SystemOpsView() {
                 disabled={!backupFile || restoring}
               >
                 <Text style={styles.smallActionText}>{restoring ? '⏳ Đang khôi phục...' : '⬆ Restore'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={[styles.rowCard, { marginTop: 10, flexDirection: 'column', alignItems: 'stretch', gap: 8 }]}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.rowTitle}>Đối chiếu & Tự phục hồi (Local ↔ Drive)</Text>
+                <Text style={styles.rowSub}>
+                  Toàn vẹn: {reconcileStatus?.byIntegrity?.VERIFIED ?? 0} · Đã cứu từ Drive: {reconcileStatus?.byIntegrity?.HEALED_FROM_DRIVE ?? 0} · Mất/Hỏng: {(reconcileStatus?.byIntegrity?.MISSING_BOTH ?? 0) + (reconcileStatus?.byIntegrity?.CORRUPTED ?? 0)}
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={[styles.smallActionBtn, { backgroundColor: '#059669', opacity: reconciling ? 0.5 : 1 }]}
+                onPress={handleRunStorageReconcile}
+                disabled={reconciling}
+              >
+                <Text style={styles.smallActionText}>{reconciling ? '⏳...' : '🔄 Đối chiếu'}</Text>
               </TouchableOpacity>
             </View>
           </View>

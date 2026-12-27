@@ -235,6 +235,40 @@ export const downloadEncryptedFile = async (driveFileId) => {
 };
 
 /**
+ * Kiểm tra tệp bản sao trên Google Drive có còn tồn tại (chưa bị xóa / đưa vào thùng rác) không.
+ * Trả về:
+ *  - { exists: true, size, md5Checksum } nếu còn hoạt động
+ *  - { exists: false, reason: "not_found" | "trashed" } nếu chắc chắn đã bị xóa/trashed
+ *  - { exists: null, error } nếu lỗi mạng/xác thực tạm thời (không kết luận mất file)
+ */
+export const checkDriveFileExists = async (driveFileId) => {
+  if (!driveFileId) {
+    return { exists: false, reason: "missing_id" };
+  }
+  try {
+    const drive = getDriveClient();
+    const res = await drive.files.get({
+      fileId: driveFileId,
+      fields: "id, trashed, size, md5Checksum",
+    });
+    if (res?.data?.trashed) {
+      return { exists: false, reason: "trashed" };
+    }
+    return {
+      exists: Boolean(res?.data?.id),
+      size: res?.data?.size ? Number(res.data.size) : null,
+      md5Checksum: res?.data?.md5Checksum || null,
+    };
+  } catch (err) {
+    const status = err?.code || err?.response?.status;
+    if (Number(status) === 404) {
+      return { exists: false, reason: "not_found" };
+    }
+    return { exists: null, error: err?.message || "Drive check failed" };
+  }
+};
+
+/**
  * Xóa tệp trên Google Drive
  * @param {string} driveFileId
  */

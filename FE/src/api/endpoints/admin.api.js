@@ -10,6 +10,9 @@ export const adminApi = {
     return get(`/admin/audit-logs${query ? `?${query}` : ''}`);
   },
   getAiModels: () => get('/admin/ai-models'),
+  getStorageReconcileStatus: () => get('/admin/storage/reconcile/status'),
+  triggerStorageReconcile: (opts = { heal: true, checkDrive: true, scanOrphans: true }) =>
+    post('/admin/storage/reconcile', opts),
 };
 
 export default adminApi;

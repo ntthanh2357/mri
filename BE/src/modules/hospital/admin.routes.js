@@ -47,6 +47,8 @@ import {
   repairHospitalDrive,
   checkAuditIntegrity,
   runEmrMigration,
+  getStorageReconcileDashboard,
+  triggerStorageReconcile,
 } from "./admin.controller.js";
 import { protect, checkRole, denyPlatformAdmin } from "../../middlewares/auth.middleware.js";
 import { requireSystemAdmin, requireHospitalAdmin } from "../../middlewares/role.middleware.js";
@@ -128,5 +130,9 @@ router.get("/announcements", getAnnouncements);
 // ─── Compliance & Audit Trail Verification (TT 13/2025 & HIPAA §164.312 — IT Ops only) ──
 router.get("/compliance/audit-integrity", requireSystemAdmin, checkAuditIntegrity);
 router.post("/compliance/migrate-emr", requireSystemAdmin, runEmrMigration);
+
+// ─── Hybrid PACS Storage Reconciliation & Active Self-Healing (Local ↔ Drive ↔ DB — IT Ops only) ──
+router.get("/storage/reconcile/status", requireSystemAdmin, getStorageReconcileDashboard);
+router.post("/storage/reconcile", requireSystemAdmin, triggerStorageReconcile);
 
 export default router;

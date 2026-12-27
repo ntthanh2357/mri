@@ -9,6 +9,8 @@ import {
   Zap,
   Cpu,
   Bell,
+  ShieldCheck,
+  RefreshCw,
 } from 'lucide-react';
 import { apiRequest } from '../utils/apiClient';
 import Config from '../constants/config';
@@ -36,6 +38,11 @@ export default function SystemOpsView() {
   const [backupUrl, setBackupUrl] = useState('');
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [restoring, setRestoring] = useState(false);
+
+  // Storage Reconciliation & Active Self-Healing states
+  const [reconcileStatus, setReconcileStatus] = useState(null);
+  const [reconcileLoading, setReconcileLoading] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
 
   // AI Model versioning state
   const [aiVersions, setAiVersions] = useState([]);
@@ -95,12 +102,45 @@ export default function SystemOpsView() {
     }
   };
 
+  const loadStorageReconcileStatus = async () => {
+    setReconcileLoading(true);
+    try {
+      const data = await apiRequest('/admin/storage/reconcile/status');
+      setReconcileStatus(data);
+    } catch {
+      // Optional status panel when offline
+    } finally {
+      setReconcileLoading(false);
+    }
+  };
+
+  const handleRunStorageReconcile = async () => {
+    if (reconciling) return;
+    setReconciling(true);
+    try {
+      const data = await apiRequest('/admin/storage/reconcile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ heal: true, checkDrive: true, scanOrphans: true }),
+      });
+      if (data?.status) setReconcileStatus(data.status);
+      else await loadStorageReconcileStatus();
+      const healthy = data?.report?.healthy !== false;
+      showToast(data?.message || 'Đã đối chiếu và tự phục hồi kho dữ liệu.', !healthy);
+    } catch (err) {
+      showToast(err?.message || 'Đối chiếu kho lưu trữ thất bại', true);
+    } finally {
+      setReconciling(false);
+    }
+  };
+
   useEffect(() => {
     loadHospitalProfile();
   }, []);
 
   useEffect(() => {
     if (subTab === 'sla') loadSlaMetrics();
+    if (subTab === 'backup') loadStorageReconcileStatus();
     if (subTab === 'ai-models') loadAiVersions();
   }, [subTab]);
 
@@ -235,33 +275,29 @@ export default function SystemOpsView() {
       <div className="border-b border-slate-200 flex flex-wrap gap-1">
         <button
           onClick={() => setSubTab('sla')}
-          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-            subTab === 'sla' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
-          }`}
+          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${subTab === 'sla' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
         >
           <Zap className="w-3.5 h-3.5" /> Giám sát SLA
         </button>
         <button
           onClick={() => setSubTab('backup')}
-          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-            subTab === 'backup' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
-          }`}
+          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${subTab === 'backup' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
         >
           <Database className="w-3.5 h-3.5" /> Sao lưu & Khôi phục
         </button>
         <button
           onClick={() => setSubTab('ai-models')}
-          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-            subTab === 'ai-models' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
-          }`}
+          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${subTab === 'ai-models' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
         >
           <Cpu className="w-3.5 h-3.5" /> Phiên bản mô hình AI
         </button>
         <button
           onClick={() => setSubTab('announcements')}
-          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-            subTab === 'announcements' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
-          }`}
+          className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${subTab === 'announcements' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-700'
+            }`}
         >
           <Bell className="w-3.5 h-3.5" /> Thông báo toàn viện
         </button>
@@ -289,10 +325,9 @@ export default function SystemOpsView() {
                     <h4 className="text-xs font-bold text-slate-800">{m.name}</h4>
                     <p className="text-[11px] text-slate-600 font-mono font-bold uppercase">{m.code}</p>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold uppercase ${
-                    m.status === 'healthy' ? 'bg-emerald-50 text-emerald-700 border border-emerald-250' :
+                  <span className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold uppercase ${m.status === 'healthy' ? 'bg-emerald-50 text-emerald-700 border border-emerald-250' :
                     m.status === 'warning' ? 'bg-amber-50 text-amber-700 border border-amber-250' : 'bg-slate-50 text-slate-500 border border-slate-200'
-                  }`}>
+                    }`}>
                     {m.status}
                   </span>
                 </div>
@@ -366,6 +401,62 @@ export default function SystemOpsView() {
               </button>
             </div>
           </div>
+
+          {/* ── Đối chiếu & Tự phục hồi hai chiều (Local AES-256-GCM ↔ Google Drive ↔ DB) ── */}
+          <div className="border border-slate-200 rounded-xl p-5 bg-white space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  Đối chiếu & Tự phục hồi Kho lưu trữ (Local ↔ Google Drive)
+                </h4>
+                <p className="text-xs text-slate-600">
+                  Quét giải mã AES-256-GCM & đối chiếu SHA-256: tự tải từ Drive khi tệp cục bộ bị xóa/hỏng, tự đẩy bù lên Drive khi mất bản sao đám mây, phát cảnh báo SIEM nếu mất cả hai nơi.
+                </p>
+              </div>
+              <button
+                onClick={handleRunStorageReconcile}
+                disabled={reconciling}
+                className="px-3.5 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                {reconciling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                {reconciling ? 'Đang đối chiếu...' : 'Đối chiếu & Tự phục hồi ngay'}
+              </button>
+            </div>
+
+            {reconcileLoading && !reconcileStatus ? (
+              <p className="text-xs text-slate-600">Đang tải thống kê toàn vẹn kho tệp...</p>
+            ) : reconcileStatus ? (
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <span className="text-[11px] text-slate-600 block">Tổng tệp quản lý</span>
+                  <p className="font-mono font-bold text-slate-900 text-sm">{reconcileStatus.totalManaged ?? 0}</p>
+                </div>
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3">
+                  <span className="text-[11px] text-emerald-800 block">Toàn vẹn (SHA-256)</span>
+                  <p className="font-mono font-bold text-emerald-800 text-sm">{reconcileStatus.byIntegrity?.VERIFIED ?? 0}</p>
+                </div>
+                <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-3">
+                  <span className="text-[11px] text-blue-800 block">Đã tự phục hồi</span>
+                  <p className="font-mono font-bold text-blue-800 text-sm">{reconcileStatus.byIntegrity?.HEALED_FROM_DRIVE ?? 0}</p>
+                </div>
+                <div className="rounded-lg border border-amber-200 bg-amber-50/60 p-3">
+                  <span className="text-[11px] text-amber-800 block">Đang đẩy bù Drive</span>
+                  <p className="font-mono font-bold text-amber-800 text-sm">{reconcileStatus.byIntegrity?.DRIVE_RESYNC_QUEUED ?? 0}</p>
+                </div>
+                <div className="rounded-lg border border-rose-200 bg-rose-50/60 p-3">
+                  <span className="text-[11px] text-rose-800 block">Mất/Hỏng cả 2 nơi</span>
+                  <p className="font-mono font-bold text-rose-800 text-sm">
+                    {(reconcileStatus.byIntegrity?.MISSING_BOTH ?? 0) + (reconcileStatus.byIntegrity?.CORRUPTED ?? 0)}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                  <span className="text-[11px] text-slate-600 block">Tệp mồ côi trên đĩa</span>
+                  <p className="font-mono font-bold text-slate-900 text-sm">{reconcileStatus.lastReport?.orphanFilesCount ?? 0}</p>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </div>
       )}
 
@@ -408,9 +499,8 @@ export default function SystemOpsView() {
                         {new Date(v.deployedAt).toLocaleDateString('vi-VN')}
                       </td>
                       <td className="px-4 py-4">
-                        <span className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${
-                          v.version === currentAiVersion ? 'bg-emerald-50 text-emerald-700 border border-emerald-150' : 'bg-slate-50 text-slate-500'
-                        }`}>
+                        <span className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${v.version === currentAiVersion ? 'bg-emerald-50 text-emerald-700 border border-emerald-150' : 'bg-slate-50 text-slate-500'
+                          }`}>
                           {v.version === currentAiVersion ? 'Đang chạy' : 'Sẵn sàng rollback'}
                         </span>
                       </td>

@@ -1,101 +1,57 @@
 import "dotenv/config";
-import path from "path";
-import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import { connectDB } from "../src/config/db.js";
-import StoredMedicalFile from "../src/models/storedMedicalFile.model.js";
-import { readLocalBuffer, existsOnLocal } from "../src/services/storage/localAdapter.js";
-import { computeSha256 } from "../src/utils/cryptoStorage.util.js";
-import { getDriveClient } from "../src/services/storage/driveMirrorAdapter.js";
+import { reconcileStorageInventory } from "../src/services/storage/storageReconcile.service.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const args = new Set(process.argv.slice(2));
+const heal = args.has("--heal");
+const checkDrive = !args.has("--no-drive");
+const scanOrphans = !args.has("--no-orphans");
 
 async function verifyStorage() {
   console.log("===============================================================================");
-  console.log("🏥 KIỂM TRA TÍNH TOÀN VẸN HỆ THỐNG LƯU TRỮ HYBRID PACS (LOCAL + GOOGLE DRIVE)  ");
+  console.log("🏥 ĐỐI CHIẾU & TỰ PHỤC HỒI KHO LƯU TRỮ HYBRID PACS (LOCAL AES-256-GCM ↔ DRIVE)");
+  console.log(`   Chế độ: ${heal ? "ĐỐI CHIẾU + TỰ PHỤC HỒI (--heal)" : "CHỈ KIỂM TRA (thêm --heal để tự phục hồi)"}`);
   console.log("===============================================================================\n");
 
   await connectDB();
 
-  const files = await StoredMedicalFile.find({}).sort({ createdAt: -1 });
-  console.log(`📊 Tìm thấy tổng cộng ${files.length} bản ghi tệp tin y tế trong cơ sở dữ liệu.\n`);
+  const report = await reconcileStorageInventory({
+    heal,
+    checkDrive,
+    scanOrphans,
+    limit: 5000,
+    performedBy: "cli-verify-storage",
+  });
 
-  if (files.length === 0) {
-    console.log("ℹ️ Chưa có tệp tin nào được quản lý trong bảng StoredMedicalFile.");
-    await mongoose.disconnect();
-    process.exit(0);
-  }
+  console.log("===============================================================================");
+  console.log("📋 BẢNG BÁO CÁO NGHIỆM THU TOÀN VẸN & ĐỐI CHIẾU DỮ LIỆU");
+  console.log("===============================================================================");
+  console.log(`• Tổng số tệp y khoa đã quét        : ${report.totalChecked}`);
+  console.log(`• Bản chính Local toàn vẹn (AES/SHA): ${report.verifiedOk}`);
+  console.log(`• Đã tự phục hồi từ Google Drive    : ${report.healedFromDrive}`);
+  console.log(`• Đã xếp hàng đồng bộ bù lên Drive  : ${report.driveResyncQueued}`);
+  console.log(`• Bỏ qua Drive do bệnh nhân rút đồng ý: ${report.driveSkippedConsent}`);
+  console.log(`• Mất ở cả Local và Drive (CRITICAL): ${report.missingBoth}`);
+  console.log(`• Hỏng/Lệch hash không cứu được     : ${report.corruptedUnrecoverable}`);
+  console.log(`• Tệp mồ côi trên đĩa (chỉ báo cáo) : ${report.orphanFilesCount}`);
+  console.log("===============================================================================");
 
-  let drive = null;
-  try {
-    drive = getDriveClient();
-  } catch (driveInitErr) {
-    console.warn("⚠️ Không thể khởi tạo kết nối Google Drive:", driveInitErr.message);
-  }
-
-  let localOk = 0;
-  let localMissing = 0;
-  let localHashMismatch = 0;
-
-  let driveSynced = 0;
-  let drivePending = 0;
-  let driveFailed = 0;
-
-  console.log("Đang quét và đối chiếu hash SHA-256 từng tệp tin...\n");
-
-  for (const file of files) {
-    // 1. Kiểm tra Local
-    if (!existsOnLocal(file.localPath)) {
-      localMissing++;
-      console.error(`❌ [LOCAL MISSING] File: ${file.fileName} (ID: ${file.fileId}) không tồn tại tại: ${file.localPath}`);
-    } else {
-      try {
-        const buf = await readLocalBuffer(file.localPath);
-        const currentSha = computeSha256(buf);
-        if (currentSha === file.sha256) {
-          localOk++;
-        } else {
-          localHashMismatch++;
-          console.error(`❌ [HASH MISMATCH] File: ${file.fileName} bị sai lệch dữ liệu! DB: ${file.sha256} vs Đĩa: ${currentSha}`);
-        }
-      } catch (e) {
-        localMissing++;
-      }
-    }
-
-    // 2. Kiểm tra trạng thái Drive
-    if (file.syncStatus === "SYNCED" && file.driveFileId) {
-      driveSynced++;
-    } else if (file.syncStatus === "PENDING") {
-      drivePending++;
-    } else {
-      driveFailed++;
+  if (report.incidents.length > 0) {
+    console.log("\nChi tiết sự cố / hành động phục hồi:");
+    for (const inc of report.incidents) {
+      console.log(`  - [${inc.issue}] ${inc.fileName} (${inc.fileId}) → ${inc.action}${inc.reason ? ` (${inc.reason})` : ""}`);
     }
   }
 
-  console.log("\n===============================================================================");
-  console.log("📋 BẢNG BÁO CÁO NGHIỆM THU TÍNH TOÀN VẸN DỮ LIỆU LƯU TRỮ");
-  console.log("===============================================================================");
-  console.log(`• Tổng số tệp tin y tế quản lý   : ${files.length}`);
-  console.log(`• Bản chính Local toàn vẹn 100% : ${localOk} / ${files.length} (${Math.round((localOk / files.length) * 100)}%)`);
-  console.log(`• Bản chính Local bị thiếu      : ${localMissing}`);
-  console.log(`• Bản chính Local lệch mã băm   : ${localHashMismatch}`);
-  console.log(`-------------------------------------------------------------------------------`);
-  console.log(`• Bản sao Google Drive đã SYNC   : ${driveSynced} (${Math.round((driveSynced / files.length) * 100)}%)`);
-  console.log(`• Bản sao Google Drive PENDING   : ${drivePending}`);
-  console.log(`• Bản sao Google Drive FAILED    : ${driveFailed}`);
-  console.log("===============================================================================");
-
-  const isHealthy = localMissing === 0 && localHashMismatch === 0;
-  if (isHealthy) {
-    console.log("🎉 KẾT LUẬN: HỆ THỐNG LƯU TRỮ ĐẠT CHUẨN TOÀN VẸN 100%!");
+  if (report.healthy) {
+    console.log("\n🎉 KẾT LUẬN: HỆ THỐNG LƯU TRỮ ĐẠT CHUẨN TOÀN VẸN 100%!");
   } else {
-    console.warn("⚠️ CẢNH BÁO: Phát hiện tệp tin bị thiếu hoặc sai lệch hash, vui lòng chạy tiến trình phục hồi!");
+    console.warn("\n⚠️ CẢNH BÁO: Có tệp bị mất/hỏng ở cả hai nơi; kiểm tra SIEM & bản sao lưu CSDL ngay!");
   }
 
   await mongoose.disconnect();
-  process.exit(isHealthy ? 0 : 1);
+  process.exit(report.healthy ? 0 : 1);
 }
 
 verifyStorage().catch((err) => {

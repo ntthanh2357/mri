@@ -579,4 +579,20 @@ test("Phase 1 & 6: POST /auth/register enforces privacyConsentAccepted === true 
   assert(csvRes.statusCode === 400, `Expected 400 on malformed exportRevenueCSV year, got ${csvRes.statusCode}`);
 });
 
+test("Storage Reconciliation & Self-Healing routes enforce system_admin SoD and wire scheduler cron", async () => {
+  const adminRoutesSrc = fs.readFileSync(path.resolve(__dirname, "../modules/hospital/admin.routes.js"), "utf8");
+  assert(
+    adminRoutesSrc.includes('router.get("/storage/reconcile/status", requireSystemAdmin, getStorageReconcileDashboard)'),
+    "GET /admin/storage/reconcile/status must require system_admin"
+  );
+  assert(
+    adminRoutesSrc.includes('router.post("/storage/reconcile", requireSystemAdmin, triggerStorageReconcile)'),
+    "POST /admin/storage/reconcile must require system_admin"
+  );
+  const schedulerSrc = fs.readFileSync(path.resolve(__dirname, "../jobs/scheduler.js"), "utf8");
+  assert(schedulerSrc.includes("reconcileStorageInventory"), "scheduler.js must run periodic storage reconciliation");
+  assert(schedulerSrc.includes("startAuditIntegrityCron"), "scheduler.js must run periodic audit hash-chain verification");
+  assert(schedulerSrc.includes("runAutomatedDatabaseBackup"), "scheduler.js must schedule daily encrypted DB backup");
+});
+
 await runAll();

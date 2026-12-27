@@ -86,6 +86,26 @@ const storedMedicalFileSchema = new Schema(
       default: null,
     },
 
+    // Trạng thái đối chiếu toàn vẹn & tự phục hồi hai chiều (Local ↔ Google Drive ↔ DB)
+    integrityStatus: {
+      type: String,
+      enum: ["UNCHECKED", "VERIFIED", "HEALED_FROM_DRIVE", "DRIVE_RESYNC_QUEUED", "MISSING_BOTH", "CORRUPTED"],
+      default: "UNCHECKED",
+      index: true,
+    },
+    lastVerifiedAt: {
+      type: Date,
+      default: null,
+    },
+    lastHealedAt: {
+      type: Date,
+      default: null,
+    },
+    integrityError: {
+      type: String,
+      default: null,
+    },
+
     // Bảo mật mã hóa AES-256-GCM trên Drive
     // Bản chính trên máy chủ đã mã hóa AES-256-GCM (FILE_ENCRYPTION_KEY) hay chưa.
     // true: tệp trên đĩa là bản mã; encryptionIv/encryptionAuthTag là tham số của bản mã đó, bản sao Drive y hệt từng byte.

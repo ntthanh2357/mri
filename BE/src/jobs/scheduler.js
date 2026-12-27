@@ -111,6 +111,9 @@ export const runPeerReviewSamplingJob = async () => {
 };
 
 import { startDriveSyncCron } from "./driveSyncWorker.js";
+import { reconcileStorageInventory } from "../services/storage/storageReconcile.service.js";
+import { startAuditIntegrityCron } from "../services/auditAlert.service.js";
+import { runAutomatedDatabaseBackup } from "../scripts/automated_backup_cron.js";
 
 /**
  * Khởi tạo định kỳ chạy background jobs
@@ -140,6 +143,30 @@ export const startBackgroundJobs = () => {
   setInterval(() => {
     runWithJobLock("peer-review-sampling", 23 * 60 * 60 * 1000, runPeerReviewSamplingJob);
   }, 24 * 60 * 60 * 1000);
+
+  // Kiểm tra chuỗi băm AuditLog định kỳ mỗi 60 phút (phát SIEM alert nếu bị sửa/xóa)
+  startAuditIntegrityCron(60);
+
+  // Tự động đối chiếu & tự phục hồi hai chiều kho lưu trữ (Local ↔ Google Drive ↔ DB) mỗi 6 giờ
+  const runStorageReconcile = () =>
+    runWithJobLock("storage-reconcile", 5 * 60 * 60 * 1000, () =>
+      reconcileStorageInventory({
+        heal: true,
+        checkDrive: true,
+        scanOrphans: true,
+        limit: 500,
+        performedBy: "cron-storage-reconcile",
+      })
+    );
+  setTimeout(runStorageReconcile, 2 * 60 * 1000);
+  setInterval(runStorageReconcile, 6 * 60 * 60 * 1000);
+
+  // Tự động sao lưu mã hóa toàn bộ CSDL định kỳ mỗi 24 giờ (lưu cục bộ + giữ 30 ngày)
+  if (process.env.NODE_ENV !== "test" && process.env.ENABLE_AUTO_DB_BACKUP !== "false") {
+    setInterval(() => {
+      runWithJobLock("daily-db-backup", 23 * 60 * 60 * 1000, runAutomatedDatabaseBackup);
+    }, 24 * 60 * 60 * 1000);
+  }
 };
 
 export default {

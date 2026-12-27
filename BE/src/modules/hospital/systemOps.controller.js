@@ -32,6 +32,69 @@ import { getDatasets, createDataset, updateDatasetPrice as updateDatasetPriceSer
 import { getAuditLogs, anonymizeAuditLogs } from "../../services/audit.service.js";
 import { recordAuditLog } from "../../services/auditLog.service.js";
 import { authCache } from "../../utils/authCache.util.js";
+import {
+  reconcileStorageInventory,
+  getStorageReconcileStatus,
+} from "../../services/storage/storageReconcile.service.js";
+import { uploadEncryptedFile } from "../../services/storage/driveMirrorAdapter.js";
+
+const loadClinicalBackupModels = async () => {
+  const [
+    { MedicalRecord },
+    { ImagingResult },
+    { DicomStudy },
+    { DicomSeries },
+    { LabOrder },
+    { Prescription },
+    { VitalSign },
+    { CareSheet },
+    { Consultation },
+    { ConsentForm },
+    { DataPrivacyConsent },
+    { DsarRequest },
+    { StoredMedicalFile },
+    { Drug },
+    { DrugStockMovement },
+  ] = await Promise.all([
+    import("../emr/models/medicalRecord.model.js"),
+    import("../imaging/models/imagingResult.model.js"),
+    import("../imaging/models/dicomStudy.model.js"),
+    import("../imaging/models/dicomSeries.model.js"),
+    import("../laboratory/models/labOrder.model.js"),
+    import("../pharmacy/models/prescription.model.js"),
+    import("../emr/models/vitalSign.model.js"),
+    import("../emr/models/careSheet.model.js"),
+    import("../emr/models/consultation.model.js"),
+    import("../emr/models/consentForm.model.js"),
+    import("../emr/models/dataPrivacyConsent.model.js"),
+    import("../emr/models/dsarRequest.model.js"),
+    import("../../models/storedMedicalFile.model.js"),
+    import("../pharmacy/models/drug.model.js"),
+    import("../pharmacy/models/drugStockMovement.model.js"),
+  ]);
+  return {
+    medicalRecords: MedicalRecord,
+    imagingResults: ImagingResult,
+    dicomStudies: DicomStudy,
+    dicomSeries: DicomSeries,
+    labOrders: LabOrder,
+    prescriptions: Prescription,
+    vitalSigns: VitalSign,
+    careSheets: CareSheet,
+    consultations: Consultation,
+    consentForms: ConsentForm,
+    dataPrivacyConsents: DataPrivacyConsent,
+    dsarRequests: DsarRequest,
+    storedMedicalFiles: StoredMedicalFile,
+    drugs: Drug,
+    drugStockMovements: DrugStockMovement,
+  };
+};
+
+const computeCollectionDigest = (docs = []) => ({
+  count: Array.isArray(docs) ? docs.length : 0,
+  sha256: crypto.createHash("sha256").update(JSON.stringify(docs ?? [])).digest("hex"),
+});
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -634,21 +697,43 @@ export const backupHospitalData = async (req, res) => {
     }
 
     const [visits, users, invoices] = await Promise.all([
-      Visit.find({}).lean(),
+      Visit.find({}).setOptions({ bypassPatientIsolation: true }).lean(),
       User.find({}).lean(),
-      Invoice.find({}).lean()
+      Invoice.find({}).setOptions({ bypassPatientIsolation: true }).lean(),
     ]);
+
+    const clinicalModels = await loadClinicalBackupModels();
+    const clinicalEntries = await Promise.all(
+      Object.entries(clinicalModels).map(async ([key, Model]) => {
+        const docs = await Model.find({}).setOptions({ bypassPatientIsolation: true }).lean();
+        return [key, docs];
+      })
+    );
+    const clinicalCollections = Object.fromEntries(clinicalEntries);
+
+    const safeUsers = users.map((u) => {
+      const { passwordHash, ...safeUser } = u; // Exclude passwords for safety
+      return safeUser;
+    });
+
+    const collectionChecksums = {
+      visits: computeCollectionDigest(visits),
+      users: computeCollectionDigest(safeUsers),
+      invoices: computeCollectionDigest(invoices),
+      ...Object.fromEntries(
+        Object.entries(clinicalCollections).map(([key, docs]) => [key, computeCollectionDigest(docs)])
+      ),
+    };
 
     const backupData = {
       hospital,
       visits,
-      users: users.map(u => {
-        const { passwordHash, ...safeUser } = u; // Exclude passwords for safety
-        return safeUser;
-      }),
+      users: safeUsers,
       invoices,
+      clinicalCollections,
+      collectionChecksums,
       timestamp: new Date(),
-      version: "2.0-single-hospital"
+      version: "3.5-single-hospital-full",
     };
 
     const backupDir = process.env.STORAGE_BACKUP_DIR
@@ -661,7 +746,32 @@ export const backupHospitalData = async (req, res) => {
     const fileName = `backup_${hospital.code}_${Date.now()}.json`;
     const filePath = path.join(backupDir, fileName);
     // Mã hóa AES-256-GCM: tệp tải về không đọc được nếu không có FILE_ENCRYPTION_KEY
-    writeEncryptedBackup(filePath, backupData, { hospitalId: String(hospital._id), hospitalCode: hospital.code, kind: "hospital" });
+    writeEncryptedBackup(filePath, backupData, {
+      hospitalId: String(hospital._id),
+      hospitalCode: hospital.code,
+      kind: "hospital-full",
+      collectionsCount: Object.keys(collectionChecksums).length,
+    });
+
+    // Thử đồng bộ bản sao mã hóa lên Google Drive (không làm hỏng luồng backup cục bộ nếu chưa cấu hình Drive)
+    let driveMirrorSynced = false;
+    if (process.env.DRIVE_ROOT_FOLDER_ID || process.env.GOOGLE_DRIVE_PARENT_FOLDER_ID) {
+      try {
+        const now = new Date();
+        const encBuf = fs.readFileSync(filePath);
+        await uploadEncryptedFile(
+          encBuf,
+          `backups/${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, "0")}`,
+          `${fileName}.enc`,
+          "application/json"
+        );
+        driveMirrorSynced = true;
+      } catch (mirrorErr) {
+        console.warn("[Backup] Bản sao mã hóa đã lưu cục bộ an toàn; đẩy bù Google Drive lỗi:", mirrorErr.message);
+      }
+    }
+
+    const totalDocuments = Object.values(collectionChecksums).reduce((sum, item) => sum + (item.count || 0), 0);
 
     await recordAuditLog({
       action: "backup-hospital",
@@ -669,14 +779,17 @@ export const backupHospitalData = async (req, res) => {
       entityId: id,
       performedBy: req.user.id,
       hospitalId: id,
-      details: `Đã thực hiện sao lưu (backup) mã hóa dữ liệu bệnh viện ${hospital.name}. File: ${fileName}`,
+      details: `Đã sao lưu mã hóa toàn bộ ${Object.keys(collectionChecksums).length} bảng dữ liệu (${totalDocuments} bản ghi) của ${hospital.name}. File: ${fileName}${driveMirrorSynced ? " (đã đồng bộ Drive)" : ""}`,
     });
 
     res.status(200).json({
       success: true,
-      message: `Sao lưu dữ liệu bệnh viện ${hospital.name} thành công an toàn.`,
+      message: `Sao lưu dữ liệu bệnh viện ${hospital.name} thành công an toàn (${Object.keys(collectionChecksums).length} bảng, ${totalDocuments} bản ghi).`,
       fileName,
-      downloadUrl: `/admin/backup/download/${fileName}`
+      downloadUrl: `/admin/backup/download/${fileName}`,
+      collectionsCount: Object.keys(collectionChecksums).length,
+      totalDocuments,
+      driveMirrorSynced,
     });
   } catch (error) {
     res.status(500).json({ success: false, message: "Lỗi máy chủ: " + error.message });
@@ -760,6 +873,27 @@ export const restoreHospitalData = async (req, res) => {
       });
     }
 
+    // Validate: đối chiếu mã băm SHA-256 từng collection trước khi chạm vào CSDL (chống khôi phục tệp hỏng/bị sửa)
+    if (backupData.collectionChecksums && typeof backupData.collectionChecksums === "object") {
+      const checkMap = {
+        visits: backupData.visits,
+        users: backupData.users,
+        invoices: backupData.invoices,
+        ...(backupData.clinicalCollections || {}),
+      };
+      for (const [colKey, expected] of Object.entries(backupData.collectionChecksums)) {
+        if (!expected || typeof expected !== "object" || !expected.sha256) continue;
+        const actual = computeCollectionDigest(checkMap[colKey] || []);
+        if (actual.count !== expected.count || actual.sha256 !== expected.sha256) {
+          return res.status(400).json({
+            success: false,
+            code: "BACKUP_CHECKSUM_MISMATCH",
+            message: `Phát hiện sai lệch mã băm SHA-256 ở bảng "${colKey}" — từ chối khôi phục dữ liệu không toàn vẹn.`,
+          });
+        }
+      }
+    }
+
     const restoreLock = await acquireDistributedLock(`hospital_restore_${id}`, { ttlSeconds: 120 });
     if (!restoreLock.acquired) {
       return res.status(409).json({
@@ -769,7 +903,7 @@ export const restoreHospitalData = async (req, res) => {
     }
 
     try {
-      const restoredStats = { visits: 0, users: 0, usersUpdated: 0, usersCreated: 0, invoices: 0 };
+      const restoredStats = { visits: 0, users: 0, usersUpdated: 0, usersCreated: 0, invoices: 0, clinicalCollections: {} };
       const warnings = [];
 
       // ── 1. Restore Visits (đồng bộ phạm vi toàn bệnh viện khớp backupHospitalData) ──
@@ -845,6 +979,20 @@ export const restoreHospitalData = async (req, res) => {
         }
       }
 
+      // ── 3b. Restore Clinical Collections (nếu bản sao lưu v3.5+ có đầy đủ bảng lâm sàng) ──
+      if (backupData.clinicalCollections && typeof backupData.clinicalCollections === "object") {
+        const clinicalModels = await loadClinicalBackupModels();
+        for (const [key, Model] of Object.entries(clinicalModels)) {
+          const docs = backupData.clinicalCollections[key];
+          if (!Array.isArray(docs)) continue;
+          await Model.deleteMany({}).setOptions({ bypassPatientIsolation: true });
+          if (docs.length > 0) {
+            await Model.insertMany(docs, { ordered: false });
+          }
+          restoredStats.clinicalCollections[key] = docs.length;
+        }
+      }
+
       // ── 4. AuditLog ───────────────────────────────────────────────────────────
       await recordAuditLog({
         action: "restore-hospital",
@@ -866,6 +1014,42 @@ export const restoreHospitalData = async (req, res) => {
     }
   } catch (error) {
     res.status(500).json({ success: false, message: "Lỗi máy chủ: " + error.message });
+  }
+};
+
+// ─── Storage Reconciliation & Self-Healing (Local ↔ Google Drive ↔ DB) ───────
+export const getStorageReconcileDashboard = async (req, res) => {
+  try {
+    const status = await getStorageReconcileStatus();
+    return res.status(200).json({ success: true, ...status });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Lỗi đọc trạng thái đối chiếu kho lưu trữ: " + error.message });
+  }
+};
+
+export const triggerStorageReconcile = async (req, res) => {
+  try {
+    const { heal = true, checkDrive = true, scanOrphans = true, limit = 500 } = req.body || {};
+    const report = await reconcileStorageInventory({
+      heal: Boolean(heal),
+      checkDrive: Boolean(checkDrive),
+      scanOrphans: Boolean(scanOrphans),
+      limit: Math.max(1, Math.min(Number(limit) || 500, 2000)),
+      performedBy: req.user?.id || "system-admin",
+    });
+    const status = await getStorageReconcileStatus();
+    return res.status(200).json({
+      success: true,
+      message: report.skipped
+        ? report.message
+        : report.healthy
+          ? `Đối chiếu hoàn tất (${report.totalChecked} tệp): toàn vẹn 100%, đã tự phục hồi ${report.healedFromDrive} tệp từ Drive và xếp hàng đồng bộ bù ${report.driveResyncQueued} tệp.`
+          : `Cảnh báo: phát hiện ${report.missingBoth + report.corruptedUnrecoverable} tệp mất/hỏng không thể tự phục hồi; đã phát cảnh báo SIEM.`,
+      report,
+      status,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Lỗi đối chiếu & tự phục hồi kho lưu trữ: " + error.message });
   }
 };
 

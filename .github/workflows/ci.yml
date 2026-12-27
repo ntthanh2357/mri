@@ -29,9 +29,11 @@ jobs:
           cache-dependency-path: BE/package-lock.json
       - run: npm ci
       - name: Syntax check operational scripts
-        run: node --check scripts/backupDatabase.js scripts/syncSingleHospitalIndexes.js scripts/restoreDatabaseBackup.js
+        run: node --check scripts/backupDatabase.js scripts/syncSingleHospitalIndexes.js scripts/restoreDatabaseBackup.js scripts/verifyStorage.js
       - name: Run OWASP security & Single-Hospital seam tests
         run: npm run test:security
+      - name: Run VN legal consent, DSAR & storage reconciliation tests
+        run: node --test src/services/__tests__/consentEnforcement.service.test.js src/services/__tests__/dsarRequest.model.test.js src/services/__tests__/storageReconcile.service.test.js
       - name: Run seed safety tests
         run: npm run test:seed-safety
 
