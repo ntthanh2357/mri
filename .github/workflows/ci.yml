@@ -68,7 +68,7 @@ jobs:
           cache: "pip"
           cache-dependency-path: MRIteam_team5/MRIteam/requirements.txt
       - name: Install pinned runtime dependencies
-        run: pip install --no-cache-dir -r requirements.txt
+        run: pip install -r requirements.txt
       - name: Bytecode syntax check
         run: python -m py_compile api_schemas.py main.py localization.py fine_tune_active_learning.py study_triage.py preprocess.py
       - name: Run AI unittest suite
