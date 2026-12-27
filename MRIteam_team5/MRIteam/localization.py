@@ -13,23 +13,24 @@ Privacy Guard (Hướng A):
 """
 
 import cv2
+import functools
 import numpy as np
 import tensorflow as tf
-import base64
 import json
 import re
 import os
 import time
 
-try:
-    from ultralytics import YOLO # type: ignore
-    YOLO_MODEL_PATH = "runs/detect/mri_tumor_det_v3/weights/best.pt"
-    if os.path.exists(YOLO_MODEL_PATH):
-        yolo_tumor_model = YOLO(YOLO_MODEL_PATH)
-    else:
-        yolo_tumor_model = None
-except ImportError:
-    yolo_tumor_model = None
+import threading
+
+# Không nạp trùng lặp YOLOv8 tại import time (main.py giữ một phiên bản YOLO duy nhất để tránh nhân đôi RAM/VRAM)
+yolo_tumor_model = None
+_GRAD_MODEL_CACHE = {}
+_GRAD_CACHE_LOCK = threading.Lock()
+
+def clear_grad_model_cache():
+    with _GRAD_CACHE_LOCK:
+        _GRAD_MODEL_CACHE.clear()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -40,7 +41,19 @@ except ImportError:
 # (case-insensitive).  Order matters: checked top-to-bottom.
 _SAGITTAL_TOKENS  = ["sag_", "sag ", "sagittal", "_sag"]
 _CORONAL_TOKENS   = ["cor_", "cor ", "coronal",  "_cor"]
-_AXIAL_TOKENS     = ["ax_",  "ax ",  "axial",    "_ax", "axi"]
+_AXIAL_TOKENS     = ["ax_",  "ax ",  "axial",    "_ax"]
+_AXIAL_WORD_RE    = re.compile(r"(?:^|[_\s\-/])axi(?:al)?(?:[_\s\-/\.]|$)")
+
+@functools.lru_cache(maxsize=1)
+def _load_plane_manifest() -> dict:
+    manifest_path = os.path.join(os.path.dirname(__file__), "plane_manifest.json")
+    try:
+        if os.path.exists(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as exc:
+        print(f"[Plane Detect] manifest read error (ignored): {exc}")
+    return {}
 
 PLANE_AXIAL        = "axial"
 PLANE_SAGITTAL     = "sagittal"
@@ -87,21 +100,13 @@ def infer_plane_from_path(file_path: str) -> str:
 
     Returns one of: PLANE_AXIAL | PLANE_SAGITTAL | PLANE_CORONAL | PLANE_UNKNOWN
     """
-    import json as _json
-
-    # ── Step 1: Manifest lookup ─────────────────────────────────────────────
-    _MANIFEST_PATH = os.path.join(os.path.dirname(__file__), "plane_manifest.json")
-    try:
-        if os.path.exists(_MANIFEST_PATH):
-            with open(_MANIFEST_PATH, "r", encoding="utf-8") as _f:
-                _manifest: dict = _json.load(_f)
-            _basename = os.path.basename(file_path)
-            if _basename in _manifest:
-                _plane = _manifest[_basename]
-                print(f"[Plane Detect] manifest hit: '{_basename}' → '{_plane}'")
-                return _plane
-    except Exception as _e:
-        print(f"[Plane Detect] manifest read error (ignored): {_e}")
+    # ── Step 1: Manifest lookup (cached in RAM) ─────────────────────────────
+    _manifest = _load_plane_manifest()
+    if _manifest:
+        _basename = os.path.basename(file_path)
+        if _basename in _manifest:
+            _plane = _manifest[_basename]
+            return _plane
 
     # ── Step 2: Path/filename token scan ────────────────────────────────────
     path_lower = file_path.replace("\\", "/").lower()
@@ -115,6 +120,8 @@ def infer_plane_from_path(file_path: str) -> str:
     for token in _AXIAL_TOKENS:
         if token in path_lower:
             return PLANE_AXIAL
+    if _AXIAL_WORD_RE.search(path_lower):
+        return PLANE_AXIAL
 
     # ── Step 3: Fail-safe default ────────────────────────────────────────────
     # No provenance, no token → cannot confirm axial → block (do NOT guess).
@@ -151,12 +158,29 @@ def should_call_gemini(file_path: str) -> tuple[bool, str]:
 # TẦNG 1: GRAD-CAM (chỉ để hiển thị heatmap — XAI visualization)
 # ═══════════════════════════════════════════════════════════════════
 def _compute_heatmap(model, img_array, class_idx, layer="conv5_block3_out"):
-    grad_model = tf.keras.models.Model(
-        inputs=model.inputs,
-        outputs=[model.get_layer(layer).output, model.output]
-    )
+    cache_key = (id(model), layer)
+    with _GRAD_CACHE_LOCK:
+        grad_model = _GRAD_MODEL_CACHE.get(cache_key)
+        if grad_model is None:
+            if len(_GRAD_MODEL_CACHE) >= 4:
+                _GRAD_MODEL_CACHE.clear()
+            grad_model = tf.keras.models.Model(
+                inputs=model.inputs,
+                outputs=[model.get_layer(layer).output, model.output]
+            )
+            _GRAD_MODEL_CACHE[cache_key] = grad_model
+
+    # ResNet50V2 cần đầu vào chuẩn hóa [-1, 1] thay vì [0, 255]
+    input_tensor = img_array
+    try:
+        arr = np.asarray(img_array, dtype=np.float32)
+        if arr.size > 0 and float(np.max(arr)) > 2.0:
+            input_tensor = tf.keras.applications.resnet_v2.preprocess_input(arr.copy())
+    except Exception:
+        input_tensor = img_array
+
     with tf.GradientTape() as tape:
-        conv_out, preds = grad_model(img_array)
+        conv_out, preds = grad_model(input_tensor)
         loss = preds[:, class_idx]
     grads = tape.gradient(loss, conv_out)
     pooled = tf.reduce_mean(grads, axis=(0, 1, 2)) # type: ignore
@@ -251,45 +275,38 @@ def _detect_tumor_opencv(img_cv, brain_mask, heatmap_norm=None):
 # ═══════════════════════════════════════════════════════════════════
 # TẦNG YOLO: MÔ HÌNH NHẬN DIỆN KHỐI U CHUYÊN DỤNG
 # ═══════════════════════════════════════════════════════════════════
-def _yolo_locate_tumor(file_path: str):
-    if yolo_tumor_model is None:
+def _yolo_locate_tumor(file_path: str, detector=None):
+    active_detector = detector if detector is not None else yolo_tumor_model
+    if active_detector is None:
         return None
     try:
-        results = yolo_tumor_model(file_path, verbose=False)
+        results = active_detector(file_path, verbose=False)
         if not len(results) or len(results[0].boxes) == 0:
             return None
-        # Lấy box có confidence cao nhất
-        best_box = results[0].boxes[0]
+        # Tương ứng với cấu hình tumor_data.yaml — lọc bỏ class 2 ('No Tumor')
+        class_names = {0: 'Glioma', 1: 'Meningioma', 2: 'No Tumor', 3: 'Pituitary'}
+        best_candidate = None
+        for box in results[0].boxes:
+            cls_idx = int(box.cls[0].item())
+            if cls_idx == 2:
+                continue
+            conf = float(box.conf[0].item())
+            if best_candidate is None or conf > best_candidate[0]:
+                best_candidate = (conf, cls_idx, box)
+        if best_candidate is None:
+            return None
+
+        conf, cls_idx, best_box = best_candidate
         x_center, y_center, w, h = best_box.xywh[0].tolist()
         xmin = int(x_center - w / 2)
         ymin = int(y_center - h / 2)
-        
-        cls_idx = int(best_box.cls[0].item())
-        conf = float(best_box.conf[0].item())
-        # Tương ứng với cấu hình tumor_data.yaml
-        class_names = {0: 'Glioma', 1: 'Meningioma', 2: 'No Tumor', 3: 'Pituitary'}
         yolo_class = class_names.get(cls_idx, "Unknown")
-        
+
         print(f"[YOLO Localize] ✅ Tìm thấy khối u: ({xmin},{ymin},{int(w)},{int(h)}) - {yolo_class} ({conf:.2f})")
         return (xmin, ymin, int(w), int(h)), yolo_class, conf
     except Exception as e:
         print(f"[YOLO Localize] Lỗi: {e}")
         return None
-
-# ═══════════════════════════════════════════════════════════════════
-# HELPER
-
-# ═══════════════════════════════════════════════════════════════════
-def _get_img_wh(file_path: str) -> str:
-    try:
-        img = cv2.imread(file_path)
-        if img is not None:
-            h, w = img.shape[:2]
-            return f"{w}x{h}"
-    except Exception:
-        pass
-    return "unknown"
-
 
 # ═══════════════════════════════════════════════════════════════════
 # TẦNG 3: GEMINI VISION — NHÌN THẲNG VÀO ẢNH MRI, CĂN CHỈNH BOX
@@ -318,13 +335,24 @@ def _gemini_locate_tumor(file_path: str, predicted_class: str,
     # ────────────────────────────────────────────────────────────────
 
     try:
-        with open(file_path, "rb") as f:
-            img_bytes = f.read()
+        # Re-encode via OpenCV to strip EXIF/IPTC/PNG metadata before sending pixels to external VLM
+        decoded_img = cv2.imread(file_path)
+        if decoded_img is not None:
+            ok_enc, enc_buf = cv2.imencode(".jpg", decoded_img, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if ok_enc:
+                img_bytes = enc_buf.tobytes()
+                mime = "image/jpeg"
+            else:
+                with open(file_path, "rb") as f:
+                    img_bytes = f.read()
+                ext = os.path.splitext(file_path)[-1].lower()
+                mime = "image/jpeg" if ext in [".jpg", ".jpeg"] else "image/png"
+        else:
+            with open(file_path, "rb") as f:
+                img_bytes = f.read()
+            ext = os.path.splitext(file_path)[-1].lower()
+            mime = "image/jpeg" if ext in [".jpg", ".jpeg"] else "image/png"
 
-        ext = os.path.splitext(file_path)[-1].lower()
-        mime = "image/jpeg" if ext in [".jpg", ".jpeg"] else "image/png"
-
-        img_wh = _get_img_wh(file_path)
         prompt = (
             f"You are an expert radiologist analyzing a brain MRI.\n"
             f"AI diagnosis: {predicted_class.upper()} ({confidence:.1f}% confidence).\n"
@@ -338,7 +366,7 @@ def _gemini_locate_tumor(file_path: str, predicted_class: str,
         from google.genai import types as genai_types
 
         raw = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = gemini_client.models.generate_content(
                     model=VISION_MODEL,
@@ -349,6 +377,7 @@ def _gemini_locate_tumor(file_path: str, predicted_class: str,
                     config=genai_types.GenerateContentConfig(
                         temperature=0.05,
                         max_output_tokens=256,
+                        http_options=genai_types.HttpOptions(timeout=25000),
                     )
                 )
                 raw = response.text.strip()
@@ -356,11 +385,11 @@ def _gemini_locate_tumor(file_path: str, predicted_class: str,
             except Exception as e:
                 err_str = str(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    wait_s = 35 * (attempt + 1)
-                    print(f"[Gemini Localize] Rate limit (attempt {attempt+1}), retry sau {wait_s}s...")
-                    time.sleep(wait_s)
-                    if attempt == 2:
-                        print("[Gemini Localize] Hết quota, fallback OpenCV")
+                    if attempt == 0:
+                        print("[Gemini Localize] Rate limit (attempt 1), retry nhanh sau 1.5s...")
+                        time.sleep(1.5)
+                    else:
+                        print("[Gemini Localize] Hết quota, fallback OpenCV ngay để không nghẽn API")
                         return None
                 else:
                     raise
@@ -489,7 +518,8 @@ def generate_gradcam_localization(model, img_array, file_path,
                                    confidence: float = 0.0,
                                    gemini_client=None,
                                    gemini_model: str = "gemini-2.5-flash",
-                                   plane_hint_path: str = None):
+                                   plane_hint_path: str = None,
+                                   yolo_box_details: dict = None):
     """
     Pipeline 3 tầng:
       Tầng 1: Grad-CAM  → heatmap màu JET (XAI display)
@@ -517,13 +547,26 @@ def generate_gradcam_localization(model, img_array, file_path,
     opencv_boxes = _detect_tumor_opencv(img_cv, brain_mask, heatmap)
     opencv_box   = opencv_boxes[0] if opencv_boxes else None
 
-    # Tầng YOLO: Nhận diện khối u bằng YOLOv8
+    # Tầng YOLO: Tái sử dụng box từ _run_mri_inference nếu đã suy luận (tránh chạy YOLO 2 lần)
     final_box  = None
     box_source = "opencv"
     yolo_class = ""
     yolo_conf = 0.0
 
-    if yolo_tumor_model is not None:
+    if isinstance(yolo_box_details, dict):
+        raw_w = int(yolo_box_details.get("width") or yolo_box_details.get("w") or 0)
+        raw_h = int(yolo_box_details.get("height") or yolo_box_details.get("h") or 0)
+        if raw_w > 0 and raw_h > 0:
+            h_img, w_img = img_cv.shape[:2]
+            gx = max(0, min(int(yolo_box_details.get("x", 0)), w_img - 1))
+            gy = max(0, min(int(yolo_box_details.get("y", 0)), h_img - 1))
+            gw = max(10, min(raw_w, w_img - gx))
+            gh = max(10, min(raw_h, h_img - gy))
+            final_box = (gx, gy, gw, gh)
+            yolo_class = str(yolo_box_details.get("class_name") or predicted_class)
+            yolo_conf = float(yolo_box_details.get("conf") if yolo_box_details.get("conf") is not None else (yolo_box_details.get("confidence") or 0.0))
+            box_source = "yolo"
+    if final_box is None and yolo_tumor_model is not None:
         yolo_res = _yolo_locate_tumor(file_path)
         if yolo_res:
             yolo_box, yolo_class, yolo_conf = yolo_res

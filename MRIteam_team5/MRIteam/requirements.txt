@@ -1,0 +1,20 @@
+# NeuroScan AI - Pinned FastAPI Inference Runtime Dependencies
+# Verified against Python 3.12 (.venv) — reproducible builds without drift.
+fastapi==0.136.1
+uvicorn[standard]==0.47.0
+pydantic==2.13.4
+python-multipart==0.0.28
+python-dotenv==1.2.2
+httpx==0.28.1
+google-genai==2.6.0
+numpy==2.4.4
+pillow==12.2.0
+opencv-python-headless==4.13.0.92
+scikit-learn==1.6.1
+scipy==1.17.1
+tensorflow==2.21.0
+keras==3.14.1
+torch==2.12.0
+torchvision==0.27.0
+ultralytics==8.4.60
+

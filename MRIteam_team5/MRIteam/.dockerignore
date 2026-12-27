@@ -1,0 +1,28 @@
+# NeuroScan AI - FastAPI / PyTorch AI Service Docker Ignore
+# Prevents baking secrets, local SQLite audit DBs, virtualenvs, and patient datasets into images
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.csv
+uploads/
+hard_examples/
+dataTAMTRI/
+patient_test_data/
+archive/
+archive*/
+combined_dataset/
+extracted_images/
+scratch/
+tests/
+.pytest_cache/
+.git/
+*.zip
+*.tar.gz

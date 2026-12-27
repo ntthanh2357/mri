@@ -170,7 +170,10 @@ def classify_sequence(rel_path: str) -> Tuple[str, str, Optional[str]]:
 
     has_t1 = bool(re.search(r"(^|[_\s\-/])t1([_\s\-/cw\+]|$)|t1ce", search_text))
     has_t2 = bool(re.search(r"(^|[_\s\-/])t2([_\s\-/w]|$)", search_text))
-    has_contrast = any(tok in search_text for tok in ("c+", "+c", "t1c", "t1ce", "_ce", "_gd", "post", "contrast", "mprage_c", "_km"))
+    is_negated_contrast = bool(re.search(r"(^|[_\s\-/])(non|no|without|pre|khong)[_\s\-]*(contrast|ce|gad|thuoc)", search_text))
+    has_contrast = (not is_negated_contrast) and any(
+        tok in search_text for tok in ("c+", "+c", "t1c", "t1ce", "_ce", "_gd", "post", "contrast", "mprage_c", "_km")
+    )
 
     if has_t1 and has_contrast:
         return "T1C+", plane, None
@@ -412,83 +415,88 @@ def _run_ensemble_batch(
     notumor_idx = categories.index("notumor") if "notumor" in categories else 2
     prepared: List[Tuple[Dict[str, Any], np.ndarray]] = []
 
-    for it in items:
+    # Chunk outer slices to avoid multi-GB RAM spikes on 1,000–3,500 slice studies
+    chunk_size = max(batch_size * 4, 64)
+    for start in range(0, len(items), chunk_size):
+        chunk_items = items[start : start + chunk_size]
+        prepared = []
+        for it in chunk_items:
+            try:
+                arr = preprocess_fn(it["absPath"])
+                if arr is not None:
+                    prepared.append((it, arr))
+            except Exception as exc:
+                print(f"[Triage Ensemble] Preprocess warning for {it.get('relativePath')}: {exc}")
+
+        if not prepared:
+            continue
+
+        batch_orig = np.stack([arr for _, arr in prepared], axis=0).astype(np.float32)
+        batch_lr = np.flip(batch_orig, axis=2)
+
         try:
-            arr = preprocess_fn(it["absPath"])
-            if arr is not None:
-                prepared.append((it, arr))
+            res_orig = _predict_model_batched(resnet_model, batch_orig, res_prep_fn, batch_size)
+            if res_orig is None:
+                continue
+
+            final_preds = res_orig
+            variances = np.zeros((len(prepared),), dtype=np.float32)
+
+            if has_full_ensemble:
+                eff_orig_raw = _predict_model_batched(efficientnet_model, batch_orig, eff_prep_fn, batch_size)
+                den_orig_raw = _predict_model_batched(densenet_model, batch_orig, den_prep_fn, batch_size)
+                res_lr = _predict_model_batched(resnet_model, batch_lr, res_prep_fn, batch_size)
+                eff_lr_raw = _predict_model_batched(efficientnet_model, batch_lr, eff_prep_fn, batch_size)
+                den_lr_raw = _predict_model_batched(densenet_model, batch_lr, den_prep_fn, batch_size)
+
+                if (
+                    eff_orig_raw is not None
+                    and den_orig_raw is not None
+                    and res_lr is not None
+                    and eff_lr_raw is not None
+                    and den_lr_raw is not None
+                ):
+                    eff_orig = t_scale_fn(eff_orig_raw)
+                    den_orig = t_scale_fn(den_orig_raw)
+                    eff_lr = t_scale_fn(eff_lr_raw)
+                    den_lr = t_scale_fn(den_lr_raw)
+
+                    w_res, w_eff, w_den = 0.8, 0.1, 0.1
+                    pred_orig = (res_orig * w_res) + (eff_orig * w_eff) + (den_orig * w_den)
+                    pred_lr = (res_lr * w_res) + (eff_lr * w_eff) + (den_lr * w_den)
+
+                    # BayTTA across [orig, lr] per item
+                    eps = 1e-7
+                    stacked_tta = np.stack([pred_orig, pred_lr], axis=0)  # (2, N, C)
+                    entropies = -np.sum(stacked_tta * np.log(np.clip(stacked_tta, eps, 1.0)), axis=-1)  # (2, N)
+                    exp_neg = np.exp(-entropies)
+                    weights = exp_neg / np.sum(exp_neg, axis=0, keepdims=True)
+                    final_preds = np.sum(stacked_tta * weights[:, :, None], axis=0)  # (N, C)
+
+                    model_stack = np.stack([res_orig, eff_orig, den_orig], axis=0)  # (3, N, C)
+                    variances = np.max(np.var(model_stack, axis=0), axis=-1)  # (N,)
         except Exception as exc:
-            print(f"[Triage Ensemble] Preprocess warning for {it.get('relativePath')}: {exc}")
+            print(f"[Triage Ensemble] Predict batch warning: {exc}")
+            continue
 
-    if not prepared:
-        return
+        for idx, ((it, _), probs_vec) in enumerate(zip(prepared, final_preds)):
+            probs = [float(p) for p in probs_vec]
+            top_idx = int(np.argmax(probs))
+            pred_cls = categories[top_idx] if top_idx < len(categories) else "notumor"
+            pred_conf = float(probs[top_idx])
+            tumor_prob = max(0.0, min(1.0, 1.0 - float(probs[notumor_idx]))) if notumor_idx < len(probs) else pred_conf
 
-    batch_orig = np.stack([arr for _, arr in prepared], axis=0).astype(np.float32)
-    batch_lr = np.flip(batch_orig, axis=2)
-
-    try:
-        res_orig = _predict_model_batched(resnet_model, batch_orig, res_prep_fn, batch_size)
-        if res_orig is None:
-            return
-
-        final_preds = res_orig
-        variances = np.zeros((len(prepared),), dtype=np.float32)
-
-        if has_full_ensemble:
-            eff_orig_raw = _predict_model_batched(efficientnet_model, batch_orig, eff_prep_fn, batch_size)
-            den_orig_raw = _predict_model_batched(densenet_model, batch_orig, den_prep_fn, batch_size)
-            res_lr = _predict_model_batched(resnet_model, batch_lr, res_prep_fn, batch_size)
-            eff_lr_raw = _predict_model_batched(efficientnet_model, batch_lr, eff_prep_fn, batch_size)
-            den_lr_raw = _predict_model_batched(densenet_model, batch_lr, den_prep_fn, batch_size)
-
-            if (
-                eff_orig_raw is not None
-                and den_orig_raw is not None
-                and res_lr is not None
-                and eff_lr_raw is not None
-                and den_lr_raw is not None
-            ):
-                eff_orig = t_scale_fn(eff_orig_raw)
-                den_orig = t_scale_fn(den_orig_raw)
-                eff_lr = t_scale_fn(eff_lr_raw)
-                den_lr = t_scale_fn(den_lr_raw)
-
-                w_res, w_eff, w_den = 0.8, 0.1, 0.1
-                pred_orig = (res_orig * w_res) + (eff_orig * w_eff) + (den_orig * w_den)
-                pred_lr = (res_lr * w_res) + (eff_lr * w_eff) + (den_lr * w_den)
-
-                # BayTTA across [orig, lr] per item
-                eps = 1e-7
-                stacked_tta = np.stack([pred_orig, pred_lr], axis=0)  # (2, N, C)
-                entropies = -np.sum(stacked_tta * np.log(np.clip(stacked_tta, eps, 1.0)), axis=-1)  # (2, N)
-                exp_neg = np.exp(-entropies)
-                weights = exp_neg / np.sum(exp_neg, axis=0, keepdims=True)
-                final_preds = np.sum(stacked_tta * weights[:, :, None], axis=0)  # (N, C)
-
-                model_stack = np.stack([res_orig, eff_orig, den_orig], axis=0)  # (3, N, C)
-                variances = np.max(np.var(model_stack, axis=0), axis=-1)  # (N,)
-    except Exception as exc:
-        print(f"[Triage Ensemble] Predict batch warning: {exc}")
-        return
-
-    for idx, ((it, _), probs_vec) in enumerate(zip(prepared, final_preds)):
-        probs = [float(p) for p in probs_vec]
-        top_idx = int(np.argmax(probs))
-        pred_cls = categories[top_idx] if top_idx < len(categories) else "notumor"
-        pred_conf = float(probs[top_idx])
-        tumor_prob = max(0.0, min(1.0, 1.0 - float(probs[notumor_idx]))) if notumor_idx < len(probs) else pred_conf
-
-        it["predictedClass"] = pred_cls
-        it["cnnClass"] = pred_cls
-        it["confidence"] = round(pred_conf * 100.0, 2)
-        it["tumorProb"] = round(tumor_prob, 4)
-        it["uncertaintyScore"] = round(float(variances[idx]), 4)
-        it["probabilities"] = {
-            categories[i]: round(float(probs[i]) * 100.0, 2)
-            for i in range(min(len(categories), len(probs)))
-        }
-        it["resnetEvaluated"] = True
-        it["aiTier"] = "ensemble+yolo" if has_full_ensemble else "resnet+yolo"
+            it["predictedClass"] = pred_cls
+            it["cnnClass"] = pred_cls
+            it["confidence"] = round(pred_conf * 100.0, 2)
+            it["tumorProb"] = round(tumor_prob, 4)
+            it["uncertaintyScore"] = round(float(variances[idx]), 4)
+            it["probabilities"] = {
+                categories[i]: round(float(probs[i]) * 100.0, 2)
+                for i in range(min(len(categories), len(probs)))
+            }
+            it["resnetEvaluated"] = True
+            it["aiTier"] = "ensemble+yolo" if has_full_ensemble else "resnet+yolo"
 
 
 def _run_resnet_batch(

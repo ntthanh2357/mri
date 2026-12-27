@@ -1,10 +1,10 @@
 # ==============================================================================
 # NeuroScan AI - FastAPI AI Inference Service
 # Multimodal AI Consensus System (MAICS) Dockerfile
-# Base: Python 3.10 Slim with OpenCV headless support
+# Base: Python 3.12 Slim (aligned with pinned .venv runtime dependencies)
 # ==============================================================================
 
-FROM python:3.10-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
@@ -15,29 +15,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy dependency requirements and install
-COPY requirements.txt* ./
+# Copy pinned dependency requirements and install reproducibly
+COPY requirements.txt ./
 
-# Install python dependencies with pip cache disabled for minimal image size
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir \
-    fastapi>=0.110.0 \
-    "uvicorn[standard]>=0.28.0" \
-    pydantic>=2.6.0 \
-    python-multipart>=0.0.9 \
-    numpy>=1.24.3 \
-    pillow>=10.2.0 \
-    opencv-python-headless>=4.9.0 \
-    ultralytics>=8.1.0 \
-    tensorflow-cpu>=2.15.0 \
-    google-genai>=0.1.1 \
-    python-dotenv>=1.0.1
+    pip install --no-cache-dir -r requirements.txt
 
-# Create persistent data directory for SQLite audit logs
-RUN mkdir -p /app/data
+# Create non-root runtime user and persistent directories
+RUN groupadd -r appuser && useradd -r -g appuser -m appuser && \
+    mkdir -p /app/data /app/hard_examples /app/models/versions /app/models/checkpoints /app/uploads
 
-# Copy application source code
-COPY . .
+# Copy application source code (secrets/datasets excluded via .dockerignore)
+COPY --chown=appuser:appuser . .
+RUN chown -R appuser:appuser /app/data /app/hard_examples /app/models /app/uploads
+
+USER appuser
 
 # Environment variables
 ENV PYTHONUNBUFFERED=1
@@ -48,9 +40,9 @@ ENV HOST=0.0.0.0
 
 EXPOSE 8000
 
-# Healthcheck
+# Healthcheck against /health (not /docs)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-  CMD curl -f http://localhost:8000/docs || exit 1
+  CMD curl -f http://127.0.0.1:8000/health || exit 1
 
 # Launch FastAPI application
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

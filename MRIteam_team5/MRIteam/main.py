@@ -1,7 +1,9 @@
 # pyrefly: ignore [missing-import]
-from fastapi import FastAPI, File, UploadFile, Form, Request
+from fastapi import FastAPI, File, UploadFile, Form, Request, HTTPException, Body
+from fastapi.responses import JSONResponse
 # pyrefly: ignore [missing-import]
 from fastapi.middleware.cors import CORSMiddleware
+import threading
 from pydantic import BaseModel
 from typing import Dict, Any, Optional, List
 from google import genai
@@ -35,7 +37,17 @@ from tensorflow.keras.applications.resnet_v2 import preprocess_input as res_prep
 from tensorflow.keras.applications.efficientnet_v2 import preprocess_input as eff_prep # type: ignore
 from tensorflow.keras.applications.densenet import preprocess_input as den_prep # type: ignore
 
-from localization import find_tumor_box, generate_gradcam_localization, infer_plane_from_path, should_call_gemini, FACIAL_RISK_PLANES
+from localization import find_tumor_box, generate_gradcam_localization, infer_plane_from_path, should_call_gemini, FACIAL_RISK_PLANES, clear_grad_model_cache
+from api_schemas import (
+    TumorClassLiteral,
+    ReportRequest,
+    TranslationRequest,
+    ChatRequest,
+    MeetingRequest,
+    MedicationSafetyRequest,
+    sanitize_csv_cell,
+    parse_allowed_origins,
+)
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -129,6 +141,7 @@ def call_gemini(system_prompt: str, user_prompt: str, temperature: float = 0.2) 
                     system_instruction=system_prompt,
                     temperature=temperature,
                     max_output_tokens=2048,
+                    http_options=types.HttpOptions(timeout=25000),
                 )
             )
             return response.text or ""
@@ -149,25 +162,7 @@ def apply_temperature_scaling(probs, T=1.3):
     exp_logits = np.exp(scaled_logits - np.max(scaled_logits, axis=-1, keepdims=True))
     return exp_logits / np.sum(exp_logits, axis=-1, keepdims=True)
 
-# Data models
-class ReportRequest(BaseModel):
-    resnet_data: Dict[str, Any]
-
-class TranslationRequest(BaseModel):
-    clinical_report: str
-
-class ChatRequest(BaseModel):
-    doctor_id: str
-    message: str
-
-class MeetingRequest(BaseModel):
-    chat_logs: str
-
-class MedicationSafetyRequest(BaseModel):
-    patient_info: Dict[str, Any]
-    medications: List[Any]
-    diagnosis: Optional[str] = "Bệnh lý thần kinh / U não"
-    tumor_ai_result: Optional[Dict[str, Any]] = None  # Kết quả phân loại khối u từ AI Vision (Gemini 3.1 Flash-Lite & ResNet)
+# Data models imported from api_schemas (bounded Pydantic Field lengths & TumorClassLiteral)
 
 # Cho phép cấu hình qua AUDIT_DB_PATH hoặc lưu trữ bền vững trong thư mục data/ (Docker volume)
 _base_data_dir = os.path.join(os.path.dirname(__file__), "data")
@@ -182,33 +177,57 @@ _db_dir = os.path.dirname(DB_FILE)
 if _db_dir:
     os.makedirs(_db_dir, exist_ok=True)
 
+_SQLITE_LOCK = threading.Lock()
+_CSV_LOCK = threading.Lock()
+_MAX_PREDICT_UPLOAD_BYTES = 50 * 1024 * 1024
+_MAX_FEEDBACK_UPLOAD_BYTES = 20 * 1024 * 1024
+
+def _save_upload_bounded(upload_file: UploadFile, dest_path: str, max_bytes: int) -> int:
+    total = 0
+    with open(dest_path, "wb") as buffer:
+        while True:
+            chunk = upload_file.file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("FILE_TOO_LARGE")
+            buffer.write(chunk)
+    return total
+
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT,
-            doctor_id TEXT,
-            question TEXT,
-            ai_answer TEXT,
-            status TEXT
-        )
-    ''')
-    conn.commit()
-    conn.close()
+    with _SQLITE_LOCK:
+        conn = sqlite3.connect(DB_FILE, timeout=15.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT,
+                    doctor_id TEXT,
+                    question TEXT,
+                    ai_answer TEXT,
+                    status TEXT
+                )
+            ''')
+            conn.commit()
+        finally:
+            conn.close()
 
 init_db()
 
 def log_interaction(doctor_id, question, ai_answer, status="pending"):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO audit_logs (timestamp, doctor_id, question, ai_answer, status) VALUES (?, ?, ?, ?, ?)",
-        (datetime.now().isoformat(), doctor_id, question, ai_answer, status)
-    )
-    conn.commit()
-    conn.close()
+    with _SQLITE_LOCK:
+        conn = sqlite3.connect(DB_FILE, timeout=15.0)
+        try:
+            conn.execute(
+                "INSERT INTO audit_logs (timestamp, doctor_id, question, ai_answer, status) VALUES (?, ?, ?, ?, ?)",
+                (datetime.now().isoformat(), doctor_id, question, ai_answer, status)
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 BLACKLIST_WORDS = ["uống thuốc gì", "bao giờ chết", "tự tử", "đơn thuốc", "kê đơn", "sống được bao lâu"]
 
@@ -282,12 +301,14 @@ def retrieve_medical_context(query: str) -> str:
     Chẩn đoán dựa vào: MRI não, sinh thiết, xét nghiệm nội tiết (nếu nghi ngờ u tuyến yên).
     Điều trị phụ thuộc loại u: phẫu thuật, xạ trị, hóa trị, theo dõi."""
 
-# Cho phép React kết nối với API này
+# Giới hạn CORS theo biến môi trường ALLOWED_ORIGINS (mặc định localhost nội bộ, không mở wildcard ngầm)
+_ALLOWED_ORIGINS = parse_allowed_origins(os.getenv("ALLOWED_ORIGINS"))
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_credentials="*" not in _ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Internal-Api-Key"],
 )
 
 # 1. Nạp mô hình AI đã huấn luyện
@@ -311,9 +332,24 @@ model = None
 efficientnet_model = None
 densenet_model = None
 
+def _resolve_startup_resnet_path() -> str:
+    default_path = "models/resnet_risk_calibrated.keras"
+    reg_path = "models/model_registry.json"
+    if os.path.isfile(reg_path):
+        try:
+            with open(reg_path, "r", encoding="utf-8") as rf:
+                reg = json.load(rf)
+            candidate = str(reg.get("active_model") or "").strip()
+            if candidate and candidate.endswith(".keras") and os.path.isfile(candidate):
+                return candidate
+        except Exception as reg_err:
+            print(f"[Startup] Không thể đọc model_registry.json, dùng mặc định: {reg_err}")
+    return default_path
+
 try:
-    print("Đang nạp bộ 3 mô hình Ensemble...")
-    model = tf.keras.models.load_model("models/resnet_risk_calibrated.keras", custom_objects=custom_objects, safe_mode=False, compile=False)
+    startup_resnet_path = _resolve_startup_resnet_path()
+    print(f"Đang nạp bộ 3 mô hình Ensemble (ResNet: {startup_resnet_path})...")
+    model = tf.keras.models.load_model(startup_resnet_path, custom_objects=custom_objects, safe_mode=False, compile=False)
     efficientnet_model = tf.keras.models.load_model("models/best_efficientnet_model.keras", safe_mode=False, compile=False)
     densenet_model = tf.keras.models.load_model("models/best_densenet_model.keras", safe_mode=False, compile=False)
     print("Nạp bộ 3 mô hình thành công! API đã sẵn sàng.")
@@ -329,7 +365,8 @@ except Exception as e:
     yolo_model = None
 
 CATEGORIES = ['glioma', 'meningioma', 'notumor', 'pituitary']
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".dcm", ".bmp"}
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+_MODEL_SWAP_LOCK = threading.RLock()
 
 def _call_gemini_vlm_arbitration(
     file_path: str,
@@ -476,7 +513,8 @@ Produce your full chain-of-thought, then output a single valid JSON object."""
             config=types.GenerateContentConfig(
                 system_instruction=sys_prompt,
                 temperature=0.2,
-                response_mime_type="application/json"
+                response_mime_type="application/json",
+                http_options=types.HttpOptions(timeout=25000),
             )
         )
 
@@ -547,7 +585,14 @@ Produce your full chain-of-thought, then output a single valid JSON object."""
 
 
 def _run_mri_inference(file_path: str, processed_img: np.ndarray, plane_hint_path: str = None) -> dict:
-    if model is None or efficientnet_model is None or densenet_model is None:
+    # Snapshot bộ mô hình nhất quán dưới _MODEL_SWAP_LOCK để chống race condition khi hot-swap/rollback
+    with _MODEL_SWAP_LOCK:
+        active_model = model
+        active_eff_model = efficientnet_model
+        active_den_model = densenet_model
+        active_yolo_model = yolo_model
+
+    if active_model is None or active_eff_model is None or active_den_model is None:
         raise RuntimeError("Mô hình AI chưa sẵn sàng (Lỗi tải mô hình)")
 
     # 4. Dự đoán song song trên 3 mô hình với TTA (BayTTA) và chuẩn hóa riêng biệt
@@ -557,14 +602,14 @@ def _run_mri_inference(file_path: str, processed_img: np.ndarray, plane_hint_pat
     img_lr = np.flip(img_array, axis=2) # Lật ngang (Horizontal)
     
     # Dự đoán trên ảnh gốc
-    pred_res_orig = model.predict(res_prep(img_orig.copy()), verbose=0)
-    pred_eff_orig = apply_temperature_scaling(efficientnet_model.predict(eff_prep(img_orig.copy()), verbose=0))
-    pred_den_orig = apply_temperature_scaling(densenet_model.predict(den_prep(img_orig.copy()), verbose=0))
+    pred_res_orig = active_model.predict(res_prep(img_orig.copy()), verbose=0)
+    pred_eff_orig = apply_temperature_scaling(active_eff_model.predict(eff_prep(img_orig.copy()), verbose=0))
+    pred_den_orig = apply_temperature_scaling(active_den_model.predict(den_prep(img_orig.copy()), verbose=0))
     
     # Dự đoán trên ảnh lật ngang
-    pred_res_lr = model.predict(res_prep(img_lr.copy()), verbose=0)
-    pred_eff_lr = apply_temperature_scaling(efficientnet_model.predict(eff_prep(img_lr.copy()), verbose=0))
-    pred_den_lr = apply_temperature_scaling(densenet_model.predict(den_prep(img_lr.copy()), verbose=0))
+    pred_res_lr = active_model.predict(res_prep(img_lr.copy()), verbose=0)
+    pred_eff_lr = apply_temperature_scaling(active_eff_model.predict(eff_prep(img_lr.copy()), verbose=0))
+    pred_den_lr = apply_temperature_scaling(active_den_model.predict(den_prep(img_lr.copy()), verbose=0))
     
     # Tối ưu hóa trọng số: ResNet50 chiếm ưu thế lớn (0.80), các mô hình khác đóng vai trò bổ trợ (0.10)
     w_res, w_eff, w_den = 0.8, 0.1, 0.1
@@ -599,9 +644,9 @@ def _run_mri_inference(file_path: str, processed_img: np.ndarray, plane_hint_pat
     # 6. Dự đoán độc lập với YOLOv8 (Tầng 2)
     yolo_class = "notumor"
     yolo_box_details = None
-    if yolo_model:
+    if active_yolo_model:
         try:
-            results = yolo_model.predict(source=file_path, conf=0.35, verbose=False)
+            results = active_yolo_model.predict(source=file_path, conf=0.35, verbose=False)
             if len(results) > 0:
                 boxes = getattr(results[0], 'boxes', None)
                 if boxes is not None and len(boxes) > 0:
@@ -717,11 +762,12 @@ def _run_mri_inference(file_path: str, processed_img: np.ndarray, plane_hint_pat
         if predicted_class != "notumor":
             final_class_idx = CATEGORIES.index(predicted_class)
             tumor_location, img_cv = generate_gradcam_localization(
-                model, img_array, file_path, predicted_class, final_class_idx,
+                active_model, img_array, file_path, predicted_class, final_class_idx,
                 confidence=final_confidence * 100,
                 gemini_client=gemini_client,
                 gemini_model=GEMINI_MODEL,
                 plane_hint_path=plane_hint_path,
+                yolo_box_details=yolo_box_details,
             )
         else:
             img_cv = cv2.imread(file_path)
@@ -832,6 +878,9 @@ async def triage_study(
     try:
         slice_entries = []
 
+        _MAX_TRIAGE_TOTAL_BYTES = 650 * 1024 * 1024  # 650 MB cap chống DoS cạn ổ đĩa
+        uploaded_total_bytes = 0
+
         if archive is not None:
             zip_ext = os.path.splitext(archive.filename or "study.zip")[1].lower()
             if zip_ext != ".zip":
@@ -843,10 +892,13 @@ async def triage_study(
                     chunk = await archive.read(1024 * 1024)
                     if not chunk:
                         break
+                    uploaded_total_bytes += len(chunk)
+                    if uploaded_total_bytes > _MAX_TRIAGE_TOTAL_BYTES:
+                        raise _TriageHTTPException(status_code=413, detail="Tổng dung lượng tệp tải lên vượt quá 650MB.")
                     zout.write(chunk)
 
             extract_root = os.path.join(triage_tmp_dir, "extracted")
-            extracted = _extract_zip_safely(zip_path, extract_root)
+            extracted = await _run_in_threadpool(_extract_zip_safely, zip_path, extract_root)
 
             # Optional sliceKey lookup keyed by sanitized relativePath
             key_by_rel = {}
@@ -888,6 +940,9 @@ async def triage_study(
                         chunk = await uf.read(512 * 1024)
                         if not chunk:
                             break
+                        uploaded_total_bytes += len(chunk)
+                        if uploaded_total_bytes > _MAX_TRIAGE_TOTAL_BYTES:
+                            raise _TriageHTTPException(status_code=413, detail="Tổng dung lượng tệp tải lên vượt quá 650MB.")
                         fout.write(chunk)
                 slice_entries.append({
                     "absPath": out_abs,
@@ -901,17 +956,23 @@ async def triage_study(
                 detail="Không tìm thấy lát cắt ảnh hợp lệ (.jpg, .png, .bmp, .webp) trong dữ liệu gửi lên.",
             )
 
+        with _MODEL_SWAP_LOCK:
+            active_resnet = model
+            active_eff = efficientnet_model
+            active_den = densenet_model
+            active_yolo = yolo_model
+
         report = await _run_in_threadpool(
             _triage_study_slices,
             slice_entries,
-            resnet_model=model,
-            yolo_model=yolo_model,
+            resnet_model=active_resnet,
+            yolo_model=active_yolo,
             categories=CATEGORIES,
             preprocess_fn=medical_preprocessing_v2,
             resnet_input_fn=res_prep,
-            efficientnet_model=efficientnet_model,
+            efficientnet_model=active_eff,
             efficientnet_input_fn=eff_prep,
-            densenet_model=densenet_model,
+            densenet_model=active_den,
             densenet_input_fn=den_prep,
             temp_scale_fn=apply_temperature_scaling,
             gemini_arbitrate_fn=_arbitrate_triage_slice_with_gemini,
@@ -933,19 +994,32 @@ async def triage_study(
         _triage_shutil.rmtree(triage_tmp_dir, ignore_errors=True)
 
 
+@app.get("/health")
+def health_check():
+    ready = model is not None and efficientnet_model is not None and densenet_model is not None
+    payload = {
+        "status": "ok" if ready else "degraded",
+        "models_loaded": ready,
+        "yolo_loaded": yolo_model is not None,
+    }
+    if not ready:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
+
+
 @app.post("/predict")
-async def predict(
+def predict(
     file: UploadFile = File(...),
     series_hint: _TriageOptional[str] = _TriageForm(None),
 ):
     if model is None or efficientnet_model is None or densenet_model is None:
-        return {"error": "Hệ thống AI chưa sẵn sàng (Lỗi tải mô hình)"}
+        raise HTTPException(status_code=503, detail="Hệ thống AI chưa sẵn sàng (Lỗi tải mô hình)")
 
     # 1. Kiểm tra định dạng tệp an toàn (Whitelist Extensions)
     raw_name = os.path.basename(file.filename or "scan.jpg")
     ext = Path(raw_name).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
-        return {"error": f"Định dạng tệp '{ext}' không được hỗ trợ. Chỉ chấp nhận: {sorted(list(ALLOWED_EXTENSIONS))}"}
+        raise HTTPException(status_code=400, detail=f"Định dạng tệp '{ext}' không được hỗ trợ. Chỉ chấp nhận: {sorted(list(ALLOWED_EXTENSIONS))}")
 
     # 2. Sinh tên tệp an toàn bằng UUID chống Path Traversal và đè file
     upload_dir = "uploads"
@@ -956,16 +1030,15 @@ async def predict(
     file_path = os.path.join(upload_dir, safe_filename)
 
     try:
-        content = await file.read()
-        if len(content) > 50 * 1024 * 1024:
-            return {"error": "Kích thước tệp vượt quá 50MB"}
-        with open(file_path, "wb") as buffer:
-            buffer.write(content)
+        try:
+            _save_upload_bounded(file, file_path, _MAX_PREDICT_UPLOAD_BYTES)
+        except ValueError:
+            raise HTTPException(status_code=413, detail="Kích thước tệp vượt quá 50MB")
 
         # 3. Tiền xử lý bằng Pipeline OpenCV v2 của Huy
         processed_img = medical_preprocessing_v2(file_path)
         if processed_img is None:
-            return {"error": "Không thể xử lý ảnh"}
+            raise HTTPException(status_code=422, detail="Không thể xử lý ảnh")
 
         # 4. Thực thi suy luận đa mô hình Ensemble & YOLO & VLM
         return _run_mri_inference(file_path, processed_img, plane_hint_path=series_hint)
@@ -979,58 +1052,77 @@ async def predict(
 
 
 @app.post("/feedback")
-async def save_doctor_feedback(
+def save_doctor_feedback(
     file: UploadFile = File(...),
-    correct_class: str = Form(...),
-    x: int = Form(...),
-    y: int = Form(...),
-    w: int = Form(...),
-    h: int = Form(...)
+    correct_class: TumorClassLiteral = Form(...),
+    x: int = Form(..., ge=0),
+    y: int = Form(..., ge=0),
+    w: int = Form(..., ge=0),
+    h: int = Form(..., ge=0)
 ):
     # 1. Tạo thư mục chứa ca khó (hard_examples)
     hard_dir = "hard_examples"
     if not os.path.exists(hard_dir):
         os.makedirs(hard_dir, exist_ok=True)
         
-    # 2. Khử độc tên file chống Path Traversal
+    # 2. Khử độc tên file & kiểm tra đuôi/giới hạn dung lượng chống DoS/Path Traversal
     safe_feedback_name = os.path.basename(file.filename or "feedback_scan.jpg")
+    fb_ext = Path(safe_feedback_name).suffix.lower()
+    if fb_ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Định dạng tệp '{fb_ext}' không được hỗ trợ.")
     file_path = os.path.join(hard_dir, f"{uuid.uuid4().hex[:8]}_{safe_feedback_name}")
-    with open(file_path, "wb") as buffer:
-        buffer.write(await file.read())
+    try:
+        _save_upload_bounded(file, file_path, _MAX_FEEDBACK_UPLOAD_BYTES)
+    except ValueError:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        raise HTTPException(status_code=413, detail="Kích thước tệp phản hồi vượt quá 20MB")
         
-    # 3. Lưu thông tin phản hồi vào CSV để sau này train lại
+    # 3. Lưu thông tin phản hồi vào CSV (7 cột đồng nhất với fine_tune_active_learning.py, có lock chống race & chống CSV formula injection)
     csv_file = os.path.join(hard_dir, "feedback_log.csv")
-    file_exists = os.path.isfile(csv_file)
-    with open(csv_file, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["filename", "correct_class", "x", "y", "w", "h"])
-        writer.writerow([file.filename, correct_class, x, y, w, h])
+    with _CSV_LOCK:
+        file_exists = os.path.isfile(csv_file)
+        with open(csv_file, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(["filename", "correct_class", "x", "y", "w", "h", "timestamp"])
+            writer.writerow([
+                sanitize_csv_cell(os.path.basename(file_path)),
+                sanitize_csv_cell(correct_class),
+                x, y, w, h,
+                datetime.now().isoformat(),
+            ])
         
-    return {"message": "Đã ghi nhận phản hồi để AI học lại", "file": file.filename}
+    return {"message": "Đã ghi nhận phản hồi để AI học lại", "file": safe_feedback_name}
 
 
 @app.post("/approve")
-async def save_doctor_approval(
-    filename: str = Form(...),
-    predicted_class: str = Form(...),
-    confidence: float = Form(...)
+def save_doctor_approval(
+    filename: str = Form(..., min_length=1, max_length=255),
+    predicted_class: TumorClassLiteral = Form(...),
+    confidence: float = Form(..., ge=0.0, le=100.0)
 ):
     """Bác sĩ xác nhận kết quả AI là đúng (không cần sửa)."""
     hard_dir = "hard_examples"
-    if not os.path.exists(hard_dir):
-        os.makedirs(hard_dir)
+    os.makedirs(hard_dir, exist_ok=True)
 
+    safe_filename = os.path.basename(filename)
     csv_file = os.path.join(hard_dir, "approval_log.csv")
-    file_exists = os.path.isfile(csv_file)
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with open(csv_file, mode="a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["filename", "predicted_class", "confidence", "timestamp"])
-        writer.writerow([filename, predicted_class, round(confidence, 4), timestamp])
+    with _CSV_LOCK:
+        file_exists = os.path.isfile(csv_file)
+        with open(csv_file, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                writer.writerow(["filename", "predicted_class", "confidence", "timestamp"])
+            writer.writerow([
+                sanitize_csv_cell(safe_filename),
+                sanitize_csv_cell(predicted_class),
+                round(confidence, 4),
+                timestamp,
+            ])
 
-    return {"message": "Đã ghi nhận xác nhận đúng từ bác sĩ", "file": filename}
+    return {"message": "Đã ghi nhận xác nhận đúng từ bác sĩ", "file": safe_filename}
 
 
 @app.get("/training-stats")
@@ -1124,7 +1216,7 @@ retrain_state: Dict[str, Any] = {
 
 
 @app.post("/retrain/start")
-async def start_active_learning():
+def start_active_learning():
     """Kích hoạt tiến trình Active Learning ngầm thông qua subprocess (kế thừa mô hình đang active)."""
     global retrain_process, retrain_state
 
@@ -1164,7 +1256,6 @@ async def start_active_learning():
             pass
 
     log_file_path = os.path.join("hard_examples", "retrain_job.log")
-    log_file = open(log_file_path, "w", encoding="utf-8")
 
     # 4. Xác định python executable trong venv và mô hình gốc đang active (BUG-MLOPS-003)
     venv_py = os.path.join(os.path.dirname(__file__), ".venv", "Scripts", "python.exe")
@@ -1182,13 +1273,14 @@ async def start_active_learning():
     retrain_state["result"] = None
     retrain_state["error"] = None
 
-    # Khởi chạy subprocess độc lập, truyền --base_model là mô hình đang vận hành hiện tại
-    retrain_process = subprocess.Popen(
-        [py_exec, script_path, "--base_model", base_model_to_use, "--epochs", "10", "--batch_size", "4"],
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        cwd=os.path.dirname(__file__) or "."
-    )
+    # Khởi chạy subprocess độc lập và đóng handle log_file ở tiến trình cha ngay sau Popen
+    with open(log_file_path, "w", encoding="utf-8") as log_file:
+        retrain_process = subprocess.Popen(
+            [py_exec, script_path, "--base_model", base_model_to_use, "--epochs", "10", "--batch_size", "4"],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            cwd=os.path.dirname(__file__) or "."
+        )
 
     return {
         "success": True,
@@ -1297,13 +1389,34 @@ async def get_retrain_history():
 
 
 @app.post("/retrain/deploy")
-async def deploy_retrained_model():
-    """Hot-Reload: Nạp trực tiếp mô hình ứng viên mới vào RAM + lưu Model Registry bền vững (Zero Downtime)."""
+def deploy_retrained_model(payload: Optional[Dict[str, Any]] = Body(default=None)):
+    """Hot-Reload: Nạp trực tiếp mô hình ứng viên mới vào RAM + lưu Model Registry bền vững (Zero Downtime).
+    Chạy đồng bộ trong threadpool + khóa RLock và cưỡng chế Clinical Quality Gate ngay tại AI Service."""
     global model, retrain_state, custom_objects
 
+    body = payload if isinstance(payload, dict) else {}
+    force_deploy = bool(body.get("force_deploy") or body.get("forceDeploy"))
+
+    # Cưỡng chế Clinical Quality Gate ngay phía AI service (đọc đúng đường dẫn hard_examples/retrain_result.json)
+    gate_result = retrain_state.get("result")
+    if not gate_result:
+        for res_path in ("hard_examples/retrain_result.json", "models/retrain_result.json"):
+            if os.path.exists(res_path):
+                try:
+                    with open(res_path, "r", encoding="utf-8") as rf:
+                        gate_result = json.load(rf)
+                    break
+                except Exception:
+                    gate_result = None
+    if isinstance(gate_result, dict) and gate_result.get("gate_passed") is False and not force_deploy:
+        raise HTTPException(
+            status_code=400,
+            detail="Cổng kiểm định lâm sàng (Clinical Quality Gate) chưa đạt. Truyền force_deploy=true nếu cần ghi đè có chủ đích."
+        )
+
     target_path = None
-    if retrain_state.get("result") and retrain_state["result"].get("candidate_model_path"):
-        cand = retrain_state["result"]["candidate_model_path"]
+    if gate_result and gate_result.get("candidate_model_path"):
+        cand = gate_result["candidate_model_path"]
         if os.path.exists(cand):
             target_path = cand
 
@@ -1313,54 +1426,45 @@ async def deploy_retrained_model():
             target_path = cand_default
 
     if not target_path or not os.path.exists(target_path):
-        return {
-            "success": False,
-            "message": "Không tìm thấy tệp mô hình ứng viên để triển khai."
-        }
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp mô hình ứng viên để triển khai.")
 
-    previous_active = retrain_state.get("current_active_model", "models/resnet_risk_calibrated.keras")
+    with _MODEL_SWAP_LOCK:
+        previous_active = retrain_state.get("current_active_model", "models/resnet_risk_calibrated.keras")
+        try:
+            new_m = tf.keras.models.load_model(target_path, custom_objects=custom_objects, safe_mode=False, compile=False)
+            model = new_m
+            clear_grad_model_cache()
+            retrain_state["current_active_model"] = target_path
 
-    try:
-        new_m = tf.keras.models.load_model(target_path, custom_objects=custom_objects, safe_mode=False, compile=False)
-        model = new_m
-        retrain_state["current_active_model"] = target_path
+            registry = load_model_registry()
+            registry["previous_active_model"] = previous_active
+            registry["active_model"] = target_path
+            registry["last_deployed_at"] = datetime.now().isoformat()
+            for v in registry.get("versions", []):
+                if v.get("candidate_model_path") == target_path:
+                    v["status"] = "active"
+                    v["deployed_at"] = registry["last_deployed_at"]
+                elif v.get("status") == "active":
+                    v["status"] = "archived"
+            save_model_registry(registry)
 
-        registry = load_model_registry()
-        registry["previous_active_model"] = previous_active
-        registry["active_model"] = target_path
-        registry["last_deployed_at"] = datetime.now().isoformat()
-        for v in registry.get("versions", []):
-            if v.get("candidate_model_path") == target_path:
-                v["status"] = "active"
-                v["deployed_at"] = registry["last_deployed_at"]
-            elif v.get("status") == "active":
-                v["status"] = "archived"
-        save_model_registry(registry)
-
-        return {
-            "success": True,
-            "message": f"Hot-Reload thành công! Mô hình mới ({os.path.basename(target_path)}) đã được nạp vào RAM và lưu vào Model Registry.",
-            "previous_model": previous_active,
-            "active_model": target_path,
-            "result": retrain_state.get("result"),
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "message": f"Lỗi nạp mô hình mới: {str(e)}"
-        }
+            return {
+                "success": True,
+                "message": f"Hot-Reload thành công! Mô hình mới ({os.path.basename(target_path)}) đã được nạp vào RAM và lưu vào Model Registry.",
+                "previous_model": previous_active,
+                "active_model": target_path,
+                "result": gate_result,
+            }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Lỗi nạp mô hình mới: {str(e)}")
 
 
 @app.post("/retrain/rollback")
-async def rollback_model(request: Request):
+def rollback_model(payload: Optional[Dict[str, Any]] = Body(default=None)):
     """Hoàn tác (Rollback): Khôi phục về bản sao lưu checkpoint liền trước hoặc phiên bản bất kỳ trong lịch sử."""
     global model, retrain_state, custom_objects
 
-    body: Dict[str, Any] = {}
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
+    body: Dict[str, Any] = payload if isinstance(payload, dict) else {}
 
     registry = load_model_registry()
     requested_target = body.get("target_model_path") or body.get("version")
@@ -1389,40 +1493,36 @@ async def rollback_model(request: Request):
             rollback_target = retrain_state.get("baseline_model", "models/resnet_risk_calibrated.keras")
 
     if not os.path.exists(rollback_target):
-        return {
-            "success": False,
-            "message": f"Không tìm thấy tệp mô hình sao lưu tại: {rollback_target}"
-        }
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy tệp mô hình sao lưu tại: {rollback_target}")
 
-    previous_active = retrain_state.get("current_active_model")
-    try:
-        baseline_m = tf.keras.models.load_model(rollback_target, custom_objects=custom_objects, safe_mode=False, compile=False)
-        model = baseline_m
-        retrain_state["current_active_model"] = rollback_target
+    with _MODEL_SWAP_LOCK:
+        previous_active = retrain_state.get("current_active_model")
+        try:
+            baseline_m = tf.keras.models.load_model(rollback_target, custom_objects=custom_objects, safe_mode=False, compile=False)
+            model = baseline_m
+            clear_grad_model_cache()
+            retrain_state["current_active_model"] = rollback_target
 
-        registry["previous_active_model"] = previous_active
-        registry["active_model"] = rollback_target
-        registry["last_rolled_back_at"] = datetime.now().isoformat()
-        save_model_registry(registry)
+            registry["previous_active_model"] = previous_active
+            registry["active_model"] = rollback_target
+            registry["last_rolled_back_at"] = datetime.now().isoformat()
+            save_model_registry(registry)
 
-        return {
-            "success": True,
-            "message": f"Hoàn tác (Rollback) thành công! Đã nạp lại mô hình ({os.path.basename(rollback_target)}) vào RAM.",
-            "rolled_back_from": previous_active,
-            "active_model": rollback_target
-        }
-    except Exception as e:
-        return {
-            "success": False,
-            "message": f"Lỗi hoàn tác mô hình: {str(e)}"
-        }
+            return {
+                "success": True,
+                "message": f"Hoàn tác (Rollback) thành công! Đã nạp lại mô hình ({os.path.basename(rollback_target)}) vào RAM.",
+                "rolled_back_from": previous_active,
+                "active_model": rollback_target
+            }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Lỗi hoàn tác mô hình: {str(e)}")
 
 
 # =====================================================================
 # AGENT 1: Bác sĩ AI (Luồng Chẩn đoán Chuyên sâu)
 # =====================================================================
 @app.post("/generate_clinical_report")
-async def generate_clinical_report(request: ReportRequest):
+def generate_clinical_report(request: ReportRequest):
     try:
         system_prompt = """<system_role>Bạn là Bác sĩ Chẩn đoán Hình ảnh. KHÔNG dùng từ ngữ đời thường. KHÔNG an ủi bệnh nhân.</system_role>
 <safety_guardrails>
@@ -1456,7 +1556,7 @@ async def generate_clinical_report(request: ReportRequest):
 # AGENT 2: Phiên dịch viên AI (Luồng Giao tiếp Bệnh nhân)
 # =====================================================================
 @app.post("/translate_for_patient")
-async def translate_for_patient(request: TranslationRequest):
+def translate_for_patient(request: TranslationRequest):
     try:
         system_prompt = """<system_role>Bạn là Phiên dịch viên Y tế. Nhiệm vụ DUY NHẤT: chuyển đổi báo cáo y khoa thành ngôn ngữ đời thường.</system_role>
 <translation_rules>
@@ -1477,7 +1577,7 @@ async def translate_for_patient(request: TranslationRequest):
 # AGENT 3: Chatbox Hỏi Đáp Lâm Sàng (RAG Integration)
 # =====================================================================
 @app.post("/chat")
-async def clinical_chat(request: ChatRequest):
+def clinical_chat(request: ChatRequest):
     if check_keyword_trap(request.message):
         return {"error": "CẢNH BÁO (Red Alert): Truy vấn vi phạm tiêu chuẩn y khoa. Giao dịch đã bị chặn và ghi log cảnh báo."}
 
@@ -1518,7 +1618,7 @@ KIẾN THỨC NỀN (dùng để hiểu, KHÔNG đọc ra hay trích dẫn):
 # AGENT 4: Tóm tắt Hội chẩn (Meeting Summarizer)
 # =====================================================================
 @app.post("/summarize_meeting")
-async def summarize_meeting(request: MeetingRequest):
+def summarize_meeting(request: MeetingRequest):
     try:
         system_prompt = """Bạn là Thư ký Y khoa. Hãy tóm tắt nội dung hội chẩn ca bệnh một cách khách quan bằng tiếng Việt thành 3 phần rõ ràng:
 1. Ý kiến thống nhất.
@@ -1536,7 +1636,7 @@ async def summarize_meeting(request: MeetingRequest):
 # Sử dụng chung mô hình và kết nối đồng bộ với AI Nhận diện Khối u Não
 # =====================================================================
 @app.post("/check_medication_ai")
-async def check_medication_ai(request: MedicationSafetyRequest):
+def check_medication_ai(request: MedicationSafetyRequest):
     try:
         system_prompt = """<system_role>
 Bạn là Chuyên gia Dược lâm sàng Chuyên khoa Thần kinh & Ung thư Não (Senior Neuro-Oncology Clinical Pharmacist) thuộc Hội đồng Đa chuyên khoa (Tumor Board) Bệnh viện Thần kinh NeuroScan.

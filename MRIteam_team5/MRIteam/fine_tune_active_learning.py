@@ -6,6 +6,7 @@ Human-in-the-Loop Fine-Tuning with Attention Guidance, Model Versioning & Valida
 
 import os
 import sys
+import random
 import argparse
 import csv
 import json
@@ -21,6 +22,7 @@ if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
 import tensorflow as tf
+from tensorflow.keras.applications import resnet_v2 as keras_resnet_v2
 import builtins
 setattr(builtins, "tf", tf)
 
@@ -29,8 +31,47 @@ try:
 except AttributeError:
     pass
 
+from preprocess import crop_brain_contour
+
 CATEGORIES = ['glioma', 'meningioma', 'notumor', 'pituitary']
 IMG_SIZE = 224
+
+# Ma trận phạt rủi ro lâm sàng đồng nhất với train_resnet_risk_loss.py (ưu tiên nhạy cao với Glioma ác tính)
+RISK_MATRIX = tf.constant([
+    [1.0, 2.0, 6.0, 2.5],  # True: glioma (bỏ sót thành notumor phạt x6)
+    [1.5, 1.0, 4.0, 1.5],  # True: meningioma
+    [1.5, 1.2, 1.0, 1.2],  # True: notumor
+    [1.5, 1.5, 4.0, 1.0],  # True: pituitary
+], dtype=tf.float32)
+
+
+def set_seed(seed: int = 42):
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.keras.utils.set_random_seed(seed)
+
+
+def risk_calibrated_loss(y_true, y_pred):
+    y_pred = tf.clip_by_value(y_pred, 1e-7, 1.0 - 1e-7)
+    base_ce = -tf.reduce_sum(y_true * tf.math.log(y_pred), axis=-1)
+    true_idx = tf.argmax(y_true, axis=-1)
+    pred_idx = tf.argmax(y_pred, axis=-1)
+    penalties = tf.gather_nd(RISK_MATRIX, tf.stack([true_idx, pred_idx], axis=-1))
+    return tf.reduce_mean(base_ce * penalties)
+
+
+def preprocess_for_resnet_v2(img_bgr: np.ndarray) -> np.ndarray:
+    """Đồng bộ tuyệt đối với preprocess.py:medical_preprocessing_v2 (Otsu crop + Resize 224 + Gray + CLAHE 2.2 + Blur 3x3 + Gray2RGB + ResNetV2 [-1, 1])."""
+    cropped = crop_brain_contour(img_bgr)
+    if cropped is None or cropped.size == 0:
+        cropped = img_bgr
+    resized = cv2.resize(cropped, (IMG_SIZE, IMG_SIZE))
+    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+    enhanced_img = clahe.apply(gray)
+    blurred = cv2.GaussianBlur(enhanced_img, (3, 3), 0)
+    rgb = cv2.cvtColor(blurred, cv2.COLOR_GRAY2RGB).astype("float32")
+    return keras_resnet_v2.preprocess_input(rgb)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Active Learning Fine-Tuning for NeuroScan AI")
@@ -107,8 +148,8 @@ def load_data_with_attention_guidance(csv_path, hard_dir):
                 cv2.rectangle(mask, (clamped_x, clamped_y), (clamped_x + clamped_w, clamped_y + clamped_h), 255, -1)
                 processed_img = cv2.bitwise_and(img, img, mask=mask)
 
-            resized = cv2.resize(processed_img, (IMG_SIZE, IMG_SIZE))
-            normalized = resized.astype("float32") / 255.0
+            # Tiền xử lý đồng bộ tuyệt đối với production inference (CLAHE + RGB + ResNetV2 [-1, 1])
+            normalized = preprocess_for_resnet_v2(processed_img)
 
             if class_name in CATEGORIES:
                 label_idx = CATEGORIES.index(class_name)
@@ -196,14 +237,18 @@ def run_benchmark_eval(model, test_path, sample_per_class=25, return_dict=False)
         if not os.path.isdir(cat_dir):
             continue
         files = sorted([f for f in os.listdir(cat_dir) if f.lower().endswith(('.jpg', '.png', '.jpeg'))])
-        selected_files = files[:sample_per_class]
+        if len(files) > sample_per_class:
+            # Lấy mẫu phân tầng đều (strided deterministic sampling) thay vì chỉ cắt 25 ảnh đầu theo chữ cái
+            stride = np.linspace(0, len(files) - 1, sample_per_class, dtype=int)
+            selected_files = [files[i] for i in stride]
+        else:
+            selected_files = files
 
         for fname in selected_files:
             fpath = os.path.join(cat_dir, fname)
             img = cv2.imread(fpath)
             if img is not None:
-                resized = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
-                norm = resized.astype("float32") / 255.0
+                norm = preprocess_for_resnet_v2(img)
                 test_images.append(norm)
                 test_labels.append(idx)
 
@@ -255,6 +300,7 @@ def run_benchmark_eval(model, test_path, sample_per_class=25, return_dict=False)
 
 
 def main():
+    set_seed(42)
     args = parse_args()
     print("=" * 65)
     print("  NEUROSCAN AI — ACTIVE LEARNING RETRAINING PIPELINE")
@@ -302,14 +348,18 @@ def main():
     print(f"   -> [Backup] Đã sao lưu mô hình cũ tại: {checkpoint_path} (SHA256: {base_file_meta['sha256'][:12]}..., {base_file_meta['size_mb']} MB)")
 
     try:
-        custom_objects = {'tf': tf}
+        custom_objects = {'tf': tf, 'risk_calibrated_loss': risk_calibrated_loss}
         model = tf.keras.models.load_model(args.base_model, custom_objects=custom_objects, safe_mode=False, compile=False)
+        # Đóng băng toàn bộ BatchNormalization để tránh hỏng running mean/variance khi fine-tune batch nhỏ (batch_size=4)
+        for layer in model.layers:
+            if isinstance(layer, tf.keras.layers.BatchNormalization):
+                layer.trainable = False
         model.compile(
             optimizer=tf.keras.optimizers.Adam(learning_rate=args.lr),
-            loss='categorical_crossentropy',
+            loss=risk_calibrated_loss,
             metrics=['accuracy']
         )
-        print("   -> Nạp mô hình thành công!")
+        print("   -> Nạp mô hình thành công (đã đóng băng BatchNormalization & bảo toàn risk_calibrated_loss)!")
     except Exception as e:
         err_msg = f"Lỗi nạp mô hình: {str(e)}"
         print(f"❌ [Active Learning] {err_msg}")

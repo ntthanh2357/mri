@@ -155,7 +155,7 @@ class StudyTriageTests(unittest.TestCase):
             gemini_spy.models = mock.MagicMock()
             gemini_spy.models.generate_content.side_effect = RuntimeError("mock-gemini-invoked")
 
-            with mock.patch.object(localization, "_compute_heatmap", return_value=fake_heatmap):
+            with mock.patch.object(localization, "_compute_heatmap", return_value=fake_heatmap), mock.patch.object(localization, "yolo_tumor_model", None):
                 # 1. Sagittal hint MUST block Gemini Privacy Guard even when uuid filename has no plane hint
                 localization.generate_gradcam_localization(
                     model=object(),
@@ -376,6 +376,123 @@ class StudyTriageAiRegressionTests(unittest.TestCase):
                 gemini_conflict_limit=5,
             )
         self.assertEqual(len(sag_calls), 0)
+
+
+class Phase5HardeningTests(unittest.TestCase):
+    def test_active_learning_preprocess_matches_production_v2(self):
+        import preprocess
+        import fine_tune_active_learning
+        from tensorflow.keras.applications import resnet_v2 as keras_resnet_v2
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = os.path.join(tmpdir, "phantom_mri.png")
+            _make_mri_phantom_image(img_path, size=320)
+
+            prod_float = preprocess.medical_preprocessing_v2(img_path)
+            self.assertIsNotNone(prod_float)
+            expected = keras_resnet_v2.preprocess_input(prod_float.copy())
+
+            img_bgr = cv2.imread(img_path)
+            actual = fine_tune_active_learning.preprocess_for_resnet_v2(img_bgr)
+
+            self.assertEqual(actual.shape, (224, 224, 3))
+            self.assertEqual(actual.dtype, np.float32)
+            self.assertTrue(
+                np.allclose(actual, expected, atol=1e-5),
+                msg=f"Max diff between Active Learning & production v2: {float(np.max(np.abs(actual - expected)))}",
+            )
+
+    def test_csv_formula_sanitization_neutralizes_dangerous_prefixes(self):
+        import api_schemas
+
+        for payload in ["=CMD|' /C calc'!A0", "+2+3", "-10+SUM(A1)", "@SUM(1+1)", "\t=1", "\r=1"]:
+            sanitized = api_schemas.sanitize_csv_cell(payload)
+            if payload[0] in ("\t", "\r"):
+                # stripped leading whitespace may expose '=' which is then escaped with "'"
+                self.assertFalse(sanitized.startswith(("=", "+", "-", "@", "\t", "\r")))
+            else:
+                self.assertTrue(sanitized.startswith("'"), msg=f"Failed to neutralize {payload!r} -> {sanitized!r}")
+
+        self.assertEqual(api_schemas.sanitize_csv_cell("scan_001.jpg"), "scan_001.jpg")
+        self.assertEqual(api_schemas.sanitize_csv_cell("line1\nline2\r\n"), "line1 line2")
+
+    def test_pydantic_and_tumor_class_literal_guards(self):
+        import api_schemas
+        from pydantic import TypeAdapter, ValidationError
+
+        # Valid payloads
+        req = api_schemas.ChatRequest(doctor_id="doc_01", message="Xin chào bác sĩ")
+        self.assertEqual(req.doctor_id, "doc_01")
+
+        # Oversized payloads must fail validation
+        with self.assertRaises(ValidationError):
+            api_schemas.ChatRequest(doctor_id="doc_01", message="x" * 10001)
+        with self.assertRaises(ValidationError):
+            api_schemas.TranslationRequest(clinical_report="y" * 20001)
+        with self.assertRaises(ValidationError):
+            api_schemas.MeetingRequest(chat_logs="z" * 60001)
+        with self.assertRaises(ValidationError):
+            api_schemas.MedicationSafetyRequest(patient_info={}, medications=["drug"] * 101)
+
+        # TumorClassLiteral accepts only the 4 canonical classes
+        adapter = TypeAdapter(api_schemas.TumorClassLiteral)
+        for cls in ("glioma", "meningioma", "notumor", "pituitary"):
+            self.assertEqual(adapter.validate_python(cls), cls)
+        with self.assertRaises(ValidationError):
+            adapter.validate_python("=IMPORTXML(evil)")
+
+    def test_cors_origins_parser_defaults_safely(self):
+        import api_schemas
+
+        defaults = api_schemas.parse_allowed_origins(None)
+        self.assertNotIn("*", defaults)
+        self.assertIn("http://localhost:8081", defaults)
+
+        custom = api_schemas.parse_allowed_origins("https://his.hospital.vn/, https://pacs.hospital.vn ")
+        self.assertEqual(custom, ["https://his.hospital.vn", "https://pacs.hospital.vn"])
+
+    def test_localization_gemini_passes_25s_http_timeout(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = os.path.join(tmpdir, "Ax_T2_FLAIR_01.jpg")
+            _make_mri_phantom_image(img_path)
+
+            captured_kwargs = {}
+
+            def fake_generate_content(**kwargs):
+                captured_kwargs.update(kwargs)
+                resp = mock.MagicMock()
+                resp.text = '{"box_2d": [200, 200, 500, 500], "note": "Thùy trán"}'
+                return resp
+
+            gemini_spy = mock.MagicMock()
+            gemini_spy.models.generate_content.side_effect = fake_generate_content
+
+            res = localization._gemini_locate_tumor(
+                file_path=img_path,
+                predicted_class="glioma",
+                confidence=95.0,
+                opencv_box=None,
+                gemini_client=gemini_spy,
+                gemini_model="gemini-3.1-flash-lite",
+                plane="axial",
+            )
+            self.assertIsNotNone(res)
+            cfg = captured_kwargs.get("config")
+            self.assertIsNotNone(cfg)
+            self.assertIsNotNone(cfg.http_options)
+            self.assertEqual(cfg.http_options.timeout, 25000)
+
+    def test_main_source_has_model_snapshot_timeout_and_no_dup_threading(self):
+        main_path = os.path.join(PROJECT_DIR, "main.py")
+        with open(main_path, "r", encoding="utf-8") as f:
+            src = f.read()
+
+        self.assertEqual(src.count("import threading"), 1, "Duplicate 'import threading' found in main.py")
+        self.assertGreaterEqual(src.count("http_options=types.HttpOptions(timeout=25000)"), 2)
+        self.assertIn("active_model = model", src)
+        self.assertIn("sanitize_csv_cell(", src)
+        self.assertIn("TumorClassLiteral = Form", src)
+        self.assertNotIn('allow_origins=["*"]', src)
 
 
 if __name__ == "__main__":
