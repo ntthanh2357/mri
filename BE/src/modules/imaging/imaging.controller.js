@@ -28,6 +28,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createNotificationInternal } from "../../controllers/notification.controller.js";
+import { syncWorkflowTasks } from "../../controllers/task.controller.js";
 import { recordAuditLog, AUDIT_ACTIONS } from "../../services/auditLog.service.js";
 import { evaluateImagingSignPermission, validateSignReason } from "../../services/imagingSignPolicy.service.js";
 import storageService from "../../services/storage/storageService.js";
@@ -555,11 +556,19 @@ export const uploadImagingImage = async (req, res) => {
 // Các trạng thái được chuyển sang "chờ bác sĩ đọc" theo ALLOWED_TRANSITIONS của lượt khám
 export const AI_DOCTOR_READ_FROM_STATUSES = ["chờ chụp sau phẫu thuật", "đang chụp", "chờ kết quả AI", "lỗi AI"];
 
-const moveVisitToDoctorRead = (visitId, hospitalId) =>
-  Visit.updateOne(
+const moveVisitToDoctorRead = async (visitId, hospitalId) => {
+  const res = await Visit.updateOne(
     { _id: visitId, hospitalId, status: { $in: AI_DOCTOR_READ_FROM_STATUSES } },
     { $set: { status: "chờ bác sĩ đọc" } }
   );
+  await syncWorkflowTasks({
+    visitId,
+    hospitalId,
+    completeSteps: [4, 5],
+    activeStep: 6,
+  });
+  return res;
+};
 
 export const executeAiPredictionInternal = async (imageUrl, user, visitId, options = {}) => {
   const { seriesName = null, skipVisitTransition = false } = options || {};
@@ -1431,6 +1440,14 @@ export const createKtvImagingResult = async (req, res) => {
       const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
       await syncMriSlotWithVisit(visit, prevVisitStatus);
     }
+    await syncWorkflowTasks({
+      visitId: visit._id,
+      hospitalId: visit.hospitalId,
+      completeSteps: builtTriageAiReport ? [1, 2, 3, 4, 5] : [1, 2, 3, 4],
+      skipSteps: !builtTriageAiReport && !shouldQueueBgAi ? [5] : [],
+      activeStep: shouldQueueBgAi ? 5 : 6,
+      actorId: req.user?.id,
+    });
 
     // ── Gửi thông báo tới Bác sĩ chỉ định ─────────────────────────────────────
     try {
@@ -1830,6 +1847,13 @@ export const updateImagingResult = async (req, res) => {
             const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
             await syncMriSlotWithVisit(visit, prevVisitStatus);
           }
+          await syncWorkflowTasks({
+            visitId: visit._id,
+            hospitalId: visit.hospitalId,
+            completeSteps: [6, 7],
+            activeStep: 8,
+            actorId: req.user?.id,
+          });
           if (visit.patientId) {
             await createNotificationInternal({
               hospitalId: result.hospitalId,

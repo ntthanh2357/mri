@@ -6,6 +6,7 @@ import { Visit } from "../../models/visit.model.js";
 import { AiJob } from "./models/aiJob.model.js";
 import { successResponse, errorResponse } from "../../utils/response.util.js";
 import { createNotificationInternal } from "../../controllers/notification.controller.js";
+import { syncWorkflowTasks } from "../../controllers/task.controller.js";
 import { enqueueAiPipelineJob } from "./aiPipeline.controller.js";
 import { computeEffectiveSliceOverlay } from "./multiSliceAi.util.js";
 import { resolvePatientAccessScope, canPatientAccessImaging } from "../../utils/patientScope.util.js";
@@ -352,6 +353,13 @@ export const createDicomStudy = async (req, res) => {
         const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
         await syncMriSlotWithVisit(visit, prevVisitStatus);
       }
+      await syncWorkflowTasks({
+        visitId: visit._id,
+        hospitalId,
+        completeSteps: [1, 2, 3, 4],
+        activeStep: 5,
+        actorId: req.user?.id,
+      });
     } else {
       const prevVisitStatus = visit.status;
       visit.status = 'chờ bác sĩ đọc';
@@ -360,6 +368,14 @@ export const createDicomStudy = async (req, res) => {
         const { syncMriSlotWithVisit } = await import("../../services/visit.service.js");
         await syncMriSlotWithVisit(visit, prevVisitStatus);
       }
+      await syncWorkflowTasks({
+        visitId: visit._id,
+        hospitalId,
+        completeSteps: [1, 2, 3, 4],
+        skipSteps: [5],
+        activeStep: 6,
+        actorId: req.user?.id,
+      });
     }
 
     // Gửi thông báo cho bác sĩ chỉ định

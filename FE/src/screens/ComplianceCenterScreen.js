@@ -103,10 +103,18 @@ const ComplianceCenterScreen = ({ navigation }) => {
                     <Text style={w.meta}>{capacity.alertMessage}</Text>
                   </WorkCard>
                 ) : null}
-                {/* Sao lưu/dọn tệp lên Google Drive chưa được tích hợp (máy chủ trả 501). Trước đây nút bấm báo
-                    thông báo sao lưu thành công dù không có gì được ghi, nên bỏ nút và nói rõ tình trạng. */}
+                {/* Hybrid Storage (Local AES-256-GCM ↔ Google Drive) được quản lý tập trung ở Vận hành IT */}
                 <WorkCard>
-                  <Text style={w.meta}>Sao lưu dữ liệu của bệnh viện được thực hiện tự động (bản mã hóa) và theo yêu cầu bởi Phòng CNTT (Quản trị Hệ thống). Đồng bộ và dọn tệp trên Google Drive chưa được kích hoạt.</Text>
+                  <Text style={w.title}>Lưu trữ lai (Local AES-256-GCM ↔ Google Drive)</Text>
+                  <Text style={w.meta}>
+                    Sao lưu mã hóa toàn cơ sở dữ liệu và đối chiếu/tự phục hồi tệp y tế giữa ổ đĩa cục bộ và Google Drive được tự động chạy định kỳ và quản lý trực tiếp trong phân hệ Vận hành Hệ thống (Phòng CNTT).
+                  </Text>
+                  <View style={w.actions}>
+                    <WorkButton
+                      label="Mở Vận hành IT & Đối chiếu lưu trữ"
+                      onPress={() => navigation.navigate('AdminBackoffice', { tab: 'system-ops' })}
+                    />
+                  </View>
                 </WorkCard>
               </>
             ) : null}

@@ -32,8 +32,8 @@ jobs:
         run: node --check scripts/backupDatabase.js scripts/syncSingleHospitalIndexes.js scripts/restoreDatabaseBackup.js scripts/verifyStorage.js
       - name: Run OWASP security & Single-Hospital seam tests
         run: npm run test:security
-      - name: Run VN legal consent, DSAR & storage reconciliation tests
-        run: node --test src/services/__tests__/consentEnforcement.service.test.js src/services/__tests__/dsarRequest.model.test.js src/services/__tests__/storageReconcile.service.test.js
+      - name: Run VN legal consent, DSAR, storage reconciliation & workflow continuity tests
+        run: node --test src/services/__tests__/consentEnforcement.service.test.js src/services/__tests__/dsarRequest.model.test.js src/services/__tests__/storageReconcile.service.test.js src/services/__tests__/workflowContinuity.test.js
       - name: Run seed safety tests
         run: npm run test:seed-safety
 

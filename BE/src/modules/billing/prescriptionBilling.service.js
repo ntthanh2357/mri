@@ -1,4 +1,5 @@
 import { Visit } from "../../models/visit.model.js";
+import { Hospital } from "../../models/hospital.model.js";
 import { Drug } from "../pharmacy/models/drug.model.js";
 import { Prescription } from "../pharmacy/models/prescription.model.js";
 import { planFEFO } from "../pharmacy/services/batchStock.service.js";
@@ -6,6 +7,7 @@ import { User } from "../auth/models/user.model.js";
 import { Invoice } from "./models/invoice.model.js";
 import { executeWithTransaction } from "../../utils/transaction.util.js";
 import { createNotificationInternal } from "../../controllers/notification.controller.js";
+import { syncWorkflowTasks } from "../../controllers/task.controller.js";
 import { publishQueueEvent } from "../../services/queueEvents.service.js";
 // Hàm trừ kho theo lô FEFO dùng chung của mọi luồng thanh toán (import vòng: chỉ gọi lúc chạy, không dùng khi nạp module)
 import { deductStockForInvoice } from "./invoice.controller.js";
@@ -133,6 +135,15 @@ export const syncVisitAfterPayment = async (visit, invoiceId, sessOpts = {}) => 
     }
   }
   await visit.save(sessOpts);
+  if (visit.status === "đã đóng") {
+    await syncWorkflowTasks({
+      visitId: visit._id,
+      hospitalId: visit.hospitalId,
+      completeSteps: [8],
+      skipSteps: [1, 2, 3, 4, 5, 6, 7],
+      session: sessOpts.session || null,
+    });
+  }
   return visit.status === "đã đóng";
 };
 
@@ -274,4 +285,125 @@ export const finalizeReceivedPayment = async (invoice, { userId = null, reason =
     }
     return "flagged";
   }
+};
+
+/**
+ * Đồng bộ ngay tiền thuốc vào hóa đơn chờ thanh toán ngay khi Bác sĩ lưu đơn thuốc (addPatientPrescription),
+ * giúp bệnh nhân / quầy Thu ngân / Khoa Dược thấy ngay hóa đơn hợp lệ mà không phải đợi bác sĩ bấm "Hoàn tất khám".
+ * - Nếu lượt khám đã có hóa đơn "chờ thanh toán" → cộng thêm dòng thuốc (hủy link PayOS cũ an toàn + tính lại BHYT).
+ * - Nếu lượt khám đã thanh toán trước đó (tạm ứng khám/MRI) → sinh hóa đơn bổ sung riêng tiền thuốc.
+ * - Nếu lượt khám chưa từng có hóa đơn → lập hóa đơn chờ thanh toán gồm khám (+ MRI/AI nếu có) + thuốc và gắn vào visit.invoiceId.
+ */
+export const ensurePrescriptionPendingInvoice = async (prescription) => {
+  if (!prescription?.visitId || !prescription?.hospitalId || !Array.isArray(prescription.drugs) || prescription.drugs.length === 0) {
+    return null;
+  }
+  const visit = await Visit.findById(prescription.visitId);
+  if (!visit) return null;
+
+  const buildDrugItems = async () => {
+    const dbDrugs = await loadDrugs({ hospitalId: prescription.hospitalId }, prescription);
+    return prescription.drugs.map((pDrug) => {
+      const rx = new RegExp(`^${escapeRx(pDrug.name)}$`, "i");
+      const dbDrug = dbDrugs.find((d) => rx.test(d.name));
+      const qty = Number(pDrug.quantity) || 1;
+      const unitPrice = (dbDrug && dbDrug.price) || pDrug.price || pDrug.unitPrice || 0;
+      return {
+        description: `Thuốc: ${pDrug.name} (SL: ${qty} ${pDrug.unit || "Viên"})`,
+        amount: unitPrice * qty,
+        type: "drug",
+        drugId: dbDrug ? dbDrug._id : null,
+        drugName: pDrug.name,
+        quantity: qty,
+        unitPrice,
+        unit: pDrug.unit || dbDrug?.stock?.unit || "Viên",
+        dosage: pDrug.dosage || null,
+      };
+    });
+  };
+
+  let existingPending = await Invoice.findOne({
+    visitId: visit._id,
+    hospitalId: prescription.hospitalId,
+    status: "chờ thanh toán",
+  }).sort({ createdAt: -1 });
+
+  let needSupplementaryDrugInvoice = false;
+  if (existingPending) {
+    const { changed } = await syncPrescriptionDrugs(existingPending);
+    if (changed) {
+      const { releasePayOSLink, markInvoicePaidByPayOS, MONEY_IN_FLIGHT } = await import("./payosLink.util.js");
+      const { reconcileBhytAfterTotalChange } = await import("./bhytApply.service.js");
+      const released = await releasePayOSLink(existingPending, "Bổ sung đơn thuốc mới");
+      if (released.status === "PAID" || MONEY_IN_FLIGHT.includes(released.status) || released.status === "UNKNOWN") {
+        if (released.status === "PAID") {
+          await markInvoicePaidByPayOS(existingPending, "PrescriptionSync", existingPending.orderCode, released.amountPaid);
+        }
+        needSupplementaryDrugInvoice = true;
+      } else {
+        await existingPending.save();
+        await reconcileBhytAfterTotalChange(existingPending);
+      }
+    }
+    if (!needSupplementaryDrugInvoice) {
+      if (!prescription.invoiceId || String(prescription.invoiceId) !== String(existingPending._id)) {
+        prescription.invoiceId = existingPending._id;
+        await prescription.save();
+      }
+      if (!visit.invoiceId) {
+        visit.invoiceId = existingPending._id;
+        await visit.save();
+      }
+      publishQueueEvent(prescription.hospitalId, { type: "visit.updated" });
+      return existingPending;
+    }
+  }
+
+  const drugItems = await buildDrugItems();
+  if (drugItems.length === 0) return null;
+
+  const hasPriorActiveInvoice =
+    needSupplementaryDrugInvoice ||
+    Boolean(
+      await Invoice.exists({
+        visitId: visit._id,
+        hospitalId: prescription.hospitalId,
+        status: { $nin: ["hủy", "hoàn trả"] },
+      })
+    );
+
+  let items = drugItems;
+  if (!hasPriorActiveInvoice) {
+    const hospital = await Hospital.findById(prescription.hospitalId).select("pricing").lean();
+    const examFee = hospital?.pricing?.examFee ?? 150000;
+    const mriFee = hospital?.pricing?.mriFee ?? 1500000;
+    const aiFee = hospital?.pricing?.aiFee ?? 200000;
+    items = [{ description: "Khám bệnh", amount: examFee, type: "exam" }];
+    if (visit.mriOrder && visit.mriOrder.orderedAt && !visit.mriCancelReason) {
+      items.push({ description: `Chụp MRI vùng ${visit.mriOrder.region || "Không xác định"}`, amount: mriFee, type: "mri" });
+      if (visit.mriOrder.requestAiAnalysis) {
+        items.push({ description: "Phân tích AI hỗ trợ sàng lọc", amount: aiFee, type: "ai" });
+      }
+    }
+    items.push(...drugItems);
+  }
+
+  const totalAmount = items.reduce((sum, it) => sum + (Number(it.amount) || 0), 0);
+  const newInvoice = await new Invoice({
+    hospitalId: prescription.hospitalId,
+    patientId: visit.patientId,
+    visitId: visit._id,
+    items,
+    totalAmount,
+    status: "chờ thanh toán",
+  }).save();
+
+  if (!visit.invoiceId) {
+    visit.invoiceId = newInvoice._id;
+    await visit.save();
+  }
+  prescription.invoiceId = newInvoice._id;
+  await prescription.save();
+  publishQueueEvent(prescription.hospitalId, { type: "visit.updated" });
+  return newInvoice;
 };

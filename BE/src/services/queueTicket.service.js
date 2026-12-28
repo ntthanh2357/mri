@@ -257,3 +257,25 @@ export const markArrived = (hospitalId, id, now = new Date()) =>
 
 export const markServed = (hospitalId, id, now = new Date()) =>
   transition(hospitalId, id, ["called", "arrived"], { status: "served", servedAt: now }, "Chỉ tiếp nhận được số đang gọi hoặc đã có mặt.", "ticket.served");
+
+/**
+ * Tự động đánh dấu số thứ tự online hôm nay của bệnh nhân là đã phục vụ (`served`)
+ * khi Lễ tân tạo lượt khám (Visit), đồng bộ con trỏ hàng đợi và phát sự kiện SSE.
+ * Trả về ticket đã đóng hoặc `null` nếu bệnh nhân đến khám trực tiếp không lấy số online.
+ */
+export const autoServePatientTicket = async (patientId, hospitalId, now = new Date()) => {
+  if (!patientId || !hospitalId) return null;
+  const dateKey = todayKey(now);
+  const ticket = await QueueTicket.findOneAndUpdate(
+    { patientId, hospitalId, dateKey, status: { $in: ["waiting", "called", "arrived"] } },
+    { $set: { status: "served", servedAt: now } },
+    { sort: { createdAt: -1 }, new: true }
+  );
+  if (!ticket) return null;
+  await QueueCounter.updateOne(
+    { hospitalId, dateKey },
+    { $max: { cursor: ticket.number } }
+  ).catch(() => {});
+  publishQueueEvent(hospitalId, { type: "ticket.served", number: ticket.number, dateKey });
+  return ticket;
+};

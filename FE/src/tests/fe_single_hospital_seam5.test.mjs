@@ -114,6 +114,8 @@ test('AdminUsersView (web + native) removes multi-hospital name input and hides 
 test('ComplianceCenterScreen no longer fetches removed SaaS subscription-dashboard', () => {
   const src = read('screens/ComplianceCenterScreen.js');
   assert.ok(!src.includes('/admin/subscription-dashboard'), 'ComplianceCenterScreen must not call removed subscription-dashboard');
+  assert.ok(!src.includes('Google Drive chưa được kích hoạt'), 'ComplianceCenterScreen must not show stale disabled-Drive message');
+  assert.ok(src.includes("navigation.navigate('AdminBackoffice', { tab: 'system-ops' })"), 'ComplianceCenterScreen must link system_admin to SystemOpsView');
   assert.ok(src.includes('/api/v1/drive-storage/capacity-check'), 'ComplianceCenterScreen must retain storage capacity check');
   assert.ok(src.includes('/admin/compliance/audit-integrity'), 'ComplianceCenterScreen must retain audit integrity check');
 });

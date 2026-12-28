@@ -11,6 +11,7 @@ import { buildAiReport, applyAiResultToImaging, markAiAnalysisFailed } from "./a
 import { applyMultiSliceAiResultToImaging } from "./multiSliceAi.util.js";
 import { analyzeMultipleSlicesInternal } from "./multiSliceRunner.service.js";
 import { checkPatientConsentForPurpose } from "../emr/consentEnforcement.service.js";
+import { syncWorkflowTasks } from "../../controllers/task.controller.js";
 
 const isObjectId = (v) => /^[a-f\d]{24}$/i.test(String(v || ""));
 
@@ -280,6 +281,13 @@ async function runAiJob(jobId) {
           { _id: job.visitId, hospitalId: job.hospitalId, status: { $in: AI_DOCTOR_READ_FROM_STATUSES } },
           { $set: { status: "chờ bác sĩ đọc" } }
         );
+        await syncWorkflowTasks({
+          visitId: job.visitId,
+          hospitalId: job.hospitalId,
+          completeSteps: [4],
+          skipSteps: [5],
+          activeStep: 6,
+        });
       }
       return;
     }
@@ -347,6 +355,12 @@ async function runAiJob(jobId) {
         { _id: job.visitId, hospitalId: job.hospitalId, status: { $in: AI_DOCTOR_READ_FROM_STATUSES } },
         { $set: { status: 'chờ bác sĩ đọc' } }
       );
+      await syncWorkflowTasks({
+        visitId: job.visitId,
+        hospitalId: job.hospitalId,
+        completeSteps: [4, 5],
+        activeStep: 6,
+      });
     }
   } catch (err) {
     if (!job) return;
@@ -386,6 +400,15 @@ async function runAiJob(jobId) {
       }, delay).unref?.();
     } else {
       console.error(`[AiJob ${jobId}] Đã hết ${job.maxRetries} lần retry. Job thất bại.`);
+      if (job.visitId) {
+        await syncWorkflowTasks({
+          visitId: job.visitId,
+          hospitalId: job.hospitalId,
+          completeSteps: [4],
+          skipSteps: [5],
+          activeStep: 6,
+        });
+      }
     }
   }
 }

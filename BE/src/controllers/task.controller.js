@@ -63,6 +63,75 @@ export const createTasksForVisit = async (visitId, hospitalId) => {
   }
 };
 
+/**
+ * Tự động đồng bộ tiến độ Kanban 8 bước quy trình theo sự kiện lâm sàng thực tế (idempotent, non-blocking).
+ * - Chỉ cập nhật task còn mở (`pending` | `in_progress`), KHÔNG ghi đè bước đã `completed` để bảo toàn mốc SLA.
+ * - `completeSteps`: danh sách bước (1..8) hoàn tất ở mốc hiện tại.
+ * - `skipSteps`: danh sách bước không áp dụng (vd. không chụp MRI hoặc bỏ qua AI).
+ * - `activeStep`: bước kế tiếp chuyển sang `in_progress` (kèm `startedAt` nếu chưa có).
+ */
+export const syncWorkflowTasks = async ({
+  visitId,
+  hospitalId,
+  completeSteps = [],
+  skipSteps = [],
+  activeStep = null,
+  actorId = null,
+  session = null,
+} = {}) => {
+  if (!visitId || !hospitalId) return null;
+  try {
+    const now = new Date();
+    const baseFilter = { hospitalId, visitId };
+    const opts = session ? { session } : {};
+
+    const toComplete = [...new Set(completeSteps.map(Number).filter((n) => n >= 1 && n <= 8))];
+    const toSkip = [...new Set(skipSteps.map(Number).filter((n) => n >= 1 && n <= 8 && !toComplete.includes(n)))];
+
+    if (toComplete.length > 0) {
+      const completeUpdate = {
+        $set: {
+          status: "completed",
+          completedAt: now,
+          ...(actorId && mongoose.Types.ObjectId.isValid(String(actorId)) ? { completedByUserId: actorId } : {}),
+        },
+      };
+      // Bảo đảm startedAt không null để báo cáo SLA tính được thời gian thực hiện
+      await Task.updateMany(
+        { ...baseFilter, stepNumber: { $in: toComplete }, status: { $in: ["pending", "in_progress"] }, startedAt: null },
+        { $set: { startedAt: now } },
+        opts
+      );
+      await Task.updateMany(
+        { ...baseFilter, stepNumber: { $in: toComplete }, status: { $in: ["pending", "in_progress"] } },
+        completeUpdate,
+        opts
+      );
+    }
+
+    if (toSkip.length > 0) {
+      await Task.updateMany(
+        { ...baseFilter, stepNumber: { $in: toSkip }, status: { $in: ["pending", "in_progress"] } },
+        { $set: { status: "skipped" } },
+        opts
+      );
+    }
+
+    const nextStep = Number(activeStep);
+    if (nextStep >= 1 && nextStep <= 8) {
+      await Task.updateOne(
+        { ...baseFilter, stepNumber: nextStep, status: "pending" },
+        { $set: { status: "in_progress", startedAt: now } },
+        opts
+      );
+    }
+    return true;
+  } catch (err) {
+    console.warn("⚠️ Không thể tự động đồng bộ Task quy trình:", err.message);
+    return false;
+  }
+};
+
 // ─── I.1 — Kanban Board theo vai trò ──────────────────────────────────────────
 // @route GET /api/v1/tasks/kanban
 // @access Private

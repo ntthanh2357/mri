@@ -4,6 +4,7 @@ import { Visit } from "../models/visit.model.js";
 import { Hospital } from "../models/hospital.model.js";
 import { User } from "../models/user.model.js";
 import { createNotificationInternal } from "./notification.controller.js";
+import { publishQueueEvent } from "../services/queueEvents.service.js";
 import { successResponse, errorResponse } from "../utils/response.util.js";
 import { getDayRangeVN } from "../utils/date.util.js";
 
@@ -193,7 +194,7 @@ export const finalizePeerReview = async (req, res) => {
     }
     // Bác sĩ đọc/ký ban đầu không tự kết luận bình duyệt ca của chính mình
     const img = peerReview.imagingResultId
-      ? await ImagingResult.findOne({ _id: peerReview.imagingResultId, hospitalId: peerReview.hospitalId }).select("signedByDoctorId signedBy").lean()
+      ? await ImagingResult.findOne({ _id: peerReview.imagingResultId, hospitalId: peerReview.hospitalId }).select("signedByDoctorId signedBy visitId").lean()
       : null;
     const callerId = String(req.user.id);
     if (
@@ -215,7 +216,67 @@ export const finalizePeerReview = async (req, res) => {
     );
     if (!finalized) return errorResponse(res, "Đã có kết luận cuối.", 409);
 
-    return successResponse(res, { peerReview: finalized }, "Đã lưu kết luận cuối của bình duyệt lần 2.");
+    // Chuyển tiếp liền mạch: khi không còn bình duyệt mở nào khác, trả lượt khám thoát khỏi 'chờ hội chẩn' về 'đang khám'
+    // và gửi thông báo ngay cho bác sĩ điều trị chính / bác sĩ đọc ban đầu.
+    let visitStatusUpdated = false;
+    try {
+      const targetVisitId = finalized.visitId || img?.visitId || null;
+      const linkedVisit = targetVisitId
+        ? await Visit.findOne({ _id: targetVisitId, hospitalId: finalized.hospitalId }).select("_id doctorId status").lean()
+        : null;
+
+      if (linkedVisit && linkedVisit.status === "chờ hội chẩn") {
+        const otherOpen = await PeerReview.exists({
+          hospitalId: finalized.hospitalId,
+          _id: { $ne: finalized._id },
+          $or: [
+            { visitId: linkedVisit._id },
+            ...(finalized.imagingResultId ? [{ imagingResultId: finalized.imagingResultId }] : []),
+          ],
+          status: { $in: ["pending", "in_review", "awaiting_final"] },
+        });
+        if (!otherOpen) {
+          const vRes = await Visit.updateOne(
+            { _id: linkedVisit._id, hospitalId: finalized.hospitalId, status: "chờ hội chẩn" },
+            { $set: { status: "đang khám" } }
+          );
+          if (vRes.modifiedCount > 0) {
+            visitStatusUpdated = true;
+            publishQueueEvent(finalized.hospitalId, { type: "visit.updated" });
+          }
+        }
+      }
+
+      const recipientIds = new Set();
+      if (finalized.primaryDoctorId && String(finalized.primaryDoctorId) !== callerId) {
+        recipientIds.add(String(finalized.primaryDoctorId));
+      }
+      if (linkedVisit?.doctorId && String(linkedVisit.doctorId) !== callerId) {
+        recipientIds.add(String(linkedVisit.doctorId));
+      }
+      const conclusionSnippet = String(finalConclusion).trim().slice(0, 180);
+      await Promise.allSettled(
+        [...recipientIds].map((recipientId) =>
+          createNotificationInternal({
+            hospitalId: finalized.hospitalId,
+            recipientId,
+            senderId: req.user.id,
+            type: "result_ready",
+            title: "✅ Đã có kết luận bình duyệt lần 2",
+            message: `Bình duyệt lần 2 đã hoàn tất với kết luận: "${conclusionSnippet}". Lượt khám sẵn sàng để bác sĩ tiếp tục kết luận lâm sàng.`,
+            relatedId: finalized.imagingResultId || finalized._id,
+          })
+        )
+      );
+    } catch (handoffErr) {
+      console.warn("⚠️ Không thể đồng bộ chuyển tiếp sau finalizePeerReview:", handoffErr.message);
+    }
+
+    return successResponse(
+      res,
+      { peerReview: finalized, visitStatusUpdated },
+      "Đã lưu kết luận cuối của bình duyệt lần 2."
+    );
   } catch (err) {
     return errorResponse(res, "Lỗi máy chủ: " + err.message, 500);
   }

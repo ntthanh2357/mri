@@ -108,11 +108,11 @@ test('Góp ý hội đồng: AI là "hỗ trợ sàng lọc", không ghi AI ch�
   assert.ok(!sla.includes('Phân bố kết quả chẩn đoán') && sla.includes('Phân bố kết quả gợi ý sàng lọc'), 'nhãn thống kê SLA');
 });
 
-test('Trung tâm tuân thủ: không còn nút sao lưu/dọn tệp Drive báo thành công giả', () => {
+test('Trung tâm tuân thủ: không còn nút sao lưu/dọn tệp Drive báo thành công giả, trỏ sang Vận hành IT thật', () => {
   const cc = read('screens/ComplianceCenterScreen.js');
   for (const s of ['/api/v1/drive-storage/run-backup', '/api/v1/drive-storage/cleanup-orphans', 'Đã tạo bản sao lưu', 'Đã dọn tệp']) assert.ok(!cc.includes(s), s);
   assert.ok(cc.includes('/api/v1/drive-storage/capacity-check'), 'vẫn hiển thị dung lượng thật');
-  assert.ok(cc.includes('chưa được kích hoạt'), 'thiếu ghi chú tình trạng');
+  assert.ok(cc.includes("navigation.navigate('AdminBackoffice', { tab: 'system-ops' })"), 'thiếu nút chuyển sang Vận hành IT & Đối chiếu lưu trữ');
 });
 
 console.log(`\nSUMMARY: ${passed}/${passed + failed} FE AUDIT FIX TESTS PASSED${failed ? ` (${failed} failed)` : ' (100%)'}`);

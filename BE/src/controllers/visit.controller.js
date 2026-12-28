@@ -31,7 +31,8 @@ import { ImagingResult } from "../modules/imaging/models/imagingResult.model.js"
 import { HospitalBed } from "../modules/hospital/models/hospitalBed.model.js";
 import { MedicalRecord } from "../modules/emr/models/medicalRecord.model.js";
 import { publishQueueEvent } from "../services/queueEvents.service.js";
-import { allocateVisitQueueNumber } from "../services/queueTicket.service.js";
+import { allocateVisitQueueNumber, autoServePatientTicket } from "../services/queueTicket.service.js";
+import { syncWorkflowTasks } from "./task.controller.js";
 
 
 // @desc    Lấy danh sách nhân viên (Bác sĩ, Điều dưỡng) cho bệnh viện hiện tại
@@ -191,15 +192,19 @@ export const createVisit = async (req, res) => {
       });
     }
 
-    // ── Tạo task quy trình + thông báo bác sĩ/điều dưỡng + tên bác sĩ (chạy song song) ──
+    // ── Tạo task quy trình + tự động khép số thứ tự online + thông báo bác sĩ/điều dưỡng + tên bác sĩ (chạy song song) ──
     const patientName = patientDoc?.profile?.name || patientDoc?.profile?.fullName || "Bệnh nhân";
-    const [, , , doctorDoc] = await Promise.all([
+    const [, servedTicket, , , doctorDoc] = await Promise.all([
       import("./task.controller.js")
         .then(({ createTasksForVisit }) => createTasksForVisit(visit._id, hospitalId))
         .catch((taskErr) => {
           console.warn("⚠️ Không thể tự động tạo task quy trình:", taskErr.message);
           return null;
         }),
+      autoServePatientTicket(patientId, hospitalId).catch((ticketErr) => {
+        console.warn("⚠️ Không thể tự động cập nhật số thứ tự online thành served:", ticketErr.message);
+        return null;
+      }),
       createNotificationInternal({
         hospitalId,
         recipientId: doctorId,
@@ -239,7 +244,12 @@ export const createVisit = async (req, res) => {
     }).catch(() => false);
 
     publishQueueEvent(hospitalId, { type: "visit.created" });
-    res.status(201).json({ message: "Tạo lượt khám thành công", visit, emailSent });
+    res.status(201).json({
+      message: "Tạo lượt khám thành công",
+      visit,
+      emailSent,
+      servedQueueTicketNumber: servedTicket?.number || null,
+    });
   } catch (error) {
     res.status(500).json({ message: "Lỗi máy chủ", error: error.message });
   }
@@ -616,6 +626,13 @@ export const updateVitals = async (req, res) => {
     }
 
     await visit.save();
+    await syncWorkflowTasks({
+      visitId: visit._id,
+      hospitalId: visit.hospitalId,
+      completeSteps: [1],
+      activeStep: 2,
+      actorId: req.user?.id,
+    });
 
     // UC-PAT-12: chép sang VitalSign để bệnh nhân xem diễn biến (lỗi đồng bộ không chặn việc lưu lượt khám)
     try {
@@ -737,6 +754,13 @@ export const startExam = async (req, res) => {
     if (visit.status === "đang chờ") {
       visit.status = "đang khám";
       await visit.save();
+      await syncWorkflowTasks({
+        visitId: visit._id,
+        hospitalId: visit.hospitalId,
+        completeSteps: [1],
+        activeStep: 2,
+        actorId: req.user?.id,
+      });
     }
     res.status(200).json({ message: "Bắt đầu khám lâm sàng", visit });
   } catch (error) {
@@ -850,8 +874,13 @@ export const createMriOrder = async (req, res) => {
     // ─────────────────────────────────────────────────────────────────────────────
 
     await visit.save();
-
-    // ── UC-PAT-06: chụp có tiêm cản quang → tạo phiếu đồng thuận, báo bệnh nhân ký trên app ──
+    await syncWorkflowTasks({
+      visitId: visit._id,
+      hospitalId: visit.hospitalId,
+      completeSteps: [1, 2, 3],
+      activeStep: 4,
+      actorId: req.user?.id,
+    });
     if (withContrast) {
       try {
         await ensureContrastConsentForVisit(visit);
@@ -1233,9 +1262,37 @@ export const updateStatus = async (req, res) => {
     // [TT 13/2025/TT-BYT & HIPAA]: Ghi nhận Hash-Chained Audit Log khi chuyển trạng thái FSM ca khám
     if (statusChanged) {
       await syncMriSlotWithVisit(visit, oldStatus);
-      // Lượt khám đã kết thúc thì các bước còn mở không còn ý nghĩa, tránh báo quá hạn giả
-      if (["hoàn tất", "đã đóng", "đã hủy", "no_show"].includes(visit.status)) {
-        await Task.updateMany({ hospitalId: visit.hospitalId, visitId: visit._id, status: { $in: ["pending", "in_progress"] } }, { $set: { status: "skipped" } });
+      // Đồng bộ Kanban 8 bước khi ca khám hoàn tất / đóng / hủy:
+      // - 'hoàn tất': hoàn thành bước lâm sàng, giữ bước 8 (Thanh toán & đóng ca) ở 'in_progress' nếu còn hóa đơn chưa thu;
+      // - 'đã đóng': hoàn tất bước 8 và đóng nốt các bước còn treo;
+      // - 'đã hủy' / 'no_show': bỏ qua tất cả bước còn mở để tránh báo quá hạn giả.
+      if (visit.status === "hoàn tất") {
+        const hasUnpaidInvoice = await Invoice.exists({
+          hospitalId: visit.hospitalId,
+          visitId: visit._id,
+          status: { $in: ["chờ thanh toán", "thanh toán một phần", "đang xử lý"] },
+        });
+        await syncWorkflowTasks({
+          visitId: visit._id,
+          hospitalId: visit.hospitalId,
+          completeSteps: hasUnpaidInvoice ? [1, 2] : [1, 2, 8],
+          skipSteps: [3, 4, 5, 6, 7],
+          activeStep: hasUnpaidInvoice ? 8 : null,
+          actorId: req.user?.id,
+        });
+      } else if (visit.status === "đã đóng") {
+        await syncWorkflowTasks({
+          visitId: visit._id,
+          hospitalId: visit.hospitalId,
+          completeSteps: [8],
+          skipSteps: [1, 2, 3, 4, 5, 6, 7],
+          actorId: req.user?.id,
+        });
+      } else if (["đã hủy", "no_show"].includes(visit.status)) {
+        await Task.updateMany(
+          { hospitalId: visit.hospitalId, visitId: visit._id, status: { $in: ["pending", "in_progress"] } },
+          { $set: { status: "skipped" } }
+        );
       }
       try {
         const { recordAuditLog, AUDIT_ACTIONS } = await import("../services/auditLog.service.js");

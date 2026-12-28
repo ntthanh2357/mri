@@ -27,6 +27,7 @@ import { actorDisplayName } from "../utils/actorName.util.js";
 import { scheduleFor, getReminderTimes } from "../services/medicineReminder.service.js";
 import { getDayRangeVN } from "../utils/date.util.js";
 import { assessPrescriptionSafety } from "../modules/pharmacy/services/drugSafety.service.js";
+import { ensurePrescriptionPendingInvoice } from "../modules/billing/prescriptionBilling.service.js";
 import { FEATURES } from "../config/features.config.js";
 import { normalizeTemperature, parseLooseVitalEntry } from "../services/vitalSign.service.js";
 import crypto from "crypto";
@@ -821,6 +822,13 @@ export const addPatientPrescription = async (req, res) => {
     });
 
     await newItem.save();
+
+    // Chuyển tiếp liền mạch Bác sĩ kê đơn → Hóa đơn chờ thanh toán (Thu ngân / Khoa Dược) ngay khi lưu đơn
+    try {
+      await ensurePrescriptionPendingInvoice(newItem);
+    } catch (invSyncErr) {
+      console.warn("⚠️ Không thể tự động đồng bộ hóa đơn tạm tính khi lưu đơn thuốc:", invSyncErr.message);
+    }
 
     // Việc khấu trừ kho thuốc sẽ được thực hiện khi thanh toán hóa đơn thực tế (ở invoice.controller.js).
     // Khi mô-đun quầy Dược mở rộng đang tắt (ENABLE_OUT_OF_SCOPE=false), tự động sinh lịch nhắc uống thuốc ngay khi bác sĩ lưu đơn.
