@@ -225,14 +225,17 @@ test("3. PeerReview finalize: tự chuyển Visit thoát 'chờ hội chẩn' ->
     const updatedVisit = await Visit.findById(visit._id).lean();
     assert.equal(updatedVisit.status, "đang khám");
 
-    const notif = await Notification.findOne({
+    const notifs = await Notification.find({
       hospitalId: hospital._id,
       recipientId: doctor._id,
       type: "result_ready",
       relatedId: img._id,
     }).lean();
-    assert.ok(notif, "Bác sĩ điều trị phải nhận thông báo result_ready sau khi bình duyệt kết luận cuối");
-    assert.match(notif.message, /Thống nhất Glioma/);
+    assert.equal(notifs.length, 2, "Bác sĩ điều trị phải nhận đủ 2 thông báo cho 2 phiếu bình duyệt");
+    assert.ok(
+      notifs.some((n) => /Thống nhất Glioma/.test(n.message)),
+      "Thông báo kết luận cuối phải chứa nội dung kết luận của phiếu bình duyệt mới nhất"
+    );
   });
 });
 
